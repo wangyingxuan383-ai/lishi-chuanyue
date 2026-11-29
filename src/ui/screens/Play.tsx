@@ -192,6 +192,10 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
     setSheet("ask");
   }, [input]);
   const openNotes = useCallback(() => setSheet("notes"), []);
+  // Stable handlers for every passage, so TurnView's memo holds while text streams in (R43 D6).
+  const openWritingRef = useRef<((kind: "rewrite" | "polish", node: StoryNode, initialMode?: WritingAssistMode) => void) | null>(null);
+  const canonCheck = useCallback((n: StoryNode) => openWritingRef.current?.("rewrite", n, "canon"), []);
+  const askCanon = useCallback((q: string) => { setAskAuto(false); setAskInitial(q); setSheet("ask"); }, []);
   const wide = useWide();
   const mouse = useMouse();
   /** Room for the long placeholders in the one-line input box. */
@@ -260,7 +264,8 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   const restoreReading = useRef<string | null>(null);
   const readingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshVersion = useRef(0);
-  const refreshQueue = useRef<{ promise: Promise<void>; maxLimit: number } | null>(null);
+  const refreshQueue = useRef<{ promise: Promise<void>; maxLimit: number; again?: Promise<void>; againLimit?: number } | null>(null);
+  const refreshSelf = useRef<(keepLimit?: number) => Promise<void>>(async () => {});
   const era = eraContext(world?.eraId ?? null, state);
   const turn = [...nodes].reverse().find((n) => n.kind !== "edit");
   // 前情提要: back after more than six hours, a card at the bottom of the story (direction G).
@@ -275,8 +280,15 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   useSealToast(active ? world : null, active ? state : null, routeTurns);
   const refresh = useCallback(async (keepLimit = limit.current) => {
     const inflight = refreshQueue.current;
-    if (inflight && keepLimit <= inflight.maxLimit) {
-      return inflight.promise;
+    if (inflight) {
+      // The running refresh may have read before the change that asked for this one (a saved
+      // 设定集 or panel): read once more after it, shared by everyone asking meanwhile (R43 D5).
+      inflight.againLimit = Math.max(inflight.againLimit ?? 0, keepLimit);
+      inflight.again ??= inflight.promise.catch(() => {}).then(() => {
+        if (refreshQueue.current === inflight) refreshQueue.current = null;
+        return refreshSelf.current(inflight.againLimit);
+      });
+      return inflight.again;
     }
     const task = (async () => {
       const version = ++refreshVersion.current;
@@ -348,7 +360,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
       setBefore(previous);
       setVariants(currentVariants);
     })();
-    const entry = { promise: task, maxLimit: keepLimit };
+    const entry: { promise: Promise<void>; maxLimit: number; again?: Promise<void>; againLimit?: number } = { promise: task, maxLimit: keepLimit };
     refreshQueue.current = entry;
     try {
       await task;
@@ -356,6 +368,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
       if (refreshQueue.current === entry) refreshQueue.current = null;
     }
   }, [game, worldId, pop]);
+  refreshSelf.current = refresh;
   // Choices and writing tools fold away during a request. Reserve their space
   // in the story until new words fill it, so a taller viewport cannot clamp a
   // reader at the bottom upward. No scroll position is restored at completion.
@@ -833,6 +846,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
       ...(initialMode ? { initialMode } : {}),
       anchor: { worldId, lineId: cursor.line.id, headId: cursor.head.id, nodeId: node.id, original: node.narrative } });
   };
+  openWritingRef.current = openWriting;
   const adoptWriting = async (text: string, correction?: CanonCorrectionPreview, revision?: PlayerRevisionPreview, adoptedMode?: WritingAssistMode) => {
     if (!writing) return;
     const draft = writing;
@@ -1120,7 +1134,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
               {shown.map((node) => {
                 const isHead = node.id === turn?.id && !busy;
                 return (
-                  <TurnView key={node.id} node={node} onMenu={setMenuNode} onPanel={openPanel} onSourceBack={isHead ? sourceBack : undefined} onNotes={openNotes} onCanonCheck={!busy && state.source ? (n) => openWriting("rewrite", n, "canon") : undefined} onAskCanon={(q) => { setAskAuto(false); setAskInitial(q); setSheet("ask"); }} pressed={menuNode?.id === node.id} fresh={fresh === node.id} watch={watch}>{isHead ? <>
+                  <TurnView key={node.id} node={node} onMenu={setMenuNode} onPanel={openPanel} onSourceBack={isHead ? sourceBack : undefined} onNotes={openNotes} onCanonCheck={!busy && state.source ? canonCheck : undefined} onAskCanon={askCanon} pressed={menuNode?.id === node.id} fresh={fresh === node.id} watch={watch}>{isHead ? <>
                     {isHead && node.status === "interrupted" && (
                       <NoticeCard notice={{ text: `这段没有写完。${notice?.text && !notice.actions.length ? ` ${notice.text}` : ""}`, actions: [{ label: "续写", run: resume }, { label: "重说", run: () => regenerate(null) }], runId: notice?.runId }} onAction={(a) => a.run()} onOpenUsage={() => setSheet("usage")} />
                     )}
@@ -1185,7 +1199,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
               {shown.map((node) => {
                 const isHead = node.id === turn?.id && !busy;
                 return (
-                  <TurnView key={node.id} node={node} onMenu={setMenuNode} onPanel={openPanel} onSourceBack={isHead ? sourceBack : undefined} onNotes={openNotes} onCanonCheck={!busy && state.source ? (n) => openWriting("rewrite", n, "canon") : undefined} onAskCanon={(q) => { setAskAuto(false); setAskInitial(q); setSheet("ask"); }} pressed={menuNode?.id === node.id} fresh={fresh === node.id} watch={watch}>{isHead ? <>
+                  <TurnView key={node.id} node={node} onMenu={setMenuNode} onPanel={openPanel} onSourceBack={isHead ? sourceBack : undefined} onNotes={openNotes} onCanonCheck={!busy && state.source ? canonCheck : undefined} onAskCanon={askCanon} pressed={menuNode?.id === node.id} fresh={fresh === node.id} watch={watch}>{isHead ? <>
                     {isHead && node.status === "interrupted" && (
                       <NoticeCard notice={{ text: `这段没有写完。${notice?.text && !notice.actions.length ? ` ${notice.text}` : ""}`, actions: [{ label: "续写", run: resume }, { label: "重说", run: () => regenerate(null) }], runId: notice?.runId }} onAction={(a) => a.run()} onOpenUsage={() => setSheet("usage")} />
                     )}

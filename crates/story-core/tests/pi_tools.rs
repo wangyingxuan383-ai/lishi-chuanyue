@@ -852,3 +852,203 @@ fn r42_scoped_book_from_gt_zero_preserves_true_indices_fences_edits_keeps_story_
     assert_eq!(val["ok"], false, "must forbid deleting route holding exclusive agentOriginalNodeId node: {val}");
     assert!(val["error"]["message"].as_str().unwrap_or("").contains("历史修订节点引用"));
 }
+
+#[test]
+fn r43_workspace_dedup_rebase_conflicts_read_cache_stamp_and_preview_continuation() {
+    let f = Fixture::new(json!({"bookId": "book-r43", "position": 0, "through": null}));
+    {
+        let db = f.store.lock().unwrap();
+        db.execute(
+            "INSERT INTO source_books(id,title,format,created_at,json) VALUES('book-r43','校正底本','txt','t',?)",
+            [json!({"sections":[{"title":"第一章 初见","text":"甲乙在茶馆相遇。"},{"title":"第二章 再议","text":"众人商议行程。"}]}).to_string()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO source_sections(book_id,section,title,page) VALUES('book-r43',0,'第一章 初见',NULL),('book-r43',1,'第二章 再议',NULL);
+             INSERT INTO source_chunks(book_id,ordinal,section,text) VALUES('book-r43',0,0,'甲乙在茶馆相遇。'),('book-r43',1,1,'众人商议行程。');
+             INSERT INTO canon_notes(id,book_id,world_id,kind,title,scope_json,content,refs_json,model,status,active,progress_json,created_at,updated_at)
+               VALUES('cn-1','book-r43',NULL,'plot','初版梗概','{\"from\":0,\"to\":1}','旧版札记正文','[]','m','done',1,'{}','t1','t1');",
+        )
+        .unwrap();
+    }
+
+    let task = f.start("r43-ws-task", json!({}), false);
+
+    // 1) F6: read_canon_notes & list_sections reflect live DB mutations without stale cache hits
+    let notes1 = f.call(&task, "rcn-1", "read_canon_notes", json!({}));
+    assert!(notes1.to_string().contains("旧版札记正文"));
+    let secs1 = f.call(&task, "ls-1", "list_sections", json!({}));
+    assert!(secs1.to_string().contains("第一章 初见"));
+    {
+        let db = f.store.lock().unwrap();
+        // Same-length replacement ("旧版札记正文" -> "新版札记正文") and same timestamp to test content hash stamp!
+        db.execute("UPDATE canon_notes SET content='新版札记正文' WHERE id='cn-1'", []).unwrap();
+        db.execute("UPDATE source_sections SET title='第一章 重逢' WHERE book_id='book-r43' AND section=0", []).unwrap();
+    }
+    let notes2 = f.call(&task, "rcn-2", "read_canon_notes", json!({}));
+    assert!(notes2.to_string().contains("新版札记正文"), "canon_notes cache must invalidate on content change: {notes2}");
+    let secs2 = f.call(&task, "ls-2", "list_sections", json!({}));
+    assert!(secs2.to_string().contains("第一章 重逢"), "list_sections cache must invalidate on section title change: {secs2}");
+
+    // 2) F4 + F12: stage_story_turn updates record in place when narrative matches, and preview strips internal fields
+    f.call(
+        &task,
+        "turn-1",
+        "stage_story_turn",
+        json!({
+            "narrative": "茶馆外忽然落起细雨，旅人推门而入。",
+            "record": {"elapsedMinutes": 5, "summary": "推门入馆", "protagonist": {"moneyDelta": 0}, "people": [], "items": [], "statuses": [], "goals": [], "timeline": []},
+            "choices": [{"id": "c1", "label": "落座", "hint": "先听动静"}],
+            "summary": "暂存首段"
+        }),
+    );
+    let updated_turn = f.call(
+        &task,
+        "turn-2",
+        "stage_story_turn",
+        json!({
+            "narrative": "茶馆外忽然落起细雨，旅人推门而入。",
+            "record": {"elapsedMinutes": 30, "summary": "推门入馆久坐", "protagonist": {"moneyDelta": -2}, "people": [], "items": [], "statuses": [], "goals": [], "timeline": []},
+            "choices": [{"id": "c1", "label": "点茶", "hint": "花两文钱"}],
+            "summary": "修正耗时与花费"
+        }),
+    );
+    assert_eq!(updated_turn["updated"], true, "record fix on same narrative must update turn in place (F4)");
+    assert_ne!(updated_turn["deduped"], true);
+    let validated = f.call(&task, "val-turn", "validate_changes", json!({}));
+    let preview_json = validated["preview"].to_string();
+    assert!(!preview_json.contains("_fingerprint") && !preview_json.contains("_agentCall") && !preview_json.contains("callId"), "preview must strip internal fields (F12): {preview_json}");
+    let turn_change = validated["preview"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "story")
+        .unwrap();
+    assert_eq!(turn_change["after"]["record"]["elapsedMinutes"], 30);
+
+    // 3) F7: stage_route updates `activate` on named route and deactivates previously active route
+    f.call(&task, "rt-0", "stage_route", json!({"name": "支线零", "headId": "opening", "activate": true, "summary": "先切支线零"}));
+    f.call(&task, "rt-1", "stage_route", json!({"name": "支线甲", "headId": "opening", "activate": false, "summary": "建支线不切换"}));
+    let rt_upd = f.call(&task, "rt-2", "stage_route", json!({"name": "支线甲", "headId": "opening", "activate": true, "summary": "改为切到支线甲"}));
+    assert_eq!(rt_upd["updated"], true, "changing activate on named route must update in place (F7)");
+    assert_ne!(rt_upd["deduped"], true);
+    let rt_val = f.call(&task, "val-rt", "validate_changes", json!({}));
+    let line_changes: Vec<&Value> = rt_val["preview"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "line")
+        .collect();
+    assert_eq!(line_changes.len(), 2);
+    assert_eq!(line_changes[0]["after"]["activate"], false, "earlier route must be deactivated when a later route activates");
+    assert_eq!(line_changes[1]["after"]["activate"], true, "updated route must carry activate=true (F7)");
+
+    // 4) F3: editing a single array element does not clear whole-array rebaseConflicts, and target_missing rejects until discarded
+    {
+        let db = f.store.lock().unwrap();
+        let ws_raw: String = db.query_row("SELECT workspace_json FROM pi_tasks WHERE id='r43-ws-task'", [], |r| r.get(0)).unwrap();
+        let mut ws_val: Value = serde_json::from_str(&ws_raw).unwrap();
+        ws_val["edits"] = json!([
+            {
+                "kind": "people",
+                "id": "opening",
+                "original": [{"id":"p1","name":"甲","attitude":"冷淡"},{"id":"p2","name":"乙","attitude":"中立"}],
+                "after": [{"id":"p1","name":"甲","attitude":"冷淡"},{"id":"p2","name":"乙","attitude":"友善"}],
+                "rebaseConflicts": [{"path": "", "original": [], "current": [], "proposed": []}],
+                "summaries": ["旧修改"]
+            },
+            {
+                "kind": "node",
+                "id": "missing-node-99",
+                "needsRelocation": true,
+                "original": {"id":"missing-node-99","narrative":"旧"},
+                "after": {"id":"missing-node-99","narrative":"新"},
+                "rebaseConflicts": [{"path": "", "reason": "target_missing", "oldId": "missing-node-99"}],
+                "summaries": ["缺失节点"]
+            }
+        ]);
+        db.execute("UPDATE pi_tasks SET workspace_json=? WHERE id='r43-ws-task'", [ws_val.to_string()]).unwrap();
+    }
+    let missing_attempt = f.invoke(
+        &task,
+        "f3-missing",
+        "stage_edit",
+        json!({"kind": "node", "id": "missing-node-99", "path": "/narrative", "operation": "set", "value": "硬改", "summary": "尝试硬改缺失节点"}),
+    );
+    assert_eq!(missing_attempt["ok"], false, "target_missing draft must stay blocked until discarded (F3)");
+    assert_eq!(missing_attempt["error"]["code"], "rebase_target_missing");
+
+    f.call(
+        &task,
+        "f3-subpath",
+        "stage_edit",
+        json!({"kind": "people", "id": "opening", "path": "/0/attitude", "operation": "set", "value": "热络", "summary": "仅改单个人物子字段"}),
+    );
+    {
+        let db = f.store.lock().unwrap();
+        let ws_raw: String = db.query_row("SELECT workspace_json FROM pi_tasks WHERE id='r43-ws-task'", [], |r| r.get(0)).unwrap();
+        let ws_val: Value = serde_json::from_str(&ws_raw).unwrap();
+        let people_edit = ws_val["edits"].as_array().unwrap().iter().find(|e| e["kind"] == "people").unwrap();
+        assert_eq!(
+            people_edit["rebaseConflicts"].as_array().unwrap().len(),
+            1,
+            "editing /0/attitude must NOT wipe whole-array rebase conflict at '' (F3)"
+        );
+    }
+
+    // 5) F5: preview task refuses implicit finish when plan has in_progress step or ends with '?', and allows continuation after implicitFinish
+    f.gateway.stop(&task.id).unwrap();
+    f.gateway.release_host(&task.permit).unwrap();
+    let prev_row = f
+        .gateway
+        .start_task(
+            "session",
+            "r43-prev-task",
+            "分两步校订设定",
+            "preview",
+            false,
+            json!({"model":"no-model-request"}),
+            json!({}),
+        )
+        .unwrap();
+    let prev_task = Task {
+        id: "r43-prev-task".into(),
+        version: prev_row["base_world_version"].as_str().unwrap().into(),
+        permit: f.gateway.permit("r43-prev-task").unwrap(),
+    };
+    f.call(
+        &prev_task,
+        "pv-edit-1",
+        "stage_edit",
+        json!({"kind": "protagonist", "id": "opening", "path": "/identity", "operation": "set", "value": "游侠", "summary": "改身份"}),
+    );
+    f.call(
+        &prev_task,
+        "pv-plan-open",
+        "update_plan",
+        json!({"steps": [{"id": "s1", "text": "改身份", "status": "completed"}, {"id": "s2", "text": "改随身物", "status": "in_progress"}]}),
+    );
+    assert!(
+        !f.gateway.finish_preview_reply(&prev_task.permit, "第一步已暂存，接下来继续第二步。").unwrap(),
+        "in_progress plan step must NOT lock task into previewed (F5)"
+    );
+    f.call(
+        &prev_task,
+        "pv-plan-done",
+        "update_plan",
+        json!({"steps": [{"id": "s1", "text": "改身份", "status": "completed"}, {"id": "s2", "text": "改随身物", "status": "completed"}]}),
+    );
+    assert!(
+        !f.gateway.finish_preview_reply(&prev_task.permit, "是否还需要顺便调整银两？").unwrap(),
+        "question-ending reply must NOT lock task into previewed (F5)"
+    );
+    assert!(
+        f.gateway.finish_preview_reply(&prev_task.permit, "已完成预览草稿整理。").unwrap(),
+        "completed plan + non-question summary may materialize preview with implicitFinish (F5)"
+    );
+    let opts = story_core::pi_resume::check(&f.store, &json!({"taskId": "r43-prev-task"})).unwrap();
+    assert_eq!(opts["canContinue"], true, "implicitly previewed task must remain continuable (F5): {opts}");
+    let resumed_permit = f.gateway.resume_task("r43-prev-task").unwrap();
+    assert_eq!(resumed_permit.task_id, "r43-prev-task");
+    assert_eq!(f.gateway.0.task("r43-prev-task").unwrap()["status"], "running");
+}

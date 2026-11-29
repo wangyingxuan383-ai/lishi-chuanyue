@@ -705,10 +705,11 @@ function NotifyPage({ status, onRefresh }: { status: NotificationStatus | null; 
   return (
     <>
       <div className={`status-card${on ? " ok" : ""}`}>
-        <b>{windows ? "电脑桌面通知已打开" : on ? "通知已打开" : "通知没打开"}</b>
+        {/* Windows does not report whether its own settings let this app's banners through (R43 D16). */}
+        <b>{windows ? "电脑桌面通知" : on ? "通知已打开" : "通知没打开"}</b>
         <small>
           {windows
-            ? "切到其他窗口或最小化时，故事写好了或中途停下会在屏幕右下角弹出横幅并响提示音。"
+            ? "切到其他窗口或最小化时，故事写好了或中途停下会在屏幕右下角弹出横幅并响提示音。如果在 Windows 设置的“通知”里关掉了本应用，横幅就不会出现，可以点“试一下提醒”看看。"
             : on
               ? "切到后台时，写的时候通知栏会显示进度，写好了会弹出横幅并响铃提醒你。"
               : "没有通知时，故事照样会在后台写，只是写好了不会提醒你。"}

@@ -25,6 +25,17 @@ import { updateStore } from "./app/updateStore";
 
 const BootSplash: (props: { ready?: boolean }) => ReturnType<typeof RawBootSplash> = RawBootSplash;
 
+export function applyPendingOpeningLaunch(
+  _stack: Route[],
+  prevSeq: number,
+  pendingOpeningId: string,
+): { stack: Route[]; resumeSeq: number } {
+  return {
+    stack: [{ name: "home" }, { name: "newgame", resumeRunId: pendingOpeningId }],
+    resumeSeq: prevSeq + 1,
+  };
+}
+
 /** Each style and theme's --bg (tokens.css), for the phone's status and navigation bars. */
 const BAR_COLORS = {
   scroll: { paper: "#efe5cf", day: "#faf7f0", night: "#131518" },
@@ -123,6 +134,7 @@ export default function App() {
   const [reading, setReadingState] = useState<Reading>(DEFAULT_READING);
   const [devMode, setDevModeState] = useState(false);
   const [stack, setStack] = useState<Route[]>([{ name: "home" }]);
+  const [newGameResumeSeq, setNewGameResumeSeq] = useState(0);
   const [toastState, toast, clearToast] = useToast();
   // "Follow the system" follows it live, too.
   useEffect(() => {
@@ -219,7 +231,9 @@ export default function App() {
         // An interrupted or failed opening has not created its `worlds` row yet; open NewGame so the player can resume it (B04).
         const pendingOpening = await game.unfinishedOpening(target.runId ?? undefined).catch(() => null);
         if (pendingOpening && pendingOpening.worldId === target.worldId) {
-          setStack([{ name: "home" }, { name: "newgame", resumeRunId: pendingOpening.id }]);
+          clearToast();
+          setNewGameResumeSeq((seq) => applyPendingOpeningLaunch(topRoute.current ? [topRoute.current] : [], seq, pendingOpening.id).resumeSeq);
+          setStack((s) => applyPendingOpeningLaunch(s, 0, pendingOpening.id).stack);
         }
         return;
       }
@@ -436,7 +450,7 @@ export default function App() {
         <AppProvider value={value}>
           {route.name === "home" && <Home key={homeKey} />}
           {route.name === "setup" && <Setup first={route.first} profileId={route.profileId} />}
-          {route.name === "newgame" && <NewGame resumeRunId={route.resumeRunId} />}
+          {route.name === "newgame" && <NewGame resumeRunId={route.resumeRunId} resumeSeq={newGameResumeSeq} />}
           {storyId && <div className="preserved-play" data-inactive={route.name !== "play" || undefined} inert={route.name !== "play" || undefined} aria-hidden={route.name !== "play" || undefined}><Play key={storyId} worldId={storyId} active={route.name === "play"} resumeRunId={route.name === "play" ? route.resumeRunId : undefined} /></div>}
           {route.name === "agent" && <AgentConversation key={`${route.worldId}:${route.lineId}`} route={route} />}
           {route.name === "companion" && <CompanionScreen {...route} />}

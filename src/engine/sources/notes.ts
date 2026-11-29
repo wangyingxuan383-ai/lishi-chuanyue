@@ -44,6 +44,8 @@ export interface NoteScope {
   from?: number; to?: number; subject?: string; aliases?: string[]; question?: string; auto?: boolean; toNode?: string; staleFrom?: number;
   /** Legacy reading ceiling field retained for archive/JSON compatibility. */
   through?: number | null;
+  /** The story end the automatic 主线梗概 last retried a failure for: one retry per new chapter (R43 A8). */
+  autoTriedTo?: number;
   /** How far 上一版 (previousContent) reached (and its previous title/stale/gaps), so 恢复上一版 brings back all of them. */
   previous?: {
     to?: number;
@@ -63,6 +65,8 @@ export interface NoteScope {
 export interface NoteProgress {
   parts: string[];
   total: number;
+  /** The player paused it: the automatic 主线梗概 leaves it until the player resumes (R43 A8). */
+  held?: boolean;
   /** Number of source pieces in each batch. Completed batches keep their boundaries. */
   batchSizes?: number[];
   /** Completed merges by level, in group order. Single parts are carried forward. */
@@ -359,7 +363,8 @@ function effectiveNoteUpdate(
     note.previousContent &&
     prev?.updateFrom !== undefined &&
     note.scope.to !== undefined &&
-    note.scope.to >= prev.updateFrom
+    note.scope.to >= prev.updateFrom &&
+    (prev.to === undefined || prev.to < prev.updateFrom)
   ) {
     return {
       base: note.previousContent,
@@ -424,6 +429,14 @@ export async function restorePrevious(repo: Repo, id: string): Promise<CanonNote
   const restoredTitle = back?.title ?? note.title;
   const titleChanged = restoredTitle !== note.title;
   const hasSwappableCurrent = Boolean(note.content.trim());
+  const carryUpdateMeta =
+    back?.updateFrom !== undefined &&
+    ((Boolean(note.progress.gaps?.length) &&
+      (note.scope.to ?? -1) >= back.updateFrom &&
+      (back.to === undefined || back.to < back.updateFrom)) ||
+      (Boolean(back.gaps?.length) &&
+        (back.to ?? -1) >= back.updateFrom &&
+        (note.scope.to === undefined || note.scope.to < back.updateFrom)));
   const nextPrevious: NoteScope["previous"] = hasSwappableCurrent
     ? {
         ...(note.scope.to !== undefined ? { to: note.scope.to } : {}),
@@ -437,8 +450,12 @@ export async function restorePrevious(repo: Repo, id: string): Promise<CanonNote
               ...(note.progress.parts?.length ? { parts: [...note.progress.parts] } : {}),
               ...(note.progress.batchSizes ? { batchSizes: [...note.progress.batchSizes] } : {}),
               ...(note.progress.materialKeys ? { materialKeys: [...note.progress.materialKeys] } : {}),
-              ...(back?.updateFrom !== undefined ? { updateFrom: back.updateFrom } : {}),
-              ...(back?.syncTitle ? { syncTitle: true } : {}),
+            }
+          : {}),
+        ...(carryUpdateMeta
+          ? {
+              updateFrom: back!.updateFrom,
+              ...(back!.syncTitle ? { syncTitle: true } : {}),
             }
           : {}),
       }

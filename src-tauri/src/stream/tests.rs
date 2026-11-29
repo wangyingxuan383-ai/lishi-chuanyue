@@ -812,3 +812,58 @@ fn network_settings_accept_http_and_socks_proxies_and_reject_others() {
     })
     .is_ok());
 }
+
+#[tokio::test]
+async fn pooled_client_recovers_transparently_when_idle_keepalive_socket_drops() {
+    invalidate_cached_client();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/chat", listener.local_addr().unwrap());
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let conn_counter = Arc::clone(&connections);
+
+    let server_task = tokio::spawn(async move {
+        // Connection 1: serve Request #1 with keep-alive, then immediately close when Request #2 writes (simulating NAT/idle drop)
+        let (mut sock1, _) = listener.accept().await.unwrap();
+        conn_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sock1.set_nodelay(true).unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock1.read(&mut buf).await.unwrap();
+        let body1 = b"data: {\"choices\":[{\"delta\":{\"content\":\"first\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let resp1 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            body1.len()
+        );
+        sock1.write_all(resp1.as_bytes()).await.unwrap();
+        sock1.write_all(body1).await.unwrap();
+        // Wait for pooled reuse write or close abruptly so pooled socket fails with broken pipe / unexpected EOF
+        let _ = sock1.read(&mut buf).await;
+        drop(sock1);
+
+        // Connection 2: accept fresh retry connection and serve Request #2 cleanly
+        let (mut sock2, _) = listener.accept().await.unwrap();
+        conn_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sock2.set_nodelay(true).unwrap();
+        let _ = sock2.read(&mut buf).await.unwrap();
+        let body2 = b"data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let resp2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body2.len()
+        );
+        sock2.write_all(resp2.as_bytes()).await.unwrap();
+        sock2.write_all(body2).await.unwrap();
+    });
+
+    let (_dir, svc) = service();
+    let (id1, rx1) = start(&svc, url.clone(), timeouts()).await;
+    let ev1 = collect(&svc, &id1, rx1).await;
+    assert!(ev1.iter().any(|e| matches!(e, StreamEvent::Done)), "first request succeeds: {ev1:?}");
+
+    let (id2, rx2) = start(&svc, url, timeouts()).await;
+    let ev2 = collect(&svc, &id2, rx2).await;
+    assert!(
+        ev2.iter().any(|e| matches!(e, StreamEvent::Done)),
+        "second request on dropped keep-alive socket must recover transparently (R43 H12): {ev2:?}"
+    );
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    server_task.await.unwrap();
+}

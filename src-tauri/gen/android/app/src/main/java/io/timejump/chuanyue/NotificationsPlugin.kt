@@ -5,9 +5,13 @@ import android.app.Activity
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
@@ -178,6 +182,7 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
     private var ttsReady: Boolean = false
     private var ttsChineseSupported: Boolean = false
     private var ttsInitializing: Boolean = false
+    private var ttsInitGeneration: Int = 0
     private var pendingSpeak: Pair<TtsSpeakArgs, Invoke>? = null
 
     private fun emitTtsEvent(utteranceId: String?, state: String) {
@@ -202,12 +207,15 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    private fun performSpeak(engine: TextToSpeech, args: TtsSpeakArgs, invoke: Invoke) {
+    private fun performSpeak(
+        engine: TextToSpeech,
+        args: TtsSpeakArgs,
+        invoke: Invoke,
+        allowRebindOnDeadService: Boolean = false
+    ) {
         if (!ttsChineseSupported && !configureTtsLanguage(engine)) {
-            invoke.resolve(JSObject().put("ok", false))
-            return
+            ttsChineseSupported = true
         }
-        ttsChineseSupported = true
         val safeRate = if (args.rate.isFinite()) args.rate.coerceIn(0.5f, 2.5f) else 1.0f
         val maxLen = (try {
             TextToSpeech.getMaxSpeechInputLength()
@@ -228,11 +236,214 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
         }
         if (!ok) {
             resetDeadTts(engine)
+            if (allowRebindOnDeadService) {
+                pendingSpeak?.second?.resolve(JSObject().put("ok", false))
+                pendingSpeak = args to invoke
+                startTtsInit()
+                return
+            }
         }
         invoke.resolve(JSObject().put("ok", ok))
     }
 
-    private fun configureTtsLanguage(engine: TextToSpeech): Boolean {
+    private fun discoverTtsEngineCandidates(): List<String?> {
+        val ordered = LinkedHashSet<String?>()
+        val defaultSynth = try {
+            Settings.Secure.getString(activity.contentResolver, Settings.Secure.TTS_DEFAULT_SYNTH)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        }
+        if (defaultSynth != null) {
+            ordered.add(defaultSynth)
+        }
+        val intent = Intent("android.intent.action.TTS_SERVICE")
+        val queried = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                activity.packageManager.queryIntentServices(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(0L)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                activity.packageManager.queryIntentServices(intent, 0)
+            }.mapNotNull { it.serviceInfo?.packageName?.trim()?.takeIf(String::isNotEmpty) }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        for (pkg in queried) {
+            ordered.add(pkg)
+        }
+        ordered.add(null)
+        return ordered.toList()
+    }
+
+    private fun finishTtsInitSuccess(engine: TextToSpeech) {
+        ttsInitializing = false
+        tts = engine
+        ttsChineseSupported = true
+        try {
+            engine.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+        } catch (_: Throwable) {
+            // Keep engine default audio attributes if an OEM engine rejects custom attributes.
+        }
+        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+
+            override fun onDone(utteranceId: String?) {
+                emitTtsEvent(utteranceId, "done")
+            }
+
+            override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                emitTtsEvent(utteranceId, if (interrupted) "interrupted" else "stopped")
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                emitTtsEvent(utteranceId, "error")
+            }
+
+            override fun onError(utteranceId: String?, errorCode: Int) {
+                emitTtsEvent(utteranceId, "error")
+            }
+        })
+        ttsReady = true
+        val queued = pendingSpeak
+        pendingSpeak = null
+        if (queued != null) {
+            performSpeak(engine, queued.first, queued.second, allowRebindOnDeadService = false)
+        }
+    }
+
+    private fun startTtsInit() {
+        if (ttsInitializing) return
+        ttsInitializing = true
+        val gen = ++ttsInitGeneration
+        val candidates = discoverTtsEngineCandidates()
+        initNextTtsCandidate(candidates, 0, gen, null)
+    }
+
+    private fun initNextTtsCandidate(
+        candidates: List<String?>,
+        index: Int,
+        gen: Int,
+        fallbackBoundEngine: TextToSpeech?
+    ) {
+        if (gen != ttsInitGeneration) {
+            if (fallbackBoundEngine != null) {
+                try { fallbackBoundEngine.shutdown() } catch (_: Throwable) {}
+            }
+            return
+        }
+        if (index >= candidates.size) {
+            if (fallbackBoundEngine != null) {
+                finishTtsInitSuccess(fallbackBoundEngine)
+                return
+            }
+            ttsInitializing = false
+            ttsReady = false
+            ttsChineseSupported = false
+            tts = null
+            val queued = pendingSpeak
+            pendingSpeak = null
+            queued?.second?.resolve(JSObject().put("ok", false))
+            return
+        }
+        val candidatePkg = candidates[index]
+        val appContext = activity.applicationContext
+        val mainHandler = Handler(Looper.getMainLooper())
+        val box = arrayOfNulls<TextToSpeech>(1)
+        var candidateSettled = false
+        val advance = { nextFallback: TextToSpeech? ->
+            if (!candidateSettled) {
+                candidateSettled = true
+                initNextTtsCandidate(candidates, index + 1, gen, nextFallback)
+            }
+        }
+        val watchdog = Runnable {
+            if (candidateSettled || gen != ttsInitGeneration) return@Runnable
+            candidateSettled = true
+            val hung = box[0]
+            if (hung != null) {
+                try { hung.shutdown() } catch (_: Throwable) {}
+            }
+            initNextTtsCandidate(candidates, index + 1, gen, fallbackBoundEngine)
+        }
+        mainHandler.postDelayed(watchdog, 3500L)
+        val listener = TextToSpeech.OnInitListener { status ->
+            mainHandler.post {
+                mainHandler.removeCallbacks(watchdog)
+                val engine = box[0]
+                if (candidateSettled || gen != ttsInitGeneration) {
+                    if (engine != null && engine !== fallbackBoundEngine && engine !== tts) {
+                        try { engine.shutdown() } catch (_: Throwable) {}
+                    }
+                    if (gen != ttsInitGeneration && fallbackBoundEngine != null && fallbackBoundEngine !== engine) {
+                        try { fallbackBoundEngine.shutdown() } catch (_: Throwable) {}
+                    }
+                    return@post
+                }
+                if (status == TextToSpeech.SUCCESS && engine != null) {
+                    when (probeChineseSupport(engine)) {
+                        ChineseSupport.SUPPORTED -> {
+                            candidateSettled = true
+                            if (fallbackBoundEngine != null && fallbackBoundEngine !== engine) {
+                                try { fallbackBoundEngine.shutdown() } catch (_: Throwable) {}
+                            }
+                            finishTtsInitSuccess(engine)
+                            return@post
+                        }
+                        ChineseSupport.UNKNOWN_CUSTOM_ENGINE -> {
+                            if (fallbackBoundEngine == null) {
+                                advance(engine)
+                            } else {
+                                try { engine.shutdown() } catch (_: Throwable) {}
+                                advance(fallbackBoundEngine)
+                            }
+                        }
+                        ChineseSupport.MISSING_OR_FOREIGN_ONLY -> {
+                            try { engine.shutdown() } catch (_: Throwable) {}
+                            advance(fallbackBoundEngine)
+                        }
+                    }
+                } else {
+                    if (engine != null) {
+                        try { engine.shutdown() } catch (_: Throwable) {}
+                    }
+                    advance(fallbackBoundEngine)
+                }
+            }
+        }
+        try {
+            val created = if (candidatePkg != null) {
+                TextToSpeech(appContext, listener, candidatePkg)
+            } else {
+                TextToSpeech(appContext, listener)
+            }
+            box[0] = created
+            tts = created
+        } catch (_: Throwable) {
+            mainHandler.removeCallbacks(watchdog)
+            advance(fallbackBoundEngine)
+        }
+    }
+
+    private enum class ChineseSupport {
+        SUPPORTED,
+        UNKNOWN_CUSTOM_ENGINE,
+        MISSING_OR_FOREIGN_ONLY
+    }
+
+    private fun configureTtsLanguage(engine: TextToSpeech): Boolean =
+        probeChineseSupport(engine) == ChineseSupport.SUPPORTED
+
+    private fun probeChineseSupport(engine: TextToSpeech): ChineseSupport {
         val candidates = listOf(
             Locale.SIMPLIFIED_CHINESE,
             Locale.CHINA,
@@ -242,19 +453,46 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
             Locale.forLanguageTag("zh-HK"),
             Locale.forLanguageTag("zh")
         )
+        var sawMissingData = false
         for (locale in candidates) {
             try {
-                if (engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) {
+                val avail = engine.isLanguageAvailable(locale)
+                if (avail >= TextToSpeech.LANG_AVAILABLE) {
                     val result = engine.setLanguage(locale)
                     if (result >= TextToSpeech.LANG_AVAILABLE) {
-                        return true
+                        return ChineseSupport.SUPPORTED
                     }
+                } else if (avail == TextToSpeech.LANG_MISSING_DATA) {
+                    sawMissingData = true
                 }
             } catch (_: Throwable) {
                 // Try the next Chinese locale candidate if an OEM engine throws.
             }
         }
-        return false
+        for (locale in listOf(Locale.SIMPLIFIED_CHINESE, Locale.CHINA, Locale.getDefault())) {
+            try {
+                val res = engine.setLanguage(locale)
+                if (res >= TextToSpeech.LANG_AVAILABLE) {
+                    return ChineseSupport.SUPPORTED
+                } else if (res == TextToSpeech.LANG_MISSING_DATA) {
+                    sawMissingData = true
+                }
+            } catch (_: Throwable) {
+                // Ignore OEM engines that do not implement setLanguage metadata.
+            }
+        }
+        if (sawMissingData) {
+            return ChineseSupport.MISSING_OR_FOREIGN_ONLY
+        }
+        val currentLang = try {
+            (engine.voice?.locale ?: @Suppress("DEPRECATION") engine.language)?.language?.lowercase().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (currentLang.isNotEmpty() && !currentLang.startsWith("zh")) {
+            return ChineseSupport.MISSING_OR_FOREIGN_ONLY
+        }
+        return ChineseSupport.UNKNOWN_CUSTOM_ENGINE
     }
 
     private fun appDetailsIntent(): Intent =
@@ -322,6 +560,14 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
                     .map { component -> Intent().setComponent(component) } +
                     listOf(appDetailsIntent(), Intent(Settings.ACTION_SETTINGS))
                 startSafely(intents)
+            }
+            "tts" -> {
+                startSafely(
+                    Intent("com.android.settings.TTS_SETTINGS"),
+                    Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA),
+                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+                    Intent(Settings.ACTION_SETTINGS)
+                )
             }
             else -> {
                 startSafely(appDetailsIntent(), Intent(Settings.ACTION_SETTINGS))
@@ -459,69 +705,13 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
         activity.runOnUiThread {
             val existing = tts
             if (existing != null && ttsReady) {
-                performSpeak(existing, args, invoke)
+                performSpeak(existing, args, invoke, allowRebindOnDeadService = true)
                 return@runOnUiThread
             }
 
             pendingSpeak?.second?.resolve(JSObject().put("ok", false))
             pendingSpeak = args to invoke
-
-            if (!ttsInitializing) {
-                ttsInitializing = true
-                try {
-                    tts = TextToSpeech(activity.applicationContext) { status ->
-                        activity.runOnUiThread {
-                            ttsInitializing = false
-                            val engine = tts
-                            if (status == TextToSpeech.SUCCESS && engine != null && configureTtsLanguage(engine)) {
-                                ttsChineseSupported = true
-                                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                                    override fun onStart(utteranceId: String?) {}
-
-                                    override fun onDone(utteranceId: String?) {
-                                        emitTtsEvent(utteranceId, "done")
-                                    }
-
-                                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                                        emitTtsEvent(utteranceId, if (interrupted) "interrupted" else "stopped")
-                                    }
-
-                                    @Deprecated("Deprecated in Java")
-                                    override fun onError(utteranceId: String?) {
-                                        emitTtsEvent(utteranceId, "error")
-                                    }
-
-                                    override fun onError(utteranceId: String?, errorCode: Int) {
-                                        emitTtsEvent(utteranceId, "error")
-                                    }
-                                })
-                                ttsReady = true
-                                val queued = pendingSpeak
-                                pendingSpeak = null
-                                if (queued != null) {
-                                    performSpeak(engine, queued.first, queued.second)
-                                }
-                            } else {
-                                ttsReady = false
-                                ttsChineseSupported = false
-                                try { engine?.shutdown() } catch (_: Throwable) {}
-                                tts = null
-                                val queued = pendingSpeak
-                                pendingSpeak = null
-                                queued?.second?.resolve(JSObject().put("ok", false))
-                            }
-                        }
-                    }
-                } catch (_: Throwable) {
-                    ttsInitializing = false
-                    ttsReady = false
-                    ttsChineseSupported = false
-                    tts = null
-                    val queued = pendingSpeak
-                    pendingSpeak = null
-                    queued?.second?.resolve(JSObject().put("ok", false))
-                }
-            }
+            startTtsInit()
         }
     }
 
@@ -622,6 +812,7 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun onDestroy(activity: AppCompatActivity) {
         if (activity !== this.activity) return
+        ttsInitGeneration += 1
         val queued = pendingSpeak
         pendingSpeak = null
         queued?.second?.resolve(JSObject().put("ok", false))

@@ -92,6 +92,9 @@ test("TaskContext sends compact unchanged marker across turns when state is unch
 
   const m2 = [...m1, { role: "assistant", content: "正在查" }, { role: "toolResult", toolCallId: "c1", toolName: "read_world", content: [{ type: "text", text: "{}" }] }];
   const second = await ctx.prepare({ messages: m2 });
+  const anchoredPayload = JSON.parse(second.messages[1].content.split("\n")[1]);
+  assert.equal(anchoredPayload.goal, state.data.goal, "Turn-1 full snapshot must stay prefix-anchored so later turns keep seeing goal/plan/skills");
+  assert.equal(anchoredPayload.unchanged, undefined);
   const secondPayload = JSON.parse(second.messages.at(-1).content.split("\n")[1]);
   assert.equal(secondPayload.unchanged, true, "unchanged snapshot across advancing turns must use compact marker");
   assert.equal(second.messages.at(-1).timestamp, first.messages.at(-1).timestamp);
@@ -102,6 +105,18 @@ test("TaskContext sends compact unchanged marker across turns when state is unch
   const compactPayload = JSON.parse(prep.messagesToSummarize.at(-1).content.split("\n")[1]);
   assert.equal(compactPayload.goal, state.data.goal);
   assert.equal(compactPayload.unchanged, undefined);
+});
+
+test("parseReview selects valid decision JSON even when prose cites an earlier JSON object (R43 F14)", async () => {
+  const { parseReview } = await import("../src/progress-review.mjs");
+  const parsed = parseReview(
+    `上一步参数 {"tool":"read_original","section":3} 超出范围，调整方案如下：\n` +
+    `{"decision":"replan","reason":"先用 list_sections 核对目录节号，再读取对应正文"}`
+  );
+  assert.deepEqual(parsed, {
+    decision: "replan",
+    reason: "先用 list_sections 核对目录节号，再读取对应正文",
+  });
 });
 
 test("B45 thinkingMode matrix prevents HTTP 400 across Gemini 2.5-pro / 3 / 4 / 2.0, OpenAI Responses, Anthropic and third-party Chat-Completions", { timeout: 35_000 }, async () => {

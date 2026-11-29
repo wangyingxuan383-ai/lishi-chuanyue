@@ -4,7 +4,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getBook } from "../../../engine/sources/library";
 import {
-  DEFAULT_RESPLIT_TIMEOUT_MS,
   RESPLIT_PRESETS,
   applyBookResplit,
   reconstructBookText,
@@ -115,7 +114,6 @@ export function ReaderResplitSheet({
     const timer = setTimeout(() => {
       void splitTextWithRuleAsync(fullText, rule, {
         signal: previewCtrl.signal,
-        timeoutMs: DEFAULT_RESPLIT_TIMEOUT_MS,
       })
         .then((sections) => {
           if (!live || previewCtrl.signal.aborted) return;
@@ -159,7 +157,6 @@ export function ReaderResplitSheet({
     try {
       const res = await applyBookResplit(game.repo, bookId, rule, {
         signal: ctrl.signal,
-        timeoutMs: DEFAULT_RESPLIT_TIMEOUT_MS,
         precomputedSections: previewSectionsRef.current ?? undefined,
       });
       if (ctrl.signal.aborted) return;

@@ -2,7 +2,7 @@
 // separate from checking for it, so visiting Settings never clears the dot.
 import { useEffect, useSyncExternalStore } from "react";
 import type { Repo } from "../../engine/db/repo";
-import type { Platform } from "../../platform";
+import { PlatformError, type Platform } from "../../platform";
 import { expectedHash, latestRelease, newer, platformPackage, type ReleaseInfo } from "./update";
 import {
   hydrateReadyPackage,
@@ -16,6 +16,10 @@ import {
 } from "./updateFlow";
 
 const CHECK_COOLDOWN_MS = 86_400_000;
+/** After a failed automatic check, wait this long before asking GitHub again (R43 H10). */
+const FAILED_CHECK_BACKOFF_MS = 3_600_000;
+/** Coming back to the app does not re-verify the downloaded package more often than this (R43 H9). */
+const RESUME_REFRESH_MIN_MS = 60_000;
 const AUTO_PREPARE_POLL_MS = 15_000;
 const MIN_FREE_FLOOR_BYTES = 250 * 1024 * 1024;
 
@@ -78,6 +82,7 @@ export function createUpdateStore(repo: Repo, platform: Platform, currentVersion
   let checking: Promise<void> | null = null;
   let preparing: Promise<boolean> | null = null;
   let reading = Promise.resolve();
+  let failedAt = 0;
 
   const hydratePackage = async (target: ReleaseInfo | null, allowSumsFetch: boolean): Promise<void> => {
     if (platform.name !== "android" || !platform.update) {
@@ -97,22 +102,39 @@ export function createUpdateStore(repo: Repo, platform: Platform, currentVersion
       set({ canInstall });
       return;
     }
-    const sha256 = asset.sha256 ?? (allowSumsFetch ? await expectedHash(platform, target, asset).catch(() => null) : null);
+    // A release listing without digests: the flow already knows the hash it verified this version with (R43 D9/H7).
+    const known = flowSnapshot();
+    const sha256 = asset.sha256
+      ?? (known.version === target.version ? known.sha256 : null)
+      ?? (allowSumsFetch ? await expectedHash(platform, target, asset).catch(() => null) : null);
     if (!sha256 || !/^[0-9a-f]{64}$/i.test(sha256)) {
-      invalidateReadyPackage(target.version);
+      // Not knowing the hash right now is not evidence the package is gone: keep a ready or
+      // waiting-for-permission package as it is and only refresh whether installing is allowed.
       const canInstall = await platform.update.canInstall().catch(() => false);
+      if (state.readyRelease?.version === target.version) { set({ canInstall }); return; }
+      invalidateReadyPackage(target.version);
       set({ readyRelease: null, canInstall });
       return;
     }
     const pkg = await platform.update.packageStatus({ version: target.version, sha256 }).catch(() => null);
-    if (pkg && pkg.downloaded && pkg.verified) {
+    // A check that started before a download finished (or one the bridge failed) must not knock a
+    // fresh or in-progress package back to "下载更新" (R43 H8).
+    const now = flowSnapshot();
+    const inFlight = now.version === target.version && ["preparing", "downloading", "verifying", "permission", "installing"].includes(now.state.step);
+    if (!pkg || inFlight) {
+      if (pkg) set({ canInstall: pkg.canInstall });
+      return;
+    }
+    if (pkg.downloaded && pkg.verified) {
       hydrateReadyPackage({ version: target.version, url: asset.url, size: asset.size, sha256 });
       set({ readyRelease: target, canInstall: pkg.canInstall });
     } else {
       invalidateReadyPackage(target.version);
-      set({ readyRelease: null, canInstall: pkg?.canInstall ?? false });
+      set({ readyRelease: null, canInstall: pkg.canInstall });
     }
   };
+  let refreshing: Promise<void> | null = null;
+  let refreshedAt = 0;
 
   const load = () => loading ??= (async () => {
     const [release, read, checkedAt, lastCheckAt, skipped, dismissedReady] = await Promise.all([
@@ -154,9 +176,14 @@ export function createUpdateStore(repo: Repo, platform: Platform, currentVersion
     get readyRelease() { return state.readyRelease; },
     get dismissedReadyVersion() { return state.dismissedReadyVersion; },
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    async refreshStatus() {
+    /** On coming back to the app: the resume and visibility events both fire, so one refresh
+     * runs at a time and not more than once a minute (each one hashes the whole package). */
+    async refreshStatus(force = false) {
       await load();
-      await hydratePackage(state.release, false);
+      if (refreshing) return refreshing;
+      if (!force && Date.now() - refreshedAt < RESUME_REFRESH_MIN_MS) return;
+      refreshing = hydratePackage(state.release, false).finally(() => { refreshedAt = Date.now(); refreshing = null; });
+      return refreshing;
     },
     async dismissReady(version?: string) {
       await load();
@@ -170,7 +197,8 @@ export function createUpdateStore(repo: Repo, platform: Platform, currentVersion
       if (
         !manual &&
         (!(await repo.getSetting("autoUpdateCheck", true)) ||
-          (state.checkedAt > 0 && Date.now() - state.checkedAt < CHECK_COOLDOWN_MS))
+          (state.checkedAt > 0 && Date.now() - state.checkedAt < CHECK_COOLDOWN_MS) ||
+          failedAt > 0 && Date.now() - failedAt < FAILED_CHECK_BACKOFF_MS)
       ) {
         return;
       }
@@ -187,10 +215,15 @@ export function createUpdateStore(repo: Repo, platform: Platform, currentVersion
             repo.setSetting("updateCheckedAt", checkedAt),
             repo.setSetting("updateLastCheckAt", checkedAt),
           ]);
+          failedAt = 0;
           set({ release, checkedAt, failed: false });
           await hydratePackage(release, false);
-        } catch {
-          // A temporary network or DNS failure must neither erase an unread cached release nor stamp checkedAt.
+        } catch (error) {
+          // A temporary network or DNS failure must neither erase an unread cached release nor stamp checkedAt,
+          // and may be retried at once (nothing reached GitHub). A refusal from GitHub (rate limit, HTTP error)
+          // makes automatic checks wait a while instead of asking again on every visit home (R43 H10).
+          const offline = error instanceof PlatformError && /network|offline|timeout/i.test(error.code);
+          if (!offline) failedAt = Date.now();
           set({ failed: true });
         } finally {
           set({ checking: false });
@@ -270,12 +303,15 @@ export function createUpdateStore(repo: Repo, platform: Platform, currentVersion
           void (async () => {
             if (aborted || finished) return;
             const busyNow = await checkBusy(opts?.isBusy);
+            // The download may have finished, or the player taken it over in the sheet, meanwhile (R43 H13).
+            if (aborted || finished || !isBackgroundSyncing()) return;
             if (busyNow) {
               aborted = true;
               await platform.update?.cancel().catch(() => {});
               return;
             }
             const nextEnv = await platform.update?.environmentStatus?.().catch(() => null);
+            if (aborted || finished || !isBackgroundSyncing()) return;
             if (!nextEnv || nextEnv.wifiUnmetered !== true) {
               aborted = true;
               await platform.update?.cancel().catch(() => {});

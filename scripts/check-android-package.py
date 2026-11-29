@@ -291,6 +291,8 @@ def main():
         services = re.split(r"E: service\b", tree)[1:]
         if code or not any('AgentHostService' in item and '":agent"' in item for item in services):
             raise ValueError("Dedicated Agent process is missing from APK manifest")
+        if "E: queries" not in tree or '"android.intent.action.TTS_SERVICE"' not in tree:
+            raise ValueError("Android 11+ TTS_SERVICE <queries> visibility missing from APK manifest")
     webview_http_policy = None
     if args.pi_runtime:
         code, resources = run([tools / "aapt.exe", "dump", "--values", "resources", args.apk])

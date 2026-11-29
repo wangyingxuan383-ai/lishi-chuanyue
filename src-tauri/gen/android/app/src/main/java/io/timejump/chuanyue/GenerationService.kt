@@ -373,7 +373,10 @@ class GenerationService : Service() {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
                 val heading = "试一下：写好了提醒"
-                val body = "以后切到后台时写好一段，会像这样弹出横幅并响提示音提醒你。"
+                // The words follow the player's 响/不响 choice (R43 H16).
+                val sound = prefs(app).getBoolean(PREF_SOUND, true)
+                val body = if (sound) "以后切到后台时写好一段，会像这样弹出横幅并响提示音提醒你。"
+                    else "以后切到后台时写好一段，会像这样静静地显示在通知栏，不响铃。"
                 val builder = reminderCompatBuilder(app, channel, heading, "下一段写好了，回来看看")
                     .setContentTitle(heading)
                     .setContentText(body)

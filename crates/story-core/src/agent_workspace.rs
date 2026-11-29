@@ -1179,7 +1179,39 @@ pub(crate) fn stage(db: &Connection, plan: &RunPlan, task: &str, args: &Value) -
     let edits = w["edits"].as_array_mut().unwrap();
     let pos = edits.iter().position(|e| matches_edit(e, kind, rid));
     let mut edit = if let Some(pos) = pos {
-        edits[pos].clone()
+        let existing = edits[pos].clone();
+        // If a prior rebase flagged the target as missing/relocated, staging onto the stale ID must
+        // verify the target now exists on the current route instead of silently clearing the flag (R43 F3).
+        let has_missing_conflict = existing["needsRelocation"] == true
+            || existing["rebaseConflicts"]
+                .as_array()
+                .is_some_and(|cs| cs.iter().any(|c| text(c, "reason") == "target_missing"));
+        if has_missing_conflict {
+            let check_route = if ["node", "state", "protagonist", "people", "places", "cards", "goals", "facts"]
+                .contains(&kind)
+                && !rid.is_empty()
+            {
+                crate::pi_rebase::map_node(db, &plan.world_id, &plan.line_id, rid)
+                    .ok()
+                    .filter(|mapped| mapped == rid)
+                    .is_some()
+            } else {
+                true
+            };
+            let live_res = resource(db, plan, kind, rid).ok().filter(|res| {
+                kind != "line"
+                    || (res["deleted_at"].is_null() && res["archived"].as_i64().unwrap_or(0) == 0)
+            });
+            if !check_route || live_res.is_none() {
+                return Err(Error::Tool {
+                    code: "rebase_target_missing",
+                    field: "id",
+                    message: "该草稿原目标已不在当前路线中，请先用 discard_draft 撤回旧目标草稿，再对当前路线上的有效目标暂存修改".into(),
+                    next: json!({"tool": "discard_draft", "args": {"kind": kind, "id": rid}}),
+                });
+            }
+        }
+        existing
     } else {
         let original = resource(db, plan, kind, rid)?;
         json!({"kind":kind,"id":rid,"routeId":args["routeId"],"original":original,"after":original,"summaries":[]})
@@ -1298,14 +1330,15 @@ pub(crate) fn stage(db: &Connection, plan: &RunPlan, task: &str, args: &Value) -
     if kind=="state" {let before=edit["original"]["facts"].clone();normalize_changed_fact_origins(&before,&mut edit["after"]["facts"])?;}
     if let Some(conflicts) = edit["rebaseConflicts"].as_array_mut() {
         conflicts.retain(|conflict| {
+            if text(conflict, "reason") == "target_missing" {
+                return false;
+            }
             let at = text(conflict, "path");
-            let target_missing = text(conflict, "reason") == "target_missing";
-            !(target_missing
-                || path.is_empty()
-                || at.is_empty()
+            // Only clear a conflict when this edit replaces the conflicted path itself or an ancestor
+            // of it; editing a single element `/0/name` never clears a whole-array conflict `""` (R43 F3).
+            !(path.is_empty()
                 || at == path
-                || at.starts_with(&format!("{path}/"))
-                || path.starts_with(&format!("{at}/")))
+                || (!path.is_empty() && at.starts_with(&format!("{path}/"))))
         });
     }
     if let Some(obj) = edit.as_object_mut() {
@@ -1380,10 +1413,18 @@ pub(crate) fn stage_story(db: &Connection, task: &str, args: &Value) -> Result<V
         "record": args["record"],
         "choices": args["choices"],
     }));
+    if !w["turns"].is_array() {
+        w["turns"] = json!([]);
+    }
+    let mut staged = args.clone();
+    if let Some(obj) = staged.as_object_mut() {
+        obj.insert("_fingerprint".into(), json!(fp));
+        obj.remove("rebaseConflicts");
+    }
     if w["turns"].as_array().is_some_and(|turns| {
         turns.iter().any(|t| {
             t["_fingerprint"] == fp
-                || text(t, "narrative").trim() == text(args, "narrative").trim()
+                && t["rebaseConflicts"].as_array().is_none_or(Vec::is_empty)
         })
     }) {
         if !call.is_empty() {
@@ -1395,12 +1436,28 @@ pub(crate) fn stage_story(db: &Connection, task: &str, args: &Value) -> Result<V
         }
         return Ok(json!({"staged":true,"summary":args["summary"],"reused":true,"deduped":true}));
     }
-    if !w["turns"].is_array() {
-        w["turns"] = json!([])
-    }
-    let mut staged = args.clone();
-    if let Some(obj) = staged.as_object_mut() {
-        obj.insert("_fingerprint".into(), json!(fp));
+    // Same narrative with corrected `record` / `choices` / `action`: update in place instead of
+    // dropping the fix and trapping `finish_task` on the stale record (R43 F4).
+    if let Some(existing) = w["turns"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|t| text(t, "narrative").trim() == text(args, "narrative").trim())
+    {
+        *existing = staged;
+        if !w["appliedCalls"].is_array() {
+            w["appliedCalls"] = json!([]);
+        }
+        if !call.is_empty() {
+            w["appliedCalls"].as_array_mut().unwrap().push(json!(call));
+        }
+        save_workspace(db, task, &w)?;
+        return Ok(json!({
+            "staged": true,
+            "updated": true,
+            "summary": args["summary"],
+            "message": "已更新该暂存剧情的记录与选项；当前尚未改变故事"
+        }));
     }
     w["turns"].as_array_mut().unwrap().push(staged);
     if !w["appliedCalls"].is_array() {
@@ -1435,23 +1492,56 @@ pub(crate) fn stage_route(
         .map(str::to_owned)
         .unwrap_or(head(db, plan)?);
     node(db, &plan.world_id, &node_id)?;
+    let route_name = text(args, "name").trim().to_owned();
+    let want_activate = args["activate"] == true;
     let fp = crate::pi_store::arguments_hash(&json!({
         "name": args["name"],
         "headId": node_id,
-        "activate": args["activate"] == true,
+        "activate": want_activate,
     }));
-    if let Some(existing) = w["routes"].as_array().and_then(|a| {
-        a.iter().find(|r| {
-            r["_fingerprint"] == fp || (r["name"] == args["name"] && r["headId"] == node_id)
-        })
-    }) {
-        return Ok(json!({"staged":true,"routeId":existing["id"],"summary":args["summary"],"reused":true,"deduped":true}));
+    if !w["routes"].is_array() {
+        w["routes"] = json!([]);
+    }
+    // Only deduplicate/update by name when `name` is non-empty, and apply `activate` updates in place
+    // so switching to an already-staged route works and two unnamed forks stay distinct (R43 F7).
+    if !route_name.is_empty() {
+        let routes = w["routes"].as_array_mut().unwrap();
+        if let Some(idx) = routes
+            .iter()
+            .position(|r| text(r, "name").trim() == route_name && r["headId"] == node_id)
+        {
+            let unchanged = routes[idx]["_fingerprint"] == fp
+                && routes[idx]["rebaseConflicts"].as_array().is_none_or(Vec::is_empty)
+                && routes[idx]["needsRelocation"] != true;
+            let existing_id = routes[idx]["id"].clone();
+            if unchanged {
+                return Ok(json!({"staged":true,"routeId":existing_id,"summary":args["summary"],"reused":true,"deduped":true}));
+            }
+            if want_activate {
+                for other in routes.iter_mut() {
+                    other["activate"] = false.into();
+                }
+            }
+            routes[idx]["activate"] = want_activate.into();
+            routes[idx]["summary"] = args["summary"].clone();
+            routes[idx]["_fingerprint"] = fp.into();
+            if let Some(obj) = routes[idx].as_object_mut() {
+                obj.remove("rebaseConflicts");
+                obj.remove("needsRelocation");
+            }
+            save_workspace(db, task, &w)?;
+            return Ok(json!({"staged":true,"updated":true,"routeId":existing_id,"summary":args["summary"]}));
+        }
+    }
+    if want_activate {
+        if let Some(routes) = w["routes"].as_array_mut() {
+            for other in routes.iter_mut() {
+                other["activate"] = false.into();
+            }
+        }
     }
     let new = id();
-    let route = json!({"id":new,"name":args["name"],"headId":node_id,"activate":args["activate"]==true,"summary":args["summary"],"callId":call,"_fingerprint":fp});
-    if !w["routes"].is_array() {
-        w["routes"] = json!([])
-    }
+    let route = json!({"id":new,"name":args["name"],"headId":node_id,"activate":want_activate,"summary":args["summary"],"callId":call,"_fingerprint":fp});
     w["routes"].as_array_mut().unwrap().push(route);
     save_workspace(db, task, &w)?;
     Ok(json!({"staged":true,"routeId":new,"summary":args["summary"]}))
@@ -1548,26 +1638,89 @@ pub(crate) fn compact_changes(w: &Value) -> Vec<Value> {
     }
     out
 }
+fn slim_book_preview_pair(before: &Value, after: &Value) -> (Value, Value) {
+    let mut b_out = Map::new();
+    let mut a_out = Map::new();
+    for key in ["id", "title", "format"] {
+        if before.get(key) != after.get(key) || key == "id" || key == "title" {
+            if let Some(v) = before.get(key) {
+                b_out.insert(key.into(), v.clone());
+            }
+            if let Some(v) = after.get(key) {
+                a_out.insert(key.into(), v.clone());
+            }
+        }
+    }
+    let b_secs = before["data"]["sections"].as_array();
+    let a_secs = after["data"]["sections"].as_array();
+    if let (Some(bs), Some(as_)) = (b_secs, a_secs) {
+        let max_len = bs.len().max(as_.len());
+        let mut changed_b = Vec::new();
+        let mut changed_a = Vec::new();
+        for idx in 0..max_len {
+            let bv = bs.get(idx);
+            let av = as_.get(idx);
+            if bv != av {
+                if let Some(item) = bv {
+                    let mut cloned = item.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.insert("section".into(), json!(idx));
+                    }
+                    changed_b.push(cloned);
+                }
+                if let Some(item) = av {
+                    let mut cloned = item.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.insert("section".into(), json!(idx));
+                    }
+                    changed_a.push(cloned);
+                }
+            }
+        }
+        b_out.insert("data".into(), json!({ "sections": changed_b }));
+        a_out.insert("data".into(), json!({ "sections": changed_a }));
+    }
+    (Value::Object(b_out), Value::Object(a_out))
+}
+
+fn strip_internal_preview_fields(value: &Value) -> Value {
+    let mut clean = value.clone();
+    if let Some(obj) = clean.as_object_mut() {
+        for internal in ["_fingerprint", "_agentCall", "callId"] {
+            obj.remove(internal);
+        }
+    }
+    clean
+}
+
 pub(crate) fn preview_changes(w: &Value) -> Vec<Value> {
     let mut details = vec![];
     for edit in w["edits"].as_array().into_iter().flatten() {
         let has_conflicts = edit["rebaseConflicts"].as_array().is_some_and(|v| !v.is_empty());
         let needs_relocation = edit["needsRelocation"] == true;
         if edit["after"]==edit["original"] && !has_conflicts && !needs_relocation {continue;}
-        let mut item = json!({"kind":edit["kind"],"id":edit["id"],"routeId":edit["routeId"],"summary":edit["summaries"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("；"),"before":edit["original"],"after":edit["after"]});
+        // Never copy untouched chapters or search chunks of a multi-megabyte book into every poll/preview (R43 F8).
+        let (before_val, after_val) = if text(edit, "kind") == "book" {
+            slim_book_preview_pair(&edit["original"], &edit["after"])
+        } else {
+            (edit["original"].clone(), edit["after"].clone())
+        };
+        let mut item = json!({"kind":edit["kind"],"id":edit["id"],"routeId":edit["routeId"],"summary":edit["summaries"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("；"),"before":before_val,"after":after_val});
         if has_conflicts { item["rebaseConflicts"] = edit["rebaseConflicts"].clone(); }
         if needs_relocation { item["needsRelocation"] = true.into(); }
         details.push(item);
     }
     for turn in w["turns"].as_array().into_iter().flatten() {
-        let mut item = json!({"kind":"story","summary":turn["summary"],"before":null,"after":turn,"narrative":turn["narrative"]});
+        let clean_turn = strip_internal_preview_fields(turn);
+        let mut item = json!({"kind":"story","summary":turn["summary"],"before":null,"after":clean_turn,"narrative":turn["narrative"]});
         if turn["rebaseConflicts"].as_array().is_some_and(|v| !v.is_empty()) {
             item["rebaseConflicts"] = turn["rebaseConflicts"].clone();
         }
         details.push(item);
     }
     for route in w["routes"].as_array().into_iter().flatten() {
-        let mut item = json!({"kind":"line","id":route["id"],"summary":route["summary"],"before":null,"after":route});
+        let clean_route = strip_internal_preview_fields(route);
+        let mut item = json!({"kind":"line","id":route["id"],"summary":route["summary"],"before":null,"after":clean_route});
         if route["rebaseConflicts"].as_array().is_some_and(|v| !v.is_empty()) {
             item["rebaseConflicts"] = route["rebaseConflicts"].clone();
         }
@@ -1592,15 +1745,18 @@ fn scope_book_preview(plan: &RunPlan, value: &mut Value) {
         let kept: Vec<Value> = items
             .iter()
             .enumerate()
-            .filter(|(idx, _)| in_range(*idx as u64))
-            .map(|(idx, item)| {
+            .filter_map(|(idx, item)| {
+                let sec_num = item["section"].as_u64().unwrap_or(idx as u64);
+                if !in_range(sec_num) {
+                    return None;
+                }
                 let mut cloned = item.clone();
-                if from.unwrap_or(0) > 0 {
+                if from.unwrap_or(0) > 0 || item.get("section").is_some() {
                     if let Some(obj) = cloned.as_object_mut() {
-                        obj.insert("section".into(), json!(idx));
+                        obj.insert("section".into(), json!(sec_num));
                     }
                 }
-                cloned
+                Some(cloned)
             })
             .collect();
         *items = kept;

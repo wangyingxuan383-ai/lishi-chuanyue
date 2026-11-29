@@ -60,7 +60,40 @@ pub struct BookFile {
     data: String,
 }
 static BOOK_IMPORTS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
-static LAST_IMPORTED_PDF: Mutex<Option<(String, Arc<Vec<u8>>)>> = Mutex::new(None);
+static LAST_IMPORTED_PDF: Mutex<Option<(String, std::time::Instant, Arc<Vec<u8>>)>> = Mutex::new(None);
+const PDF_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn store_cached_pdf(request_id: String, bytes: Arc<Vec<u8>>) {
+    if let Ok(mut slot) = LAST_IMPORTED_PDF.lock() {
+        *slot = Some((request_id, std::time::Instant::now(), bytes));
+    }
+}
+
+fn take_cached_pdf(request_id: &str) -> Option<Arc<Vec<u8>>> {
+    let mut slot = LAST_IMPORTED_PDF.lock().ok()?;
+    if slot
+        .as_ref()
+        .is_some_and(|(_, created_at, _)| created_at.elapsed() > PDF_CACHE_TTL)
+    {
+        *slot = None;
+        return None;
+    }
+    if slot.as_ref().is_some_and(|(id, _, _)| id == request_id) {
+        return slot.take().map(|(_, _, bytes)| bytes);
+    }
+    None
+}
+
+fn clear_cached_pdf(request_id: &str) {
+    if let Ok(mut slot) = LAST_IMPORTED_PDF.lock() {
+        if slot
+            .as_ref()
+            .is_some_and(|(id, created_at, _)| id == request_id || created_at.elapsed() > PDF_CACHE_TTL)
+        {
+            *slot = None;
+        }
+    }
+}
 
 fn is_pdf_header(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(8192)];
@@ -119,6 +152,7 @@ impl Drop for BookImport {
 
 #[tauri::command]
 pub fn file_cancel_book(request_id: String) {
+    clear_cached_pdf(&request_id);
     if let Some(map) = BOOK_IMPORTS.get() {
         if let Ok(map) = map.lock() {
             if let Some(cancelled) = map.get(&request_id) {
@@ -195,9 +229,12 @@ pub async fn file_import_book(
         }
         operation.check()?;
         if is_pdf_header(&bytes) {
-            if let Ok(mut slot) = LAST_IMPORTED_PDF.lock() {
-                *slot = Some((request_id_clone, Arc::new(bytes.clone())));
-            }
+            store_cached_pdf(request_id_clone.clone(), Arc::new(bytes.clone()));
+            let evict_id = request_id_clone;
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(PDF_CACHE_TTL + std::time::Duration::from_secs(1)).await;
+                clear_cached_pdf(&evict_id);
+            });
         }
         Ok(Some(BookFile {
             name,
@@ -223,16 +260,15 @@ pub async fn file_extract_pdf(
                 .filter(|s| !s.is_empty());
             match wanted {
                 Some(id) => {
-                    let found = LAST_IMPORTED_PDF.lock().ok().and_then(|slot| {
-                        slot.as_ref()
-                            .filter(|(k, _)| k == id)
-                            .map(|(_, b)| Arc::clone(b))
-                    });
+                    let found = take_cached_pdf(id);
                     Some(found.ok_or_else(|| PlatformError::new("pdf_cache_miss", "未命中导入缓存"))?)
                 }
                 None => None,
             }
         } else {
+            if let Some(id) = cached_request_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                clear_cached_pdf(id);
+            }
             None
         };
         let decoded;
@@ -788,5 +824,24 @@ mod tests {
         let capped = sanitize_export_name_with_fallback(&huge, "world.lishi.json");
         assert!(capped.ends_with(".lishi.json"));
         assert!(capped.len() <= 255);
+    }
+
+    #[test]
+    fn pdf_import_cache_evicts_immediately_on_extract_or_cancel() {
+        let payload = Arc::new(b"%PDF-1.7 sample".to_vec());
+        store_cached_pdf("req-extract".into(), Arc::clone(&payload));
+        let taken = take_cached_pdf("req-extract").expect("first take hits cache");
+        assert_eq!(&*taken, b"%PDF-1.7 sample");
+        assert!(
+            take_cached_pdf("req-extract").is_none(),
+            "PDF bytes must not remain resident after extraction (R43 H11)"
+        );
+
+        store_cached_pdf("req-cancel".into(), payload);
+        file_cancel_book("req-cancel".into());
+        assert!(
+            take_cached_pdf("req-cancel").is_none(),
+            "cancelling book import must immediately evict cached PDF bytes"
+        );
     }
 }

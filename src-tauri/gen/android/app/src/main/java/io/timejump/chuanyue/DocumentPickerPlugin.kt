@@ -8,6 +8,7 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
 import app.tauri.annotation.ActivityCallback
@@ -232,6 +233,7 @@ class DocumentPickerPlugin(private val ownerActivity: Activity) : Plugin(ownerAc
     ) {
         var callbackReceived: Boolean = false
         var timedOut: Boolean = false
+        var timedOutAtMs: Long = 0L
         lateinit var timeout: Runnable
         lateinit var quarantineWatch: Runnable
     }
@@ -306,7 +308,16 @@ class DocumentPickerPlugin(private val ownerActivity: Activity) : Plugin(ownerAc
                     if (pending !== current || current.token != token) return@Runnable
                     if (current.callbackReceived) {
                         releaseSlot(current)
-                    } else if (!ownerActivity.isInMultiWindowMode && ownerActivity.hasWindowFocus()) {
+                        return@Runnable
+                    }
+                    if (current.timedOut) {
+                        val elapsed = SystemClock.elapsedRealtime() - current.timedOutAtMs
+                        if ((ownerActivity.isInMultiWindowMode && ownerActivity.hasWindowFocus() && elapsed >= 15_000L) || elapsed >= 60_000L) {
+                            releaseSlot(current)
+                            return@Runnable
+                        }
+                    }
+                    if (!ownerActivity.isInMultiWindowMode && ownerActivity.hasWindowFocus()) {
                         scheduleReturnCheck(current, token, RETURN_CALLBACK_GRACE_MS, allowRetry = true)
                     } else if (!ownerActivity.isFinishing && !ownerActivity.isDestroyed) {
                         handler.postDelayed(current.quarantineWatch, RETURN_FOCUS_RETRY_MS)
@@ -319,6 +330,7 @@ class DocumentPickerPlugin(private val ownerActivity: Activity) : Plugin(ownerAc
                         // Resolve the JS Invoke on timeout, but keep the slot quarantined while
                         // Picker #1 may still own Tauri's global startActivityForResultCallback.
                         current.timedOut = true
+                        current.timedOutAtMs = SystemClock.elapsedRealtime()
                         current.gate.timedOut()
                         if (current.callbackReceived) {
                             releaseSlot(current)

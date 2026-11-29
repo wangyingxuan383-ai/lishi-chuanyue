@@ -5,6 +5,8 @@ import { randomUUID } from "node:crypto";
 import { auxModelSpec } from "./context-budget.mjs";
 export const PROGRESS_REVIEW_VERSION="1.0.0";
 function extractBalancedJsonObject(raw) {
+  let firstCandidate = null;
+  let lastDecisionCandidate = null;
   for (let start = raw.indexOf("{"); start !== -1; start = raw.indexOf("{", start + 1)) {
     let depth = 0;
     let inString = false;
@@ -26,7 +28,12 @@ function extractBalancedJsonObject(raw) {
         if (depth === 0) {
           try {
             const parsed = JSON.parse(raw.slice(start, i + 1));
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              firstCandidate ??= parsed;
+              if (["continue", "replan", "pause", "ask_user"].includes(parsed.decision)) {
+                lastDecisionCandidate = parsed;
+              }
+            }
           } catch {
             /* keep scanning for next candidate */
           }
@@ -35,7 +42,7 @@ function extractBalancedJsonObject(raw) {
       }
     }
   }
-  return null;
+  return lastDecisionCandidate ?? firstCandidate;
 }
 export function parseReview(text) {
   const withoutThink = String(text ?? "")

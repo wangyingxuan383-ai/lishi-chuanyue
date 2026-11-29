@@ -90,30 +90,44 @@ struct ActiveCompanionRun {
 
 impl ActiveCompanionRun {
     fn bump(&self, mutate: impl FnOnce(&mut LiveState)) {
-        {
-            let mut live = lock_unpoison(&self.live);
-            mutate(&mut live);
-            live.seq = live.seq.saturating_add(1);
-        }
+        self.set_quietly(mutate);
         self.notify.notify_waiters();
+    }
+
+    /** Changes the live state without telling watchers yet (the end of a run is announced only
+     * after the reply is saved; R43 E6). */
+    fn set_quietly(&self, mutate: impl FnOnce(&mut LiveState)) {
+        let mut live = lock_unpoison(&self.live);
+        mutate(&mut live);
+        live.seq = live.seq.saturating_add(1);
     }
 
     fn snapshot_json(&self) -> Value {
         let live = lock_unpoison(&self.live);
-        let done = live.status != "streaming";
+        // Report finished only once settled in SQLite, so neither watchers nor pollers observe
+        // a completed run before its message is saved and the session is unlocked (R43 E6).
+        let done = live.status != "streaming" && live.settled_in_db;
+        let shown_status = if done { live.status.as_str() } else { "streaming" };
+        let shown_phase = if done {
+            live.phase.as_str()
+        } else if live.phase == "done" {
+            "writing"
+        } else {
+            live.phase.as_str()
+        };
         json!({
             "runId": self.run_id,
             "sessionId": self.session_id,
             "messageId": self.run_id,
             "seq": live.seq,
-            "status": live.status,
-            "phase": live.phase,
+            "status": shown_status,
+            "phase": shown_phase,
             "content": live.content,
             "thinking": live.thinking,
             "steps": live.steps,
             "citations": live.citations,
             "usage": live.usage,
-            "errorText": live.error_text,
+            "errorText": if done { live.error_text.clone() } else { None },
             "done": done,
         })
     }
@@ -261,7 +275,12 @@ fn detect_refusal(reply: &Completion, visible_text: &str) -> bool {
                 "i am sorry, but i cannot assist",
             ]
             .iter()
-            .any(|phrase| lower.starts_with(phrase)))
+            .any(|phrase| lower.starts_with(phrase))
+            // A role's own line (“抱歉，我无法提供更多了，殿下”) is not a refusal: a refusal
+            // talks about the request or the rules (R43 E8).
+            && ["请求", "政策", "准则", "规定", "这类内容", "此类内容", "相关内容", "该内容", "assist", "request", "policy", "guideline"]
+                .iter()
+                .any(|word| lower.contains(word)))
 }
 
 fn read_world_snapshot_db(
@@ -477,14 +496,32 @@ fn build_wire_messages(
     }
     window.reverse();
 
+    let root_msg_id = branch_messages.first().and_then(|m| m["id"].as_str());
     if window
         .first()
         .is_some_and(|m| m["role"].as_str() == Some("assistant"))
     {
-        leading_greeting = window
-            .remove(0)["content"]
-            .as_str()
-            .map(|s| s.trim().to_owned());
+        let first = window[0];
+        let is_root_greeting = start_idx == 0
+            && root_msg_id.is_some()
+            && first["id"].as_str() == root_msg_id
+            && first["parentId"].is_null();
+        if is_root_greeting {
+            leading_greeting = window
+                .remove(0)["content"]
+                .as_str()
+                .map(|s| s.trim().to_owned());
+        } else {
+            // An assistant turn at the front of a clipped window is an old reply whose user turn
+            // fell outside the window, never the persona's greeting (R43 E3).
+            while window.len() > 1
+                && window
+                    .first()
+                    .is_some_and(|m| m["role"].as_str() == Some("assistant"))
+            {
+                window.remove(0);
+            }
+        }
     }
 
     let final_system = match leading_greeting.filter(|s| !s.is_empty()) {
@@ -1119,34 +1156,7 @@ impl CompanionRuntime {
             .transpose()
             .map_err(|_| invalid("备用模型配置格式无效"))?;
 
-        let prep = self.prepare_send_db(raw_session_id, &request, model, fallback_model)?;
-        let run = Arc::new(ActiveCompanionRun {
-            run_id: prep.run_id.clone(),
-            session_id: prep.session_id.clone(),
-            gear: prep.gear.clone(),
-            world_id: prep.bound_world_id.clone(),
-            model_name: prep.model.model.clone(),
-            started: Instant::now(),
-            totals: Mutex::new(UsageTotals::default()),
-            cancel: CancellationToken::new(),
-            live: Mutex::new(LiveState {
-                seq: 1,
-                status: "streaming".into(),
-                phase: "thinking".into(),
-                content: String::new(),
-                thinking: String::new(),
-                steps: vec![],
-                citations: vec![],
-                usage: None,
-                error_text: None,
-                settled_in_db: false,
-            }),
-            notify: Notify::new(),
-        });
-        {
-            let mut active = lock_unpoison(&self.active);
-            active.insert(prep.run_id.clone(), run.clone());
-        }
+        let (prep, run) = self.prepare_send_db(raw_session_id, &request, model, fallback_model)?;
 
         let response = json!({
             "runId": prep.run_id,
@@ -1171,7 +1181,7 @@ impl CompanionRuntime {
         request: &Value,
         model: ModelConfig,
         fallback_model: Option<ModelConfig>,
-    ) -> Result<PreparedRun> {
+    ) -> Result<(PreparedRun, Arc<ActiveCompanionRun>)> {
         let mut db = self.store.0.lock()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::maintenance::guard(&tx)?;
@@ -1323,12 +1333,14 @@ impl CompanionRuntime {
             .or_else(|| session.get("bookScope").filter(|v| v.is_object()).cloned());
         let book_scope_str = book_scope.as_ref().map(Value::to_string);
 
-        // Auto-title untitled default sessions on first user message.
+        // Auto-title untitled default sessions on first user message (even if role was switched beforehand; R43 E9).
         let mut next_title = session["title"].as_str().unwrap_or("新对话").to_owned();
         if existing_all.iter().all(|m| m.value["role"] != "user") {
             if let Some(u) = &user_msg_val {
                 let default_prefix = format!("与{}的对话", persona["name"].as_str().unwrap_or(""));
-                if next_title == "新对话" || next_title == default_prefix {
+                let is_auto_role_title =
+                    next_title.starts_with("与") && next_title.ends_with("的对话");
+                if next_title == "新对话" || next_title == default_prefix || is_auto_role_title {
                     next_title = u["content"]
                         .as_str()
                         .unwrap_or("新对话")
@@ -1438,7 +1450,7 @@ impl CompanionRuntime {
         });
 
         tx.commit()?;
-        Ok(PreparedRun {
+        let prep = PreparedRun {
             run_id,
             session_id,
             gear,
@@ -1452,7 +1464,34 @@ impl CompanionRuntime {
             messages: wire_messages,
             user_message: user_msg_val,
             assistant_message,
-        })
+        };
+        // Register the active run while still holding `db` (`store.0`), so busy-checking and
+        // registration share one critical section with no gap for a concurrent send (R43 E10).
+        let run = Arc::new(ActiveCompanionRun {
+            run_id: prep.run_id.clone(),
+            session_id: prep.session_id.clone(),
+            gear: prep.gear.clone(),
+            world_id: prep.bound_world_id.clone(),
+            model_name: prep.model.model.clone(),
+            started: Instant::now(),
+            totals: Mutex::new(UsageTotals::default()),
+            cancel: CancellationToken::new(),
+            live: Mutex::new(LiveState {
+                seq: 1,
+                status: "streaming".into(),
+                phase: "thinking".into(),
+                content: String::new(),
+                thinking: String::new(),
+                steps: vec![],
+                citations: vec![],
+                usage: None,
+                error_text: None,
+                settled_in_db: false,
+            }),
+            notify: Notify::new(),
+        });
+        lock_unpoison(&self.active).insert(prep.run_id.clone(), run.clone());
+        Ok((prep, run))
     }
 
     async fn execute_run(&self, mut prep: PreparedRun, run: Arc<ActiveCompanionRun>) {
@@ -1465,13 +1504,13 @@ impl CompanionRuntime {
 
         match outcome {
             Ok(()) => {
-                run.bump(|live| {
+                run.set_quietly(|live| {
                     live.status = "done".into();
                     live.phase = "done".into();
                 });
             }
             Err(Error::Cancelled) => {
-                run.bump(|live| {
+                run.set_quietly(|live| {
                     live.status = "cancelled".into();
                     live.phase = "done".into();
                     for step in &mut live.steps {
@@ -1484,7 +1523,7 @@ impl CompanionRuntime {
             }
             Err(err) => {
                 let msg = err.to_string();
-                run.bump(|live| {
+                run.set_quietly(|live| {
                     live.status = "failed".into();
                     live.phase = "done".into();
                     live.error_text = Some(msg);
@@ -1501,9 +1540,11 @@ impl CompanionRuntime {
             *lock_unpoison(&run.totals) = totals.clone();
         }
         let elapsed_ms = run.started.elapsed().as_millis() as u64;
+        // Save first, then free the session, then announce the end: a watcher that sees “done”
+        // finds the reply stored and may send the next message at once.
         let _ = settle_run_db(&self.store.0, &run, &totals, elapsed_ms);
         lock_unpoison(&self.active).remove(&run.run_id);
-        run.notify.notify_waiters();
+        run.bump(|_| {});
     }
 
     async fn call_model_streaming(
@@ -1936,7 +1977,7 @@ impl CompanionRuntime {
                 notified.as_mut().enable();
                 let ready = {
                     let live = lock_unpoison(&run.live);
-                    live.seq > after_seq || live.status != "streaming"
+                    live.seq > after_seq || (live.status != "streaming" && live.settled_in_db)
                 };
                 if !ready {
                     let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
@@ -2101,7 +2142,7 @@ impl CompanionRuntime {
             .map_err(|_| invalid("请先配置可用的 AI 服务与模型"))?;
         let keep_recent = request["keepRecent"].as_u64().unwrap_or(6).clamp(2, 12) as usize;
 
-        let (real_id, bound_world_id, prior_summary, to_summarize, up_to_msg_id) = {
+        let (real_id, bound_world_id, prior_summary, to_summarize, up_to_msg_id, _compact_guard) = {
             let db = self.store.0.lock()?;
             ensure_schema_db(&db)?;
             let session =
@@ -2121,6 +2162,12 @@ impl CompanionRuntime {
                     });
                 }
             }
+            // From here on every way out, an error from `?` included, frees the session again;
+            // before, a failed read left it marked as compacting until restart (R43 E11).
+            let compact_guard = CompactGuard {
+                set: &self.compacting,
+                session_id: real_id.clone(),
+            };
             let all = load_session_messages_db(&db, &real_id)?;
             let (_, branch) = project_active_branch(&all, session["activeLeafId"].as_str());
             let done_msgs: Vec<Value> = branch
@@ -2132,7 +2179,6 @@ impl CompanionRuntime {
                 })
                 .collect();
             if done_msgs.len() <= keep_recent {
-                lock_unpoison(&self.compacting).remove(&real_id);
                 return Err(invalid("当前对话还不长，无需压缩摘要"));
             }
             let split_at = done_msgs.len() - keep_recent;
@@ -2158,7 +2204,6 @@ impl CompanionRuntime {
             };
             let slice = done_msgs[slice_start..split_at].to_vec();
             if slice.is_empty() {
-                lock_unpoison(&self.compacting).remove(&real_id);
                 return Ok(json!({
                     "session": session,
                     "summaryText": session["summaryText"],
@@ -2171,11 +2216,8 @@ impl CompanionRuntime {
                 prior,
                 slice,
                 up_to,
+                compact_guard,
             )
-        };
-        let _compact_guard = CompactGuard {
-            set: &self.compacting,
-            session_id: real_id.clone(),
         };
 
         let transcript = to_summarize
@@ -2417,6 +2459,7 @@ fn dispatch_store_op(rt: &CompanionRuntime, request: &Value) -> Result<Value> {
                 .as_str()
                 .or_else(|| request["sessionId"].as_str())
                 .ok_or_else(|| invalid("缺少会话标识"))?;
+            store.ensure_no_live_pi_task(id)?;
             rt.cancel_session_runs(id);
             store.delete_session(id)
         }
@@ -3071,5 +3114,151 @@ mod tests {
             .unwrap();
         assert_eq!(deleted["deleted"], true);
         assert!(run_handle.cancel.is_cancelled(), "session_delete must cancel active background runs");
+    }
+
+    #[tokio::test]
+    async fn r43_companion_e2_e3_e6_e9_e12_regressions() {
+        let store = setup_db();
+        let fake = FakeModel::new(vec![ScriptedTurn::Chat {
+            thinking: "",
+            text: "李太白的回复",
+        }]);
+        let rt = Arc::new(CompanionRuntime::new(store.clone(), fake));
+
+        // 1. E9: Switching persona in an empty session updates default title, and first user message auto-titles.
+        let p_saved = rt
+            .dispatch(json!({
+                "op": "persona_save",
+                "persona": {
+                    "id": "custom-libai",
+                    "name": "李太白",
+                    "roleKind": "npc",
+                    "systemPrompt": "你是李太白。",
+                    "greeting": "举杯邀明月。"
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(p_saved["persona"]["name"], "李太白");
+        let created = rt.dispatch(json!({"op": "session_create"})).await.unwrap();
+        let sid = created["session"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["session"]["title"], "与灵犀的对话");
+        let switched = rt
+            .dispatch(json!({"op": "session_update", "id": sid, "personaId": "custom-libai"}))
+            .await
+            .unwrap();
+        assert_eq!(switched["session"]["title"], "与李太白的对话");
+        let sent = rt
+            .dispatch(json!({"op": "send", "sessionId": sid, "text": "长安月色如何？", "model": model_cfg()}))
+            .await
+            .unwrap();
+        let rid = sent["runId"].as_str().unwrap();
+        loop {
+            let s = rt.dispatch(json!({"op": "snapshot", "runId": rid, "afterSeq": 0, "waitMs": 200})).await.unwrap();
+            if s["done"] == true {
+                break;
+            }
+        }
+        let detail = rt.dispatch(json!({"op": "session_detail", "id": sid})).await.unwrap();
+        assert_eq!(detail["session"]["title"], "长安月色如何？");
+
+        // 2. E3: Clipped sliding window starting on an old `assistant` turn never injects it as 【开场白】.
+        let mut branch = vec![json!({"id": "g0", "parentId": null, "role": "assistant", "status": "done", "content": "真正的开场问候"})];
+        for i in 1..=12 {
+            branch.push(json!({"id": format!("u{i}"), "parentId": format!("prev{i}"), "role": "user", "status": "done", "content": format!("第{i}问")}));
+            branch.push(json!({"id": format!("a{i}"), "parentId": format!("u{i}"), "role": "assistant", "status": "done", "content": format!("旧回复{i}")}));
+        }
+        branch.push(json!({"id": "u13", "parentId": "a12", "role": "user", "status": "done", "content": "最新一问"}));
+        let clipped_wire = build_wire_messages("基础规则".into(), &branch, None, 6, 8000);
+        let sys_text = clipped_wire[0]["content"].as_str().unwrap();
+        assert!(!sys_text.contains("【开场白】") && !sys_text.contains("旧回复"), "clipped assistant turn must not become greeting: {sys_text}");
+        assert_eq!(clipped_wire[1]["role"], "user");
+        let unclipped_wire = build_wire_messages("基础规则".into(), &branch[..2], None, 16, 8000);
+        assert!(unclipped_wire[0]["content"].as_str().unwrap().contains("【开场白】\n真正的开场问候"));
+
+        // 3. E6: `snapshot_json` stays `streaming` / `done: false` until `settled_in_db == true`.
+        let unsettled = ActiveCompanionRun {
+            run_id: "r-e6".into(),
+            session_id: sid.clone(),
+            gear: "chat".into(),
+            world_id: None,
+            model_name: "m".into(),
+            started: Instant::now(),
+            totals: Mutex::new(UsageTotals::default()),
+            cancel: CancellationToken::new(),
+            live: Mutex::new(LiveState {
+                seq: 2,
+                status: "done".into(),
+                phase: "done".into(),
+                content: "写完但还没提交数据库".into(),
+                thinking: String::new(),
+                steps: vec![],
+                citations: vec![],
+                usage: None,
+                error_text: None,
+                settled_in_db: false,
+            }),
+            notify: Notify::new(),
+        };
+        let snap_before = unsettled.snapshot_json();
+        assert_eq!(snap_before["done"], false);
+        assert_eq!(snap_before["status"], "streaming");
+
+        // 4. E2 + E12: Deleting a companion session rejects live `pi_tasks`, and once settled removes linked `pi_sessions` so no `pi:<id>` ghost reappears.
+        {
+            let db = store.lock().unwrap();
+            db.execute_batch(
+                "INSERT INTO worlds(id,title,era_id,created_at,updated_at,played_at) VALUES('w-e2','世界','free','t','t','t');
+                 INSERT INTO nodes(id,world_id,seq,kind,created_at) VALUES('n-e2','w-e2',0,'opening','t');
+                 INSERT INTO lines(id,world_id,name,node_id,created_at) VALUES('l-e2','w-e2','主线','n-e2','t');",
+            ).unwrap();
+        }
+        let pi_store = crate::pi_store::PiStore(store.clone());
+        pi_store
+            .create_session(&crate::pi_store::NewSession {
+                id: "pis-e2".into(),
+                world_id: "w-e2".into(),
+                line_id: "l-e2".into(),
+                title: "改档会话".into(),
+                session_file: None,
+            })
+            .unwrap();
+        let future_exp = crate::execution_lease::now_ms() + 60_000;
+        pi_store
+            .create_task(&crate::pi_store::NewTask {
+                id: "pit-e2".into(),
+                session_id: "pis-e2".into(),
+                text: "改档要求".into(),
+                policy: "preview".into(),
+                read_only: false,
+                base: json!({}),
+                world_version: "v1".into(),
+                model: json!({"model": "test"}),
+                metadata: json!({}),
+                lease: json!({"expiresAtMs": future_exp}),
+                host_owner: "owner".into(),
+            })
+            .unwrap();
+        {
+            let db = store.lock().unwrap();
+            db.execute("UPDATE pi_tasks SET status='running' WHERE id='pit-e2'", []).unwrap();
+            db.execute(
+                "UPDATE companion_sessions SET pi_session_id='pis-e2' WHERE id=?1",
+                [&sid],
+            ).unwrap();
+        }
+        let blocked = rt.dispatch(json!({"op": "session_delete", "id": sid})).await;
+        assert!(blocked.is_err(), "active pi_task must block deleting the session");
+        let blocked_legacy = rt.dispatch(json!({"op": "session_delete", "id": "pi:pis-e2"})).await;
+        assert!(blocked_legacy.is_err(), "active pi_task must also block deleting via pi: prefix");
+
+        {
+            let db = store.lock().unwrap();
+            db.execute("UPDATE pi_tasks SET status='committed', lease_json='{}' WHERE id='pit-e2'", []).unwrap();
+        }
+        let ok_del = rt.dispatch(json!({"op": "session_delete", "id": sid})).await.unwrap();
+        assert_eq!(ok_del["deleted"], true);
+        let remaining = rt.dispatch(json!({"op": "session_list"})).await.unwrap();
+        assert_eq!(remaining["sessions"].as_array().unwrap().len(), 0, "no legacy pi:pis-e2 ghost may resurrect");
     }
 }

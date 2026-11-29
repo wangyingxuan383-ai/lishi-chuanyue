@@ -344,7 +344,9 @@ function NewNote({ bookId, worldId, story, sections, totalSections, position, dr
   const [kind, setKind] = useState<NoteKind>(draft?.kind ?? start?.kind ?? "plot");
   const [from, setFrom] = useState(initRange.from);
   const [to, setTo] = useState(initRange.to);
-  const rangeTouched = useRef(!!draft || !!initialRange);
+  // A given range counts as chosen only once the chapters are known: before that it would be
+  // clamped to the first chapter and then never put back (R43 D1).
+  const rangeTouched = useRef((!!draft || !!initialRange) && sections.length > 0);
   const [subject, setSubject] = useState(draft?.scope.subject ?? start?.subject ?? ""), [aliases, setAliases] = useState(draft?.scope.aliases?.join("、") ?? start?.aliases?.join("、") ?? "");
   const [question, setQuestion] = useState(draft?.scope.question ?? "");
   const [title, setTitle] = useState(draft ? `${Array.from(draft.title).slice(0, 34).join("")}（已整理）` : "");
@@ -361,6 +363,7 @@ function NewNote({ bookId, worldId, story, sections, totalSections, position, dr
       const next = computeInitialRange();
       setFrom(next.from);
       setTo(next.to);
+      if (draft || initialRange) rangeTouched.current = true;
     } else {
       setFrom((f) => Math.min(last, f));
       setTo((t) => (story ? last : Math.min(last, t)));

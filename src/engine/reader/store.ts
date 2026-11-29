@@ -534,12 +534,16 @@ export async function removeReaderHighlight(repo: Repo, id: string): Promise<voi
   await repo.platform.sql.batch([{ sql: "DELETE FROM reader_highlights WHERE id = ?", params: [id] }]);
 }
 
-function formatHighlightDate(iso: string): string {
-  const m = /^(\d{4}-\d{2}-\d{2})/.exec(iso.trim());
-  if (m) return m[1];
+/** The day on the device's own clock: stored times are UTC, and an early-morning mark in
+ * Beijing would otherwise show the day before (R43 G12). */
+export function formatHighlightDate(iso: string): string {
   const parsed = Date.parse(iso);
-  if (!Number.isFinite(parsed)) return "未知日期";
-  return new Date(parsed).toISOString().slice(0, 10);
+  if (!Number.isFinite(parsed)) {
+    const m = /^(\d{4}-\d{2}-\d{2})/.exec(iso.trim());
+    return m ? m[1]! : "未知日期";
+  }
+  const d = new Date(parsed);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 function wrapBookTitle(raw: string): string {

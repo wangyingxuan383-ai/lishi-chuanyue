@@ -29,8 +29,7 @@ export interface TtsParagraphInput {
 
 export function isSpeakableParagraph(p: TtsParagraphInput | undefined): boolean {
   if (!p || p.kind === "divider") return false;
-  const cleaned = p.text.replace(/[◇✦◆*—\-\s\u3000]/g, "");
-  return cleaned.length > 0;
+  return /[\p{L}\p{N}]/u.test(p.text);
 }
 
 export function formatSleepRemaining(seconds: number | null): string {
@@ -54,7 +53,7 @@ export interface UseReaderTtsOptions {
   jumpTarget?: TtsJumpTarget | null;
   onParagraphFocus?: (paragraphIndex: number) => void;
   onSectionEnd?: () => void | boolean | Promise<void | boolean>;
-  toast: (msg: string) => void;
+  toast: (msg: string, action?: { label: string; run: () => void }) => void;
 }
 
 export interface ReaderTtsController {
@@ -92,6 +91,17 @@ function pickChineseVoice(synth: SpeechSynthesis): SpeechSynthesisVoice | null {
     voices.find((v) => /^zh/i.test(v.lang)) ??
     null
   );
+}
+
+function cancelAndUnpauseWebSpeech(synth: SpeechSynthesis): void {
+  synth.cancel();
+  if (typeof synth.resume === "function") {
+    try {
+      synth.resume();
+    } catch {
+      /* ignore browser resume quirks after cancel */
+    }
+  }
 }
 
 export function useReaderTts({
@@ -134,6 +144,7 @@ export function useReaderTts({
 
   const seqRef = useRef(0);
   const activeUtteranceIdRef = useRef<string | null>(null);
+  const webPausedUtteranceRef = useRef(false);
   const webGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sleepDeadlineRef = useRef<number | null>(null);
   const sleepIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -156,6 +167,7 @@ export function useReaderTts({
     (opts?: { skipNativeStop?: boolean }) => {
       seqRef.current += 1;
       activeUtteranceIdRef.current = null;
+      webPausedUtteranceRef.current = false;
       if (webGuardTimerRef.current) {
         clearTimeout(webGuardTimerRef.current);
         webGuardTimerRef.current = null;
@@ -165,7 +177,7 @@ export function useReaderTts({
       }
       if (hasWebSpeech()) {
         try {
-          window.speechSynthesis.cancel();
+          cancelAndUnpauseWebSpeech(window.speechSynthesis);
         } catch {
           /* ignore web speech cancel errors */
         }
@@ -181,8 +193,17 @@ export function useReaderTts({
     statusRef.current = "unavailable";
     setSpeakingIndex(null);
     indexRef.current = null;
-    toastRef.current(MISSING_TTS_MSG);
-  }, [cancelEngines]);
+    if (platform.name === "android" && typeof platform.system.openSystemSettings === "function") {
+      toastRef.current(MISSING_TTS_MSG, {
+        label: "去语音设置",
+        run: () => {
+          void platform.system.openSystemSettings("tts").catch(() => {});
+        },
+      });
+    } else {
+      toastRef.current(MISSING_TTS_MSG);
+    }
+  }, [cancelEngines, platform.name, platform.system]);
 
   const stop = useCallback(() => {
     cancelEngines();
@@ -277,8 +298,9 @@ export function useReaderTts({
         return;
       }
       const synth = window.speechSynthesis;
+      webPausedUtteranceRef.current = false;
       try {
-        synth.cancel();
+        cancelAndUnpauseWebSpeech(synth);
       } catch {
         markUnavailable();
         return;
@@ -298,7 +320,7 @@ export function useReaderTts({
           synth.addEventListener("voiceschanged", done);
           setTimeout(done, 240);
         });
-        if (seq !== seqRef.current) return;
+        if (seq !== seqRef.current || statusRef.current !== "playing") return;
         voices = synth.getVoices?.() ?? [];
       }
 
@@ -318,6 +340,7 @@ export function useReaderTts({
       };
       utter.onend = () => {
         startedOrEnded = true;
+        webPausedUtteranceRef.current = false;
         if (webGuardTimerRef.current) {
           clearTimeout(webGuardTimerRef.current);
           webGuardTimerRef.current = null;
@@ -327,6 +350,7 @@ export function useReaderTts({
       };
       utter.onerror = (ev) => {
         startedOrEnded = true;
+        webPausedUtteranceRef.current = false;
         if (webGuardTimerRef.current) {
           clearTimeout(webGuardTimerRef.current);
           webGuardTimerRef.current = null;
@@ -338,7 +362,21 @@ export function useReaderTts({
       };
 
       try {
+        if (synth.paused && typeof synth.resume === "function") {
+          try {
+            synth.resume();
+          } catch {
+            /* ignore */
+          }
+        }
         synth.speak(utter);
+        if (synth.paused && typeof synth.resume === "function") {
+          try {
+            synth.resume();
+          } catch {
+            /* ignore */
+          }
+        }
       } catch {
         markUnavailable();
         return;
@@ -416,21 +454,13 @@ export function useReaderTts({
             if (seq !== seqRef.current) return;
             if (!ok) {
               activeUtteranceIdRef.current = null;
-              if (hasWebSpeech()) {
-                void speakWithWeb(targetIdx, text, seq);
-              } else {
-                markUnavailable();
-              }
+              markUnavailable();
             }
           })
           .catch(() => {
             if (seq !== seqRef.current) return;
             activeUtteranceIdRef.current = null;
-            if (hasWebSpeech()) {
-              void speakWithWeb(targetIdx, text, seq);
-            } else {
-              markUnavailable();
-            }
+            markUnavailable();
           });
         return;
       }
@@ -542,6 +572,7 @@ export function useReaderTts({
           pendingSectionContinueRef.current = true;
         }
       } else if (statusRef.current === "paused") {
+        cancelEngines();
         pendingJumpParaRef.current = null;
         setSpeakingIndex(targetPara);
         indexRef.current = targetPara;
@@ -628,13 +659,15 @@ export function useReaderTts({
   const pause = useCallback(() => {
     pendingSectionContinueRef.current = false;
     if (statusRef.current !== "playing") return;
-    if (platform.name !== "android" && hasWebSpeech()) {
+    if (platform.name !== "android" && hasWebSpeech() && window.speechSynthesis.speaking) {
       try {
         window.speechSynthesis.pause();
+        webPausedUtteranceRef.current = true;
         setStatus("paused");
         statusRef.current = "paused";
         return;
       } catch {
+        webPausedUtteranceRef.current = false;
         /* fallback to cancel-and-remember-index below */
       }
     }
@@ -648,8 +681,15 @@ export function useReaderTts({
       play();
       return;
     }
-    if (platform.name !== "android" && hasWebSpeech() && window.speechSynthesis.paused) {
+    if (
+      platform.name !== "android" &&
+      hasWebSpeech() &&
+      webPausedUtteranceRef.current &&
+      window.speechSynthesis.paused &&
+      window.speechSynthesis.speaking
+    ) {
       try {
+        webPausedUtteranceRef.current = false;
         window.speechSynthesis.resume();
         setStatus("playing");
         statusRef.current = "playing";
@@ -658,6 +698,7 @@ export function useReaderTts({
         /* fallback to re-speaking current paragraph */
       }
     }
+    webPausedUtteranceRef.current = false;
     speakAt(indexRef.current ?? 0);
   }, [platform.name, play, speakAt]);
 
@@ -697,9 +738,10 @@ export function useReaderTts({
       if (statusRef.current === "playing") {
         speakAt(indexRef.current ?? 0);
       } else if (statusRef.current === "paused" && hasWebSpeech()) {
-        // Cancel web utterance so resume re-speaks cleanly with the new rate
+        // Cancel & unpause web utterance so resume re-speaks cleanly with the new rate
+        webPausedUtteranceRef.current = false;
         try {
-          window.speechSynthesis.cancel();
+          cancelAndUnpauseWebSpeech(window.speechSynthesis);
         } catch {
           /* ignore */
         }

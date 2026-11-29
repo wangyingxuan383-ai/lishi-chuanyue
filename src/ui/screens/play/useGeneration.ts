@@ -113,6 +113,9 @@ export function useGeneration(d: GenerationDeps) {
   const [auto, setAuto] = useState<{ step: number; total: number; runId?: string; activeNote?: string | null } | null>(null);
   /** One message under the story at a time (AUDIT 5.1): what happened, and what to do now. */
   const [notice, setNotice] = useState<Notice | null>(null);
+  // Retry handlers are kept from the render that made them; they read the notice as it is now (R43 D4).
+  const noticeRef = useRef<Notice | null>(null);
+  noticeRef.current = notice;
   /** No new words for a while: say it is still being written (AUDIT 5.5). */
   const [slow, setSlow] = useState(false);
   /** Seconds since this passage started, for the waiting line (R28). */
@@ -323,8 +326,9 @@ export function useGeneration(d: GenerationDeps) {
     recoveryNoticeVersion.current++;
     const kind = savedKinds.current.get(id);
     const kept = savedActions.current.get(id) ?? null;
-    const prevSavedProse = !!notice && notice.runId === id && !!notice.proseSaved;
-    const prevPartial = notice && notice.runId === id ? notice.partialText ?? "" : "";
+    const current = noticeRef.current;
+    const prevSavedProse = !!current && current.runId === id && !!current.proseSaved;
+    const prevPartial = current && current.runId === id ? current.partialText ?? "" : "";
     if (kept) deps.current.clearRestoredDraft?.(kept);
     start({
       action: kept?.text.trim() ? { mode: kept.mode, text: kept.text } : null,

@@ -337,6 +337,30 @@ function Editor({ person, state, era, onClose, onClosePanel, captureReading, onS
   );
 }
 
+export function atlasClockKey(clock: EraContext["clock"]): string {
+  return JSON.stringify({
+    mode: clock.mode ?? "history",
+    clockStyle: clock.clockStyle ?? null,
+    timeStyle: clock.timeStyle ?? null,
+    hour: clock.hour,
+    label: clock.label,
+    date: clock.date ?? null,
+    anchor: clock.anchor ?? null,
+    elapsedAnchor: clock.elapsedAnchor ?? null,
+    rules: clock.rules ?? null,
+  });
+}
+
+export function atlasEffectKey(params: {
+  view: "list" | "atlas";
+  worldId?: string;
+  headId?: string;
+  clock: EraContext["clock"];
+}): string | null {
+  if (params.view !== "atlas" || !params.worldId || !params.headId) return null;
+  return `${params.worldId}\u0000${params.headId}\u0000${atlasClockKey(params.clock)}`;
+}
+
 export function People({ state, era, busy, onSave, worldId, headId, lineId, path, captureReading, onJumpNode, onContinuitySaved, onClosePanel }: {
   state: WorldState; era: EraContext; busy: boolean; onSave: (patch: TurnRecord, summary: string, expectedHeadId?: string) => Promise<void>; worldId?: string; headId?: string; lineId?: string; path?: Pick<StoryNode, "id" | "kind" | "meta">[]; captureReading?: () => void; onJumpNode?: (nodeId: string) => void; onContinuitySaved?: () => void | Promise<void>; onClosePanel?: () => void;
 }) {
@@ -422,22 +446,26 @@ export function People({ state, era, busy, onSave, worldId, headId, lineId, path
     return () => { live = false; };
   }, [game.repo, worldId, headId, path, state]);
 
+  const clockRef = useRef(era.clock);
+  clockRef.current = era.clock;
+  const atlasKey = atlasEffectKey({ view, worldId, headId, clock: era.clock });
+
   useEffect(() => {
-    if (view !== "atlas" || !worldId || !headId) return;
+    if (!atlasKey || !worldId || !headId) return;
     let live = true;
     void Promise.all([
       game.repo.path(headId),
       game.repo.chaptersOnPath(worldId, headId),
       game.repo.clocksOnPath(headId),
     ])
-      .then(([path, chapters, clocks]) => {
+      .then(([loadedPath, chapters, clocks]) => {
         if (!live) return;
         setAtlas(
           buildCharacterAtlas({
             state,
-            path,
+            path: loadedPath,
             chapters,
-            clock: era.clock,
+            clock: clockRef.current,
             clocks,
           }),
         );
@@ -448,7 +476,7 @@ export function People({ state, era, busy, onSave, worldId, headId, lineId, path
     return () => {
       live = false;
     };
-  }, [era.clock, game.repo, headId, state, view, worldId]);
+  }, [atlasKey, game.repo, headId, state, worldId]);
 
   const people = [...state.people].sort((a, b) => Number(b.alive) - Number(a.alive) || (b.lastSeenMinute ?? -1) - (a.lastSeenMinute ?? -1));
   const now = state.time.elapsedMinutes;

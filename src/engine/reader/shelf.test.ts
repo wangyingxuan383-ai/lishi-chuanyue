@@ -63,8 +63,9 @@ describe("reader shelf prefs, stats & fast summary (R36-T003)", () => {
 
     await updateBookShelfPref(repo, "book-b", { pinned: true, coverTone: 3, author: "孟元老" });
 
-    const day1 = new Date("2026-11-23T21:00:00+08:00");
-    const day2 = new Date("2026-11-24T08:00:00+08:00");
+    // Local time: reading days follow the device's own clock, whatever time zone the tests run in.
+    const day1 = new Date(2026, 10, 23, 21, 0, 0);
+    const day2 = new Date(2026, 10, 24, 8, 0, 0);
     await recordReadingSeconds(repo, "book", "book-a", 120, day1);
     await recordReadingSeconds(repo, "book", "book-a", 180, day2);
 

@@ -482,7 +482,10 @@ pub fn provider_max_tokens_rejected(status: Option<u16>, detail: &str) -> bool {
 pub(crate) fn wire_messages(messages: &[Value]) -> Vec<Value> {
     messages.iter().cloned().map(|mut message| {
         if let Some(fields) = message.as_object_mut() {
+            // Private bookkeeping fields never go to the service: strict providers reject
+            // unknown message fields with 400/422 (R43 A1).
             fields.remove("compactContent");
+            fields.remove("ephemeralLedger");
         }
         message
     }).collect()
@@ -623,6 +626,19 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn private_message_fields_never_reach_the_service() {
+        let sent = wire_messages(&[
+            json!({"role":"system","content":"规则","compactContent":"短规则"}),
+            json!({"role":"system","ephemeralLedger":true,"content":"【本次已读原文】"}),
+        ]);
+        for message in &sent {
+            let fields = message.as_object().unwrap();
+            assert!(!fields.contains_key("compactContent") && !fields.contains_key("ephemeralLedger"), "{message}");
+        }
+        assert_eq!(sent[1]["content"], "【本次已读原文】");
+    }
+
     #[test]
     fn partial_output_counts_body_and_tool_deltas_but_not_reasoning_or_usage() {
         let mut text = Accumulator::default();

@@ -38,6 +38,16 @@ function hasTextSnippet(text: string, needle: string): boolean {
   return t.length > 0 && text.includes(t);
 }
 
+function firstHighlightLine(selectedText: string): string {
+  for (const raw of selectedText.split(/\r?\n+/)) {
+    const line = raw.trim();
+    if (line && line !== "◇" && !/^[◇✦◆]{1,3}$/.test(line) && !/^◇\s+.+?\s+◇$/.test(line)) {
+      return line;
+    }
+  }
+  return selectedText.trim();
+}
+
 function resolveSectionByTitle(
   sections: { title: string }[],
   sectionIndex: number,
@@ -113,8 +123,154 @@ export async function filterExcerptsForWorldRoute(
     if (secIdx < 0 || !h.sectionTitle || built.sections[secIdx]?.title !== h.sectionTitle) {
       return false;
     }
-    return built.sections[secIdx]!.paragraphs.some((p) => hasTextSnippet(p.text, h.selectedText));
+    const firstLine = firstHighlightLine(h.selectedText);
+    return built.sections[secIdx]!.paragraphs.some(
+      (p) => hasTextSnippet(p.text, h.selectedText) || (firstLine && hasTextSnippet(p.text, firstLine)),
+    );
   });
+}
+
+export type HighlightJumpPlan =
+  | { kind: "missing" }
+  | { kind: "in_place" }
+  | {
+      kind: "navigate";
+      mode: "push" | "replace";
+      route: {
+        name: "reader";
+        bookId?: string;
+        worldId?: string;
+        lineId?: string;
+        initialSection: number;
+        initialParagraph: number;
+        initialNodeId?: string;
+      };
+    };
+
+export async function resolveHighlightJumpPlan(
+  repo: Repo,
+  h: ReaderHighlight,
+  ctx: {
+    bookId?: string | null;
+    worldId?: string | null;
+    lineId?: string | null;
+    routeNodeIds?: ReadonlySet<string>;
+    hasJumpCallback: boolean;
+  },
+): Promise<HighlightJumpPlan> {
+  if (h.targetType === "book") {
+    if (ctx.hasJumpCallback && !!ctx.bookId && h.targetId === ctx.bookId) {
+      return { kind: "in_place" };
+    }
+    return {
+      kind: "navigate",
+      mode: "push",
+      route: {
+        name: "reader",
+        bookId: h.targetId,
+        initialSection: h.sectionIndex,
+        initialParagraph: h.paragraphIndex,
+      },
+    };
+  }
+
+  if (isLineScopedNode(h.nodeId)) {
+    const hlLineId = h.nodeId.slice(LINE_NODE_PREFIX.length);
+    const wId = h.worldId || h.targetId;
+    const lineRows = await repo.platform.sql
+      .query("SELECT id FROM lines WHERE id = ? AND world_id = ? AND deleted_at IS NULL", [
+        hlLineId,
+        wId,
+      ])
+      .catch(() => []);
+    if (!lineRows[0]?.id) {
+      return { kind: "missing" };
+    }
+
+    const matchesOpenWorld = !ctx.bookId && !!ctx.worldId && h.targetId === ctx.worldId;
+    if (ctx.hasJumpCallback && matchesOpenWorld && !!ctx.lineId && hlLineId === ctx.lineId) {
+      return { kind: "in_place" };
+    }
+
+    const built = await buildNovelBook(repo, h.targetId, {
+      lineId: hlLineId,
+      includePreface: true,
+      includeChronicle: true,
+      includeActions: false,
+    }).catch(() => null);
+    let targetSec = h.sectionIndex;
+    let targetPara = h.paragraphIndex;
+    if (built) {
+      const resolvedSec = resolveSectionByTitle(built.sections, h.sectionIndex, h.sectionTitle);
+      if (resolvedSec >= 0) targetSec = resolvedSec;
+      const fullSec = built.sections[targetSec];
+      if (fullSec && h.selectedText.trim()) {
+        const needle = firstHighlightLine(h.selectedText) || h.selectedText;
+        const curP = fullSec.paragraphs[targetPara];
+        if (!curP || !hasTextSnippet(curP.text, needle)) {
+          const pHit = fullSec.paragraphs.findIndex(
+            (p) => p.kind !== "divider" && hasTextSnippet(p.text, needle),
+          );
+          if (pHit >= 0) targetPara = pHit;
+        }
+      }
+    }
+
+    return {
+      kind: "navigate",
+      mode: ctx.hasJumpCallback && matchesOpenWorld && !!ctx.lineId ? "replace" : "push",
+      route: {
+        name: "reader",
+        worldId: h.targetId,
+        lineId: hlLineId,
+        initialSection: targetSec,
+        initialParagraph: targetPara,
+      },
+    };
+  }
+
+  const resolved = await resolveHighlightRouteTarget(repo, h);
+  if (h.nodeId && !resolved.nodeExists) {
+    return { kind: "missing" };
+  }
+
+  const matchesOpenWorld = !ctx.bookId && !!ctx.worldId && h.targetId === ctx.worldId;
+  let openLineContainsNode = false;
+  if (matchesOpenWorld && ctx.lineId && h.nodeId) {
+    if (ctx.routeNodeIds) {
+      openLineContainsNode = ctx.routeNodeIds.has(h.nodeId);
+    } else {
+      const openLine = await repo.getLine(ctx.lineId).catch(() => null);
+      if (openLine && openLine.worldId === (h.worldId || h.targetId)) {
+        const path = await repo.path(openLine.nodeId).catch(() => []);
+        openLineContainsNode = path.some((n) => n.id === h.nodeId);
+      }
+    }
+  }
+
+  const effectiveTargetLineId = openLineContainsNode ? ctx.lineId! : resolved.lineId;
+  const matchesOpenLine =
+    openLineContainsNode ||
+    !effectiveTargetLineId ||
+    !ctx.lineId ||
+    effectiveTargetLineId === ctx.lineId;
+
+  if (ctx.hasJumpCallback && matchesOpenWorld && matchesOpenLine) {
+    return { kind: "in_place" };
+  }
+
+  return {
+    kind: "navigate",
+    mode: ctx.hasJumpCallback && matchesOpenWorld ? "replace" : "push",
+    route: {
+      name: "reader",
+      worldId: h.targetId,
+      ...(effectiveTargetLineId ? { lineId: effectiveTargetLineId } : {}),
+      initialSection: h.sectionIndex,
+      initialParagraph: h.paragraphIndex,
+      ...(h.nodeId ? { initialNodeId: h.nodeId } : {}),
+    },
+  };
 }
 
 export interface ExcerptsSheetProps {
@@ -209,109 +365,27 @@ export function ExcerptsSheet({
     (h.targetType === "world_novel" ? "本局故事" : "书库藏书");
 
   const jumpTo = async (h: ReaderHighlight) => {
-    if (h.targetType === "book") {
-      if (onJumpHighlight && !!bookId && h.targetId === bookId) {
-        onJumpHighlight(h);
-        onClose();
-        return;
-      }
-      onClose();
-      push({
-        name: "reader",
-        bookId: h.targetId,
-        initialSection: h.sectionIndex,
-        initialParagraph: h.paragraphIndex,
-      });
-      return;
-    }
-
-    if (isLineScopedNode(h.nodeId)) {
-      const hlLineId = h.nodeId.slice(LINE_NODE_PREFIX.length);
-      const wId = h.worldId || h.targetId;
-      const lineRows = await game.repo.platform.sql
-        .query("SELECT id FROM lines WHERE id = ? AND world_id = ? AND deleted_at IS NULL", [
-          hlLineId,
-          wId,
-        ])
-        .catch(() => []);
-      if (!lineRows[0]?.id) {
-        toast("这段原文所在回合已被删改或移入回收站，无法定位到原处");
-        return;
-      }
-
-      const matchesOpenWorld = !bookId && !!worldId && h.targetId === worldId;
-      if (onJumpHighlight && matchesOpenWorld && !!lineId && hlLineId === lineId) {
-        onJumpHighlight(h);
-        onClose();
-        return;
-      }
-
-      const built = await buildNovelBook(game.repo, h.targetId, {
-        lineId: hlLineId,
-        includePreface: true,
-        includeChronicle: true,
-        includeActions: false,
-      }).catch(() => null);
-      let targetSec = h.sectionIndex;
-      let targetPara = h.paragraphIndex;
-      if (built) {
-        const resolvedSec = resolveSectionByTitle(built.sections, h.sectionIndex, h.sectionTitle);
-        if (resolvedSec >= 0) targetSec = resolvedSec;
-        const fullSec = built.sections[targetSec];
-        if (fullSec && h.selectedText.trim()) {
-          const curP = fullSec.paragraphs[targetPara];
-          if (!curP || !hasTextSnippet(curP.text, h.selectedText)) {
-            const pHit = fullSec.paragraphs.findIndex(
-              (p) => p.kind !== "divider" && hasTextSnippet(p.text, h.selectedText),
-            );
-            if (pHit >= 0) targetPara = pHit;
-          }
-        }
-      }
-
-      onClose();
-      const targetRoute = {
-        name: "reader" as const,
-        worldId: h.targetId,
-        lineId: hlLineId,
-        initialSection: targetSec,
-        initialParagraph: targetPara,
-      };
-      if (onJumpHighlight && matchesOpenWorld && !!lineId) {
-        replace(targetRoute);
-      } else {
-        push(targetRoute);
-      }
-      return;
-    }
-
-    const resolved = await resolveHighlightRouteTarget(game.repo, h);
-    if (h.nodeId && !resolved.nodeExists) {
+    const plan = await resolveHighlightJumpPlan(game.repo, h, {
+      bookId,
+      worldId,
+      lineId,
+      routeNodeIds,
+      hasJumpCallback: Boolean(onJumpHighlight),
+    });
+    if (plan.kind === "missing") {
       toast("这段原文所在回合已被删改或移入回收站，无法定位到原处");
       return;
     }
-
-    const matchesOpenWorld = !bookId && !!worldId && h.targetId === worldId;
-    const matchesOpenLine = !resolved.lineId || !lineId || resolved.lineId === lineId;
-    if (onJumpHighlight && matchesOpenWorld && matchesOpenLine) {
-      onJumpHighlight(h);
+    if (plan.kind === "in_place") {
+      onJumpHighlight?.(h);
       onClose();
       return;
     }
-
     onClose();
-    const targetRoute = {
-      name: "reader" as const,
-      worldId: h.targetId,
-      ...(resolved.lineId ? { lineId: resolved.lineId } : {}),
-      initialSection: h.sectionIndex,
-      initialParagraph: h.paragraphIndex,
-      ...(h.nodeId ? { initialNodeId: h.nodeId } : {}),
-    };
-    if (onJumpHighlight && matchesOpenWorld) {
-      replace(targetRoute);
+    if (plan.mode === "replace") {
+      replace(plan.route);
     } else {
-      push(targetRoute);
+      push(plan.route);
     }
   };
 

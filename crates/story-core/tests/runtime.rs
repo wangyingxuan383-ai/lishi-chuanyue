@@ -2505,3 +2505,94 @@ async fn story_prose_strips_accidental_markdown_while_preserving_ask_and_player_
     assert_eq!(ask_snap.status, "previewed");
     assert_eq!(ask_snap.result.unwrap()["text"], "- **林晚照**：翠微楼掌柜。");
 }
+
+#[tokio::test]
+async fn r43_continue_record_only_ask_followup_protection_and_backup_failover_reuse() {
+    // 1. A5: `continue` with kept original prose and a reply containing ONLY `<record>` commits cleanly.
+    let f_cont = Fixture::new(vec![Step::Reply(prose("<record>{\"time\":5,\"money\":-1}</record>"))]);
+    f_cont
+        .store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE nodes SET status='interrupted', narrative='　　夜雨敲窗，灯花微落，掌柜合上账册。' WHERE id='n0'",
+            [],
+        )
+        .unwrap();
+    let mut p_cont = f_cont.plan("r43-a5-continue");
+    p_cont.kind = "continue".into();
+    p_cont.original = "　　夜雨敲窗，灯花微落，掌柜合上账册。".into();
+    p_cont.meta["targetId"] = "n0".into();
+    f_cont.engine.start(p_cont).unwrap();
+    let s_cont = f_cont.settled("r43-a5-continue").await;
+    assert_eq!(s_cont.status, "committed", "{:?}", s_cont.error);
+    let nid = s_cont.result.unwrap()["nodeId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        f_cont.text(&format!("SELECT narrative FROM nodes WHERE id='{nid}'")),
+        "　　夜雨敲窗，灯花微落，掌柜合上账册。"
+    );
+
+    // 2. A2: `ask` with follow-up Q/A turns under a tight budget trims middle Q/A turns, never the first user story context.
+    let f_ask = Fixture::new(vec![Step::Reply(prose("【本局】林晚照仍是翠微楼掌柜。"))]);
+    let mut p_ask = f_ask.plan("r43-a2-ask-followup");
+    p_ask.kind = "ask".into();
+    p_ask.meta["budgetChars"] = 2200.into();
+    let full_story = format!("【本局核心人物】林晚照（翠微楼掌柜）\n{}", "旧日长街纪事。".repeat(120));
+    let compact_story = "【本局核心人物】林晚照（翠微楼掌柜）\n【玩家的问题】翠微楼在哪？";
+    p_ask.messages = vec![
+        json!({"role":"system","content":"你是资料员。"}),
+        json!({"role":"user","content":full_story,"compactContent":compact_story}),
+        json!({"role":"assistant","content":"前轮回答一：".repeat(80)}),
+        json!({"role":"user","content":"中间追问一：".repeat(60)}),
+        json!({"role":"assistant","content":"前轮回答二：".repeat(80)}),
+        json!({"role":"user","content":"【追问】她如今什么身份？"}),
+    ];
+    f_ask.engine.start(p_ask).unwrap();
+    let s_ask = f_ask.settled("r43-a2-ask-followup").await;
+    assert_eq!(s_ask.status, "previewed", "{:?}", s_ask.error);
+    let sent_ask = f_ask.model.requests.lock().unwrap()[0].to_string();
+    assert!(sent_ask.contains("林晚照（翠微楼掌柜）"), "first user story context must survive trimming: {sent_ask}");
+    assert!(sent_ask.contains("【追问】她如今什么身份？"), "{sent_ask}");
+
+    // 3. A4 + A15: backup service writes prose (without `<record>`), extract is interrupted (`SystemStop`) or fails,
+    // and resuming/retrying reuses the backup's prose without calling writing:0 again while keeping `proseModel`.
+    let down_503 = || Error::Provider {
+        kind: "http".into(),
+        status: Some(503),
+        message: "HTTP 503: primary overloaded".into(),
+        partial: false,
+    };
+    let f_fb = Fixture::new(vec![
+        Step::Fail(down_503()),
+        Step::Fail(down_503()),
+        Step::Reply(prose("　　备用模型写好的珍贵正文，一字不改。")),
+        Step::Fail(Error::SystemStop("切后台中断".into())),
+        Step::Reply(prose("{\"time\":5,\"money\":-2}")),
+    ]);
+    let mut p_fb = f_fb.plan("r43-a4-backup-reuse");
+    p_fb.fallback_model = Some(ModelConfig {
+        slot: "backup".into(),
+        url: "https://backup.invalid/v1/chat/completions".into(),
+        model: "backup-writer".into(),
+        aux_model: None,
+        include_usage: true,
+        max_tokens: None,
+        extra: Default::default(),
+    });
+    f_fb.engine.start(p_fb).unwrap();
+    let interrupted = f_fb.settled("r43-a4-backup-reuse").await;
+    assert_eq!(interrupted.status, "interrupted", "{:?}", interrupted.error);
+    assert_eq!(f_fb.model.count(), 4);
+
+    f_fb.engine.resume("r43-a4-backup-reuse").unwrap();
+    let resumed = f_fb.settled("r43-a4-backup-reuse").await;
+    assert_eq!(resumed.status, "committed", "{:?}", resumed.error);
+    // Only the extract call (request #5) ran on resume; writing:0 was reused from cache!
+    assert_eq!(f_fb.model.count(), 5);
+    assert_eq!(resumed.draft["proseModel"], "backup-writer");
+    let fb_nid = resumed.result.unwrap()["nodeId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        f_fb.text(&format!("SELECT narrative FROM nodes WHERE id='{fb_nid}'")),
+        "　　备用模型写好的珍贵正文，一字不改。"
+    );
+}

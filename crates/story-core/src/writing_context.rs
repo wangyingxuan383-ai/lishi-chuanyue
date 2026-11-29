@@ -1501,7 +1501,10 @@ pub fn local_correction(plan: &crate::RunPlan, response: &Value) -> Result<Value
                         continue;
                     };
                     let is_remove = coerced.get("remove").and_then(Value::as_bool) == Some(true)
-                        || (key != "status" && coerced.get("op").and_then(Value::as_str) == Some("remove"));
+                        // In these lists `op` is a change to the story (someone leaves, an event
+                        // is struck), kept in the record; only `remove: true` drops an entry (R43 A7).
+                        || (!matches!(key.as_str(), "status" | "goals" | "people" | "timeline" | "cards" | "places")
+                            && coerced.get("op").and_then(Value::as_str) == Some("remove"));
                     let match_id = coerced.get("oldName").or_else(|| coerced.get("id")).or_else(|| coerced.get("name"));
                     let existing_pos = match_id.and_then(|id| {
                         values

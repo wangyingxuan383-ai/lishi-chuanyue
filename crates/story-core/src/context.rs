@@ -88,6 +88,14 @@ fn protected(plan: &RunPlan, messages: &[Value], groups: &[Group]) -> Vec<bool> 
         .collect();
     if let Some(last) = messages.iter().rposition(|m| m["role"] == "user") {
         fixed[last] = true;
+        // 查一查 with follow-ups puts the world's state, people, chapters and
+        // original question in the first user message, and the follow-up in `last`:
+        // trim middle Q/A turns or compact the first user message, never drop it (R43 A2).
+        if plan.kind == "ask" {
+            if let Some(first) = messages.iter().position(|m| m["role"] == "user") {
+                fixed[first] = true;
+            }
+        }
         // continueMessages adds an interrupted assistant and one final user
         // instruction after the full fixed user context. All three are needed.
         if plan.kind == "continue"

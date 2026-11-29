@@ -40,6 +40,7 @@ class AgentHostService : Service(), AgentNative.Sink {
     private val requests = ConcurrentHashMap<Long, Request>()
     private val clients = ConcurrentHashMap<IBinder, Messenger>()
     private val internalIds = AtomicLong(1L shl 61)
+    private val commitSeq = AtomicLong(0L)
     @Volatile private var handle = 0L
     @Volatile private var failed = false
     @Volatile private var active = false
@@ -48,6 +49,8 @@ class AgentHostService : Service(), AgentNative.Sink {
     private val stateLock = Any()
     private var activeTask: String? = null
     private var activeAttempt: String? = null
+    private var lastTask: String? = null
+    private var lastAttempt: String? = null
     private var nodeThread: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val timeout = Runnable { stopForSystemTimeout() }
@@ -78,7 +81,11 @@ class AgentHostService : Service(), AgentNative.Sink {
                             val reqTask = command.optString("taskId")
                             val reqAttempt = command.optString("attemptId")
                             val (currentTask, matched) = synchronized(stateLock) {
-                                activeTask to (reqTask.isNotEmpty() && reqTask == activeTask && reqAttempt == activeAttempt)
+                                val hit = reqTask.isNotEmpty() && (
+                                    (reqTask == activeTask && reqAttempt == activeAttempt) ||
+                                    (!active && reqTask == lastTask && (reqAttempt.isEmpty() || reqAttempt == lastAttempt))
+                                )
+                                activeTask to hit
                             }
                             val replyData = JSONObject().put("matched", matched).put("active", active).put("pid", Process.myPid())
                             if (currentTask != null) replyData.put("activeTask", currentTask)
@@ -201,7 +208,14 @@ class AgentHostService : Service(), AgentNative.Sink {
             if (notice?.optString("event")=="execution_started") {
                 val task = notice.optString("taskId")
                 val attempt = notice.optString("attemptId")
-                main.post { synchronized(stateLock) { activeTask = task; activeAttempt = attempt } }
+                main.post {
+                    synchronized(stateLock) {
+                        activeTask = task
+                        activeAttempt = attempt
+                        lastTask = task
+                        lastAttempt = attempt
+                    }
+                }
                 return
             }
             if (notice?.optString("event") == "stop_timeout") {
@@ -209,7 +223,10 @@ class AgentHostService : Service(), AgentNative.Sink {
                 val attempt = notice.optString("attemptId")
                 main.post {
                     val matched = synchronized(stateLock) {
-                        task.isNotEmpty() && task == activeTask && attempt == activeAttempt
+                        task.isNotEmpty() && (
+                            (task == activeTask && attempt == activeAttempt) ||
+                            (!active && task == lastTask && (attempt.isEmpty() || attempt == lastAttempt))
+                        )
                     }
                     if (matched) {
                         idle()
@@ -232,33 +249,36 @@ class AgentHostService : Service(), AgentNative.Sink {
                 }
                 return
             }
-            if (notice?.optString("event") == "story_committed") {
+            val noticeKind = notice?.optString("event")?.ifBlank { notice.optString("type") }
+            if (noticeKind == "story_committed" && notice != null) {
                 val payload = notice.optJSONObject("data") ?: notice
+                val worldId = payload.optString("worldId")
+                    .ifBlank { payload.optString("world_id") }
+                    .ifBlank { notice.optString("worldId") }
+                val fallbackOwner = synchronized(stateLock) {
+                    activeAttempt ?: lastAttempt ?: activeTask ?: lastTask ?: worldId
+                }
                 val completionId = payload.optString("completionId")
                     .ifBlank { payload.optString("completion_id") }
                     .ifBlank { payload.optString("attemptId") }
                     .ifBlank { payload.optString("taskId") }
                     .ifBlank { notice.optString("completionId") }
-                if (completionId.isNotBlank()) {
-                    val worldId = payload.optString("worldId")
-                        .ifBlank { payload.optString("world_id") }
-                        .ifBlank { notice.optString("worldId") }
-                    val title = payload.optString("title").ifBlank { notice.optString("title") }
-                    val excerpt = payload.optString("excerpt")
-                        .ifBlank { payload.optString("summary") }
-                        .ifBlank { notice.optString("excerpt") }
-                    try {
-                        sendBroadcast(
-                            Intent(this, GenerationActionReceiver::class.java)
-                                .setAction(GenerationActionReceiver.ACTION_STORY_COMMITTED)
-                                .setPackage(packageName)
-                                .putExtra(GenerationActionReceiver.EXTRA_COMPLETION_ID, completionId.take(256))
-                                .putExtra(GenerationActionReceiver.EXTRA_WORLD_ID, worldId.take(128))
-                                .putExtra(GenerationActionReceiver.EXTRA_TITLE, title.take(60))
-                                .putExtra(GenerationActionReceiver.EXTRA_EXCERPT, excerpt.take(120))
-                        )
-                    } catch (_: Exception) { }
-                }
+                    .ifBlank { "agent-commit:$fallbackOwner:${commitSeq.incrementAndGet()}" }
+                val title = payload.optString("title").ifBlank { notice.optString("title") }
+                val excerpt = payload.optString("excerpt")
+                    .ifBlank { payload.optString("summary") }
+                    .ifBlank { notice.optString("excerpt") }
+                try {
+                    sendBroadcast(
+                        Intent(this, GenerationActionReceiver::class.java)
+                            .setAction(GenerationActionReceiver.ACTION_STORY_COMMITTED)
+                            .setPackage(packageName)
+                            .putExtra(GenerationActionReceiver.EXTRA_COMPLETION_ID, completionId.take(256))
+                            .putExtra(GenerationActionReceiver.EXTRA_WORLD_ID, worldId.take(128))
+                            .putExtra(GenerationActionReceiver.EXTRA_TITLE, title.take(60))
+                            .putExtra(GenerationActionReceiver.EXTRA_EXCERPT, excerpt.take(120))
+                    )
+                } catch (_: Exception) { }
             }
         }
         if (destroying.get()) return
@@ -273,7 +293,14 @@ class AgentHostService : Service(), AgentNative.Sink {
             if (JSONObject(request.payload).optString("op") in setOf("start", "continue")) {
                 data?.optString("taskId")?.takeIf { it.isNotEmpty() }?.let { taskId ->
                     val attemptId = data.optString("attemptId")
-                    main.post { synchronized(stateLock) { activeTask = taskId; activeAttempt = attemptId } }
+                    main.post {
+                        synchronized(stateLock) {
+                            activeTask = taskId
+                            activeAttempt = attemptId
+                            lastTask = taskId
+                            lastAttempt = attemptId
+                        }
+                    }
                 }
             }
         } catch (_: Exception) { }

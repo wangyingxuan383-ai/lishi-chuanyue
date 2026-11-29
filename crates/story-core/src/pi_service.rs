@@ -144,6 +144,15 @@ fn model_reference(saved: &Value, request: &Value) -> Value {
         if !has_live_window {
             result.remove("contextWindowTokens");
         }
+        let has_live_max_output = model_obj
+            .get("maxOutputTokens")
+            .is_some_and(|v| !v.is_null())
+            || request
+                .get("maxOutputTokens")
+                .is_some_and(|v| !v.is_null());
+        if !has_live_max_output {
+            result.remove("maxOutputTokens");
+        }
         if model_obj.get("endpointRef").is_none_or(Value::is_null) {
             result.remove("endpointRef");
         }
@@ -157,8 +166,8 @@ fn model_reference(saved: &Value, request: &Value) -> Value {
         "thinkingMode",
     ] {
         if let Some(value) = request.get(key) {
-            if value.is_null() && key == "contextWindowTokens" {
-                result.remove("contextWindowTokens");
+            if value.is_null() && matches!(key, "contextWindowTokens" | "maxOutputTokens") {
+                result.remove(key);
             } else if !value.is_object() && !value.is_array() && !value.is_null() {
                 if key=="profileId" && result.get(key)!=Some(value) && !request["model"]["slot"].is_string() {result.remove("slot");}
                 result.insert(key.into(), value.clone());
@@ -462,9 +471,9 @@ impl AgentHostService {
                             this.0.connection.close_transport().await;
                             let reason=if system_timeout{"系统后台运行时间受限已暂停，可点继续接着处理"}else{"玩家已停止，专用宿主收尾超时，进度与草稿已保留"};
                             let _=crate::pi_lifecycle::settle(&this.0.gateway.0.0,&id,&expected,reason);
-                            (this.0.activity)(false);
                             let callback=this.0.control_timeout.read().unwrap_or_else(|p|p.into_inner()).clone();
                             if let Some(callback)=callback {callback(&id,&expected);}
+                            (this.0.activity)(false);
                         }
                     });
                 }
@@ -795,10 +804,11 @@ impl AgentHostService {
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
         let more = ids.len() > limit as usize;
+        let metadata_only = request["metadataOnly"] == true;
         let mut tasks = ids
             .into_iter()
             .take(limit as usize)
-            .map(|id| self.task_summary(&id))
+            .map(|id| self.task_summary_mode(&id, metadata_only))
             .collect::<Result<Vec<_>>>()?;
         tasks.reverse();
         let inputs=crate::pi_control::inputs(&self.0.gateway.0,id,None)?;
@@ -825,8 +835,12 @@ impl AgentHostService {
         if let Some(object)=row.as_object_mut(){for(key,value)in object{if key.ends_with("_json")&&value.is_string(){*value=crate::agent_workspace::parse(value.as_str().unwrap());}}}Ok(row)
     }
     fn task_summary(&self, id: &str) -> Result<Value> {
+        self.task_summary_mode(id, false)
+    }
+    fn task_summary_mode(&self, id: &str, lightweight_poll: bool) -> Result<Value> {
         let row = self.view_task(id)?;
         let result = &row["result_json"];
+        let status_str = text(&row, "status");
         let execution=crate::pi_lifecycle::execution(&*self.0.gateway.0.0.lock()?,&row)?;
         let budget = crate::pi_budget::read_budget(&*self.0.gateway.0.0.lock()?,id)?;
         let recovery: bool = self.0.gateway.0 .0.lock()?.query_row(
@@ -834,7 +848,7 @@ impl AgentHostService {
             [id],
             |r| r.get(0),
         )?;
-        let preview_stale = if text(&row, "status") == "previewed" {
+        let preview_stale = if status_str == "previewed" {
             let db = self.0.gateway.0 .0.lock()?;
             let base = &row["base_json"];
             crate::agent_workspace::base(&db, text(&row, "world_id"), text(base, "lineId"))
@@ -843,17 +857,30 @@ impl AgentHostService {
         } else {
             false
         };
-        let drafts = if ["committed", "completed"].contains(&text(&row, "status")) {
+        let compact_list = crate::agent_workspace::compact_changes(&row["workspace_json"]);
+        let draft_count = if ["committed", "completed"].contains(&status_str) {
+            0
+        } else {
+            compact_list.len()
+        };
+        // Avoid serializing full before/after draft objects on every 1.5s session poll or when
+        // `result["preview"]` already holds the finalized preview (R43 F8).
+        let drafts = if ["committed", "completed", "previewed"].contains(&status_str) {
             vec![]
+        } else if lightweight_poll && status_str == "running" {
+            compact_list
         } else {
             crate::agent_workspace::preview_changes(&row["workspace_json"])
         };
-        let draft_count = drafts.len();
+        let mut slim_result = result.clone();
+        if let Some(obj) = slim_result.as_object_mut() {
+            obj.remove("preview");
+        }
         Ok(
             json!({"id":row["id"],"runId":row["id"],"sessionId":row["session_id"],"lineId":row["line_id"],"baseLineId":row["base_json"]["lineId"],"baseHeadId":row["base_json"]["headId"],"previewStale":preview_stale,"text":row["text"],"status":row["status"],"phase":if row["status"]=="running"&&row["metadata_json"]["activeOperation"]=="compact"{json!("compacting")}else{row["status"].clone()},"policy":row["policy"],"readOnly":row["read_only"]==1,"execution":execution,
             "model":row["model_json"],"inputTokens":row["model_json"]["inputTokens"],"limits":budget["limits"],"budget":budget,"plan":row["plan_json"],"question":row["question_json"],"inputs":crate::pi_control::inputs(&self.0.gateway.0,text(&row,"session_id"),Some(id))?,
             "drafts":drafts,"draftCount":draft_count,
-            "summary":result["summary"],"preview":result["preview"],"changes":result["changes"],"result":result,"error":row["error"],"canUndo":recovery,"contextCheckpoint":row["metadata_json"]["contextCheckpoint"],"contextState":row["metadata_json"]["contextState"],
+            "summary":result["summary"],"preview":result["preview"],"changes":result["changes"],"result":slim_result,"error":row["error"],"canUndo":recovery,"contextCheckpoint":row["metadata_json"]["contextCheckpoint"],"contextState":row["metadata_json"]["contextState"],
             "createdAt":row["created_at"],"updatedAt":row["updated_at"]}),
         )
     }
@@ -1247,9 +1274,9 @@ impl AgentHostService {
                 let _=self.0.gateway.0.event(task_id,&json!({"type":"service_error","code":"session_detach_failed","message":"改档会话未能移交，需重新建立原生服务"}));
                 self.0.closing.store(true,Ordering::Release);
                 self.0.connection.close_transport().await;
-                (self.0.activity)(false);
                 self.return_receiver(None);
                 if let Some(sink)=self.0.control_timeout.read().unwrap_or_else(|p|p.into_inner()).clone(){sink(task_id,&host.attempt_id());}
+                (self.0.activity)(false);
             }
         }
     }

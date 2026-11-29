@@ -316,17 +316,21 @@ export function HomeLibrary({
     if (!pendingTxt?.book || !pendingTxt.book.title.trim()) return;
     setImportProgress("正在存入书斋…");
     try {
-      if (pendingTxt.replaceBookId) {
-        await deleteBook(game.repo, pendingTxt.replaceBookId).catch(() => {});
-      }
+      // Save the new copy first: if that fails, the old one (with its marks and place) is still there.
       const targetBook = pendingTxt.book;
       await saveBook(game.repo, targetBook);
+      let keptOld = "";
+      if (pendingTxt.replaceBookId && pendingTxt.replaceBookId !== targetBook.id) {
+        keptOld = await deleteBook(game.repo, pendingTxt.replaceBookId).then(() => "", (err) =>
+          err instanceof Error && err.message ? err.message : "旧的那本没能移除");
+      }
       setPendingTxt(null);
       setLastTxtSession(null);
       await onReload();
+      if (keptOld) toast(`已按新编码入藏《${targetBook.title}》；原来那本仍在书斋里：${keptOld}`);
       if (openAfter) {
         push({ name: "reader", bookId: targetBook.id });
-      } else {
+      } else if (!keptOld) {
         toast(`已入藏《${targetBook.title}》`);
       }
     } catch (err) {

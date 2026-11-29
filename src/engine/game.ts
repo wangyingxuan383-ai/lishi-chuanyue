@@ -39,7 +39,7 @@ import { analysisJobs, ensureSourceChunkIndex, fitReference, getBookHeader, getB
 import { sourceAnalysisMessages, sourceAnalysisResult } from "./sources/analysis";
 import { validBinding, type SourceBinding, type AnalysisJob, type SourceBook } from "./sources/types";
 import { asJson, startRun, type RunPlan } from "./execution";
-import { abilityCardName, assertWritingAnchor, isLatestPassage, resolveRevisionSource, CANON_WRITING_PROMPT_VERSION, canonCorrectionRules, canonStop, CanonStop, factSyncRules, parseFactSync, type FactSyncRequest, correctionRecordChanges, isOpeningSeed, recoverOpeningSeed, MISSING_OPENING_SEED, MISSING_OPENING_SEED_REVISE, MISSING_OPENING_SEED_SYNC, parsePlayerRevision, playerRevisionRules, WritingError, type CanonCorrectionRequest, type CanonCorrectionHandle, type CanonCorrectionPreview, type PlayerRevisionPreview, type PlayerRevisionRequest } from "./writing/assist";
+import { abilityCardName, assertWritingAnchor, headFollowsUpkeep, isLatestPassage, resolveRevisionSource, CANON_WRITING_PROMPT_VERSION, canonCorrectionRules, canonStop, CanonStop, factSyncRules, parseFactSync, type FactSyncRequest, correctionRecordChanges, isOpeningSeed, recoverOpeningSeed, MISSING_OPENING_SEED, MISSING_OPENING_SEED_REVISE, MISSING_OPENING_SEED_SYNC, parsePlayerRevision, playerRevisionRules, WritingError, type CanonCorrectionRequest, type CanonCorrectionHandle, type CanonCorrectionPreview, type PlayerRevisionPreview, type PlayerRevisionRequest } from "./writing/assist";
 
 export type { ChallengeInput, ScriptInput } from "./modes";
 
@@ -447,6 +447,7 @@ export class Game {
     // A 主线梗概 the player made from the start is kept up instead of adding a second one.
     let note = own.find((n) => n.scope.auto) ?? own.find((n) => (n.scope.from ?? 0) === 0 && n.status === "done");
     if (note && this.noteRuns.has(note.id)) return;
+    if (note?.status === "paused" && note.progress.held) return;
     const routeSet = new Set(path.map((n) => n.id));
     const offRoute = !!note && noteOffRoute(note, routeSet);
     // A turn it read was edited: once the chapters there are summarized again, the
@@ -470,6 +471,13 @@ export class Game {
       note = newStoryNote(worldId, "plot", { from: 0, to: end, auto: true }, "主线梗概");
       await saveNote(this.repo, note);
     } else if (note.scope.auto === true && (note.status === "failed" || note.status === "paused")) {
+      // A pause is the player's choice (often to save money, handled above); a failure is tried
+      // again once per new chapter, not on every passage (R43 A8).
+      if (note.status === "failed" && note.scope.autoTriedTo === end) return;
+      if (note.status === "failed") {
+        note = { ...note, scope: { ...note.scope, autoTriedTo: end } };
+        await saveNote(this.repo, note, true);
+      }
       if (!note.progress.parts?.some(Boolean)) {
         if (note.progress.update && end > note.progress.update.to) {
           note = { ...note, progress: { ...note.progress, update: { ...note.progress.update, to: end } }, updatedAt: new Date().toISOString() };
@@ -1184,7 +1192,8 @@ export class Game {
         plan.fallbackModel = this.fallbackLlm ?? undefined;
         const nextMeta: Record<string, unknown> = { ...(plan.meta ?? {}), allowModelSwitchReuse: true };
         if (world) {
-          plan.settings = { ...world.settings, ...(plan.settings ?? {}), depth: world.settings.depth };
+          // The story's settings as they are now win (建议数, 谁演主角…); the core ones were checked equal above (R43 A9).
+          plan.settings = { ...(plan.settings ?? {}), ...world.settings, depth: world.settings.depth };
           const nextDepth = depthOf(world.settings);
           nextMeta.depth = nextDepth;
           nextMeta.referenceReviewVersion = referenceReview(nextDepth, head.source ?? undefined);
@@ -1621,7 +1630,12 @@ export class Game {
     const controller = new AbortController();
     this.noteRuns.set(id, controller);
     try {
-      const note = await getNote(this.repo, id); if (!note) throw new Error("札记不存在");
+      let note = await getNote(this.repo, id); if (!note) throw new Error("札记不存在");
+      // Running it again lifts the player's pause; the automatic summary never runs a held note.
+      if (note.progress.held) {
+        note = { ...note, progress: { ...note.progress, held: undefined } };
+        await saveNote(this.repo, note, true);
+      }
       controller.signal.throwIfAborted();
       // 本局札记 (D174) read the story itself; 原著札记 the bound book.
       const [book] = note.source === "story"
@@ -1672,9 +1686,21 @@ export class Game {
           return result.text;
         },
       }, controller.signal, onProgress, resume);
-    } finally { this.noteRuns.delete(id); }
+    } finally {
+      this.noteRuns.delete(id);
+      if (this.playerPausedNotes.delete(id)) {
+        const paused = await getNote(this.repo, id).catch(() => null);
+        if (paused?.status === "paused") await saveNote(this.repo, { ...paused, progress: { ...paused.progress, held: true } }, true).catch(() => {});
+      }
+    }
   }
-  pauseCanonNote(id: string) { this.noteRuns.get(id)?.abort(); }
+  private playerPausedNotes = new Set<string>();
+  pauseCanonNote(id: string) {
+    const run = this.noteRuns.get(id);
+    if (!run) return;
+    this.playerPausedNotes.add(id);
+    run.abort();
+  }
   canonNoteRunning(id: string) { return this.noteRuns.has(id); }
   /** 查一查 → 存为札记: the answer becomes a note of this story only, preserving reading ceiling `through` and chapter refs (B08). */
   async saveAnswerAsNote(worldId: string, bookId: string, question: string, answer: string, through: number | null = null): Promise<CanonNote> {
@@ -1800,7 +1826,14 @@ export class Game {
   private async appendEdit(worldId: string, patch: TurnRecord, summary: string, meta: Record<string, unknown> = {}, expectedHeadId?: string, expected?: { lineId: string; settingsJson: string }): Promise<tree.Cursor | { rejected: string }> {
     const c = await tree.cursor(this.repo, worldId);
     if (expected && (c.line.id !== expected.lineId || c.head.id !== expectedHeadId)) return { rejected: "故事已变化，请重新整理设定集。" };
-    if (expectedHeadId && c.head.id !== expectedHeadId) throw new Error("故事已变化，请重新打开后再保存。");
+    let guardHeadId = expectedHeadId;
+    if (expectedHeadId && c.head.id !== expectedHeadId) {
+      const path = await this.repo.path(c.head.id);
+      if (!headFollowsUpkeep(path, expectedHeadId, c.head.id)) {
+        throw new Error("故事已变化，请重新打开后再保存。");
+      }
+      guardHeadId = c.head.id;
+    }
     const state = await this.repo.getState(c.head.id);
     const world = (await this.repo.getWorld(worldId))!;
     const era = eraContext(world.eraId, state);
@@ -1820,7 +1853,7 @@ export class Game {
       id, kind: "edit", narrative: "", actionText: hasContinuity && JSON.stringify(state) === JSON.stringify(applied.state) ? (meta.by === "AI" ? "AI补记了人物知情与线索" : "你更新了人物知情与线索") : summary,
       ...(hasContinuity ? { directorNote: summary } : {}), record: patch, choices: [],
       state: applied.state, meta: { chips: applied.chips, ...meta },
-    }, expectedHeadId || hasContinuity ? { headId: expectedHeadId ?? c.head.id, requireIdle: true, settingsJson: expected?.settingsJson } : undefined);
+    }, guardHeadId || hasContinuity ? { headId: guardHeadId ?? c.head.id, requireIdle: true, settingsJson: expected?.settingsJson } : undefined);
   }
 
   /** A new turn after the current head. */
@@ -1953,7 +1986,13 @@ export class Game {
     let messages = askMessages(askInput);
     const messageChars = () => messages.reduce((n, m) => n + m.content.length, 0) + followUpChars + chosenNotes.length;
     const askRefOpts = { ignorePosition: true } as const;
-    while (askInput.history.length > 1 && messageChars() + referenceBlock(reference, Infinity, askRefOpts).length + 60 > askBudget) {
+    // Reserve room for native read-tool schemas and wire JSON framing so follow-up asks fit cleanly (R43 A2).
+    const nativeToolOverhead = scoped?.meta.mode === "notes" ? 800 : 5600;
+    const fitBudget = Math.max(
+      Math.min(askBudget, 2400),
+      askBudget - Math.min(nativeToolOverhead, Math.floor(askBudget * 0.35)),
+    );
+    while (askInput.history.length > 1 && messageChars() + referenceBlock(reference, Infinity, askRefOpts).length + 60 > fitBudget) {
       // Keep the opening (`history[0]`) intact when trimming middle turns so initial debts/identities survive.
       if (askInput.history[0]?.kind === "opening") {
         const rest = askInput.history.slice(1);
@@ -1963,8 +2002,8 @@ export class Game {
       }
       messages = askMessages(askInput);
     }
-    if (messageChars() + referenceBlock(reference, Infinity, askRefOpts).length + 60 > askBudget) messages = compactChatMessages(messages) ?? messages;
-    reference = fitReference(reference, Math.max(0, Math.min(Math.floor(askBudget / 4), askBudget - messageChars() - referenceInstructionsBlock(reference, askRefOpts).length - 60)));
+    if (messageChars() + referenceBlock(reference, Infinity, askRefOpts).length + 60 > fitBudget) messages = compactChatMessages(messages) ?? messages;
+    reference = fitReference(reference, Math.max(0, Math.min(Math.floor(askBudget / 4), fitBudget - messageChars() - referenceInstructionsBlock(reference, askRefOpts).length - 60)));
     if (followUps.length) messages = [...messages, ...followUps];
     const appendReference = (suffix: string) => {
       const last = messages[messages.length - 1];

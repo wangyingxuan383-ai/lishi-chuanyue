@@ -430,9 +430,11 @@ fn proxy_error() -> PlatformError {
     )
 }
 
-/// Pooled HTTP client shared across requests with the same network settings (R31-P3).
-/// Also used by the update download (`updates`), so it follows the same proxy choice.
-pub(crate) fn client() -> std::result::Result<Client, StreamEvent> {
+pub(crate) fn invalidate_cached_client() {
+    *CACHED_CLIENT.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn client_from_pool() -> std::result::Result<(Client, bool), StreamEvent> {
     #[cfg(target_os = "android")]
     if !crate::android_tls::is_ready() {
         return Err(StreamEvent::Error { kind: "network".into(), status: None, message: Some("加密连接组件还没准备好，请稍后再试".into()) });
@@ -445,12 +447,18 @@ pub(crate) fn client() -> std::result::Result<Client, StreamEvent> {
     if let Some((cached_cfg, built_at, cached_client)) = CACHED_CLIENT.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let fresh = cached_cfg.proxy != "system" || built_at.elapsed() < SYSTEM_PROXY_CLIENT_TTL;
         if *cached_cfg == network && fresh {
-            return Ok(cached_client.clone());
+            return Ok((cached_client.clone(), true));
         }
     }
     let built = client_builder_for(&network)?.build().map_err(|_| StreamEvent::error("network"))?;
     *CACHED_CLIENT.write().unwrap_or_else(|e| e.into_inner()) = Some((network, Instant::now(), built.clone()));
-    Ok(built)
+    Ok((built, false))
+}
+
+/// Pooled HTTP client shared across requests with the same network settings (R31-P3).
+/// Also used by the update download (`updates`), so it follows the same proxy choice.
+pub(crate) fn client() -> std::result::Result<Client, StreamEvent> {
+    client_from_pool().map(|(c, _)| c)
 }
 pub(crate) fn client_builder()->std::result::Result<reqwest::ClientBuilder,StreamEvent> {
     let network = NETWORK
@@ -467,6 +475,8 @@ fn client_builder_for(network: &NetworkConfig) -> std::result::Result<reqwest::C
     }
     let builder = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never());
     let builder = match network.proxy.as_str() {
@@ -552,6 +562,49 @@ async fn bounded_body(
     Ok(body)
 }
 
+async fn send_with_pool_recovery(
+    budget: &Budget,
+    cancel: &CancellationToken,
+    reused_pool: bool,
+    build: impl Fn(Client) -> RequestBuilder,
+    initial_client: Client,
+) -> std::result::Result<Response, StreamEvent> {
+    let limit = budget
+        .last
+        .map_or(Some(budget.first), |last| last.checked_add(budget.idle))
+        .unwrap_or(budget.total);
+    let first_attempt = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(StreamEvent::error("cancelled")),
+        _ = sleep_until(budget.total) => {
+            invalidate_cached_client();
+            return Err(StreamEvent::error("timeout_total"));
+        }
+        _ = sleep_until(limit) => {
+            invalidate_cached_client();
+            return Err(StreamEvent::error("timeout_first"));
+        }
+        result = build(initial_client).send() => result,
+    };
+    match first_attempt {
+        Ok(resp) => Ok(resp),
+        Err(err) => {
+            invalidate_cached_client();
+            if reused_pool && !err.is_connect() && !cancel.is_cancelled() {
+                let fresh = client()?;
+                return budget.wait(cancel, build(fresh).send()).await.inspect_err(|_| {
+                    invalidate_cached_client();
+                });
+            }
+            Err(StreamEvent::Error {
+                kind: "network".into(),
+                status: None,
+                message: Some(story_core::failure::connection_reason(&err).into()),
+            })
+        }
+    }
+}
+
 async fn receive(
     url: &str,
     body: serde_json::Value,
@@ -560,13 +613,22 @@ async fn receive(
     cancel: &CancellationToken,
     emitter: &Emitter,
 ) -> std::result::Result<(), StreamEvent> {
-    let request = client()?
-        .post(url)
-        .bearer_auth(key.expose_secret())
-        .header(header::ACCEPT, "text/event-stream")
-        .json(&body);
-    let mut budget = Budget::new(timeouts)?;
-    let mut response = budget.wait(cancel, request.send()).await?;
+    let (http, reused_pool) = client_from_pool()?;
+    let budget = Budget::new(timeouts)?;
+    let mut response = send_with_pool_recovery(
+        &budget,
+        cancel,
+        reused_pool,
+        |c| {
+            c.post(url)
+                .bearer_auth(key.expose_secret())
+                .header(header::ACCEPT, "text/event-stream")
+                .json(&body)
+        },
+        http,
+    )
+    .await?;
+    let mut budget = budget;
     let status = response.status().as_u16();
     if !response.status().is_success() {
         let bytes = bounded_body(&mut response, &mut budget, cancel, MAX_HTTP_ERROR).await?;
@@ -676,14 +738,21 @@ async fn forward_line(
 
 pub async fn get(url: &str, timeout_ms: u64, key: SecretValue) -> Result<GetResponse> {
     let run = async {
-        let request: RequestBuilder = client()?.get(url).bearer_auth(key.expose_secret());
+        let (http, reused_pool) = client_from_pool()?;
         let mut budget = Budget::new(Timeouts {
             first_byte_ms: timeout_ms,
             idle_ms: timeout_ms,
             total_ms: timeout_ms,
         })?;
         let cancel = CancellationToken::new();
-        let mut response = budget.wait(&cancel, request.send()).await?;
+        let mut response = send_with_pool_recovery(
+            &budget,
+            &cancel,
+            reused_pool,
+            |c| c.get(url).bearer_auth(key.expose_secret()),
+            http,
+        )
+        .await?;
         let status = response.status().as_u16();
         let bytes = bounded_body(&mut response, &mut budget, &cancel, MAX_GET).await?;
         let mut body = String::from_utf8_lossy(&bytes).replace(key.expose_secret(), "***");
@@ -714,17 +783,25 @@ pub async fn get_public(url: &str, timeout_ms: u64) -> Result<GetResponse> {
         ));
     }
     let run = async {
-        let request: RequestBuilder = client()?
-            .get(url)
-            .header(header::USER_AGENT, "lishi-chuanyue")
-            .header(header::ACCEPT, "application/vnd.github+json");
+        let (http, reused_pool) = client_from_pool()?;
         let mut budget = Budget::new(Timeouts {
             first_byte_ms: timeout_ms,
             idle_ms: timeout_ms,
             total_ms: timeout_ms,
         })?;
         let cancel = CancellationToken::new();
-        let mut response = budget.wait(&cancel, request.send()).await?;
+        let mut response = send_with_pool_recovery(
+            &budget,
+            &cancel,
+            reused_pool,
+            |c| {
+                c.get(url)
+                    .header(header::USER_AGENT, "lishi-chuanyue")
+                    .header(header::ACCEPT, "application/vnd.github+json")
+            },
+            http,
+        )
+        .await?;
         let status = response.status().as_u16();
         let bytes = bounded_body(&mut response, &mut budget, &cancel, MAX_GET).await?;
         Ok::<_, StreamEvent>(GetResponse {

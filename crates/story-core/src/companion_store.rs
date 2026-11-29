@@ -755,6 +755,84 @@ pub(crate) fn ensure_materialized_session_tx(tx: &Transaction<'_>, id: &str) -> 
     Err(invalid("找不到这段伴聊会话"))
 }
 
+pub(crate) fn ensure_no_live_pi_task_conn(db: &Connection, id: &str) -> Result<()> {
+    if !table_exists(db, "pi_tasks")? {
+        return Ok(());
+    }
+    let (pi_id, comp_id): (Option<String>, Option<String>) = if let Some(stripped) =
+        id.strip_prefix("pi:").filter(|s| !s.is_empty())
+    {
+        let comp = db
+            .query_row(
+                "SELECT id FROM companion_sessions WHERE pi_session_id=?1 LIMIT 1",
+                [stripped],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        (Some(stripped.to_owned()), comp)
+    } else {
+        let linked = db
+            .query_row(
+                "SELECT pi_session_id FROM companion_sessions WHERE id=?1",
+                [id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s| !s.is_empty());
+        (linked, Some(id.to_owned()))
+    };
+    let clean_pi = pi_id.as_deref().unwrap_or("");
+    let has_messages = comp_id.is_some() && table_exists(db, "companion_messages")?;
+    let comp_arg = if has_messages { comp_id.as_deref() } else { None };
+    if clean_pi.is_empty() && comp_arg.is_none() {
+        return Ok(());
+    }
+    let has_leases = table_exists(db, "world_execution_leases")?;
+    let now_ms = crate::execution_lease::now_ms();
+    let mut stmt = db.prepare(
+        "SELECT id, world_id, lease_json FROM pi_tasks
+         WHERE status IN ('running', 'stopping', 'committing')
+           AND ((?1 <> '' AND session_id = ?1)
+                OR (?2 IS NOT NULL AND id IN (
+                    SELECT DISTINCT pi_task_id FROM companion_messages
+                    WHERE session_id = ?2 AND pi_task_id IS NOT NULL AND pi_task_id <> ''
+                )))",
+    )?;
+    let rows = stmt
+        .query_map(params![clean_pi, comp_arg], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (task_id, world_id, lease_raw) in rows {
+        let lease_val = parse_json_or(&lease_raw, json!({}));
+        let parsed_ticket =
+            serde_json::from_value::<crate::execution_lease::LeaseTicket>(lease_val.clone()).ok();
+        let live = if has_leases {
+            if let Some(ref saved) = parsed_ticket {
+                crate::execution_lease::current(db, &world_id)?
+                    .is_some_and(|st| st.ticket == *saved && st.expires_at_ms > now_ms)
+            } else {
+                crate::execution_lease::current(db, &world_id)?.is_some_and(|st| {
+                    !st.ticket.owner_id.is_empty()
+                        && st.ticket.owner_id == task_id
+                        && st.expires_at_ms > now_ms
+                }) || lease_val["expiresAtMs"].as_i64().is_some_and(|exp| exp > now_ms)
+            }
+        } else {
+            lease_val["expiresAtMs"].as_i64().is_some_and(|exp| exp > now_ms)
+        };
+        if live {
+            return Err(invalid("这段对话里有正在运行的改档任务，请先停止后再删除"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn load_pi_tasks_summary(
     db: &Connection,
     pi_session_id: &str,
@@ -1744,8 +1822,28 @@ impl CompanionStore {
             if !pid.trim().is_empty() {
                 let clean_pid = normalize_persona_id(pid.trim());
                 let persona = resolve_persona_db(&tx, clean_pid, None)?;
+                let prev_pid = current["personaId"].as_str().unwrap_or("").to_owned();
                 current["personaId"] = clean_pid.into();
                 current["metadata"]["personaSnapshot"] = persona_snapshot(&persona);
+                // Switching roles in a chat that has no user message yet updates the default title too (R43 E9).
+                if input.get("title").is_none() && prev_pid != clean_pid {
+                    let has_user_msg: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM companion_messages WHERE session_id=?1 AND role='user')",
+                        [&id],
+                        |r| r.get(0),
+                    )?;
+                    let cur_title = current["title"].as_str().unwrap_or("");
+                    if !has_user_msg
+                        && (cur_title == "新对话"
+                            || (cur_title.starts_with("与") && cur_title.ends_with("的对话")))
+                    {
+                        current["title"] = format!(
+                            "与{}的对话",
+                            persona["name"].as_str().unwrap_or("灵犀")
+                        )
+                        .into();
+                    }
+                }
             }
         }
         if let Some(gear) = input.get("activeGear").and_then(Value::as_str) {
@@ -1854,19 +1952,52 @@ impl CompanionStore {
         self.get_session_detail(&id)
     }
 
+    pub(crate) fn ensure_no_live_pi_task(&self, id: &str) -> Result<()> {
+        let db = self.0.lock()?;
+        ensure_schema_db(&db)?;
+        ensure_no_live_pi_task_conn(&db, id)
+    }
+
     pub fn delete_session(&self, id: &str) -> Result<Value> {
         let mut db = self.0.lock()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::maintenance::guard(&tx)?;
         ensure_schema_db(&tx)?;
+        ensure_no_live_pi_task_conn(&tx, id)?;
+
+        // Also remove the linked `pi_sessions` row of a materialized companion chat so it does not
+        // resurrect in `list_sessions` as an unmaterialized `pi:<id>` legacy entry (R43 E2).
+        let mut pi_ids: Vec<String> = Vec::new();
+        if let Some(pi_id) = id.strip_prefix("pi:").filter(|s| !s.is_empty()) {
+            pi_ids.push(pi_id.to_owned());
+        } else if let Some(linked) = tx
+            .query_row(
+                "SELECT pi_session_id FROM companion_sessions WHERE id=?1",
+                [id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s| !s.is_empty())
+        {
+            pi_ids.push(linked);
+        }
+
         let mut deleted = tx.execute("DELETE FROM companion_sessions WHERE id=?1", [id])? > 0;
-        if let Some(pi_id) = id.strip_prefix("pi:") {
+        for pi_id in pi_ids {
             deleted |= tx.execute(
                 "DELETE FROM companion_sessions WHERE pi_session_id=?1",
-                [pi_id],
+                [&pi_id],
             )? > 0;
             if table_exists(&tx, "pi_sessions")? {
-                deleted |= tx.execute("DELETE FROM pi_sessions WHERE id=?1", [pi_id])? > 0;
+                let shared_elsewhere: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM companion_sessions WHERE pi_session_id=?1)",
+                    [&pi_id],
+                    |r| r.get(0),
+                )?;
+                if !shared_elsewhere {
+                    deleted |= tx.execute("DELETE FROM pi_sessions WHERE id=?1", [&pi_id])? > 0;
+                }
             }
         }
         tx.commit()?;

@@ -1098,7 +1098,8 @@ describe("R41-T006: ReaderAskSheet handoff & readerTts sleep/empty-section/jump 
 describe("R41-T006: Lossless EPUB parsing & round-trip deduplication (E18)", () => {
   it("normalizes relative/encoded ZIP paths while rejecting root-escaping '..'", () => {
     expect(normalizeArchivePath("/OEBPS/./Toc/../Text/ch1.xhtml")).toBe("OEBPS/Text/ch1.xhtml");
-    expect(() => normalizeArchivePath("OEBPS/../../secret.xml")).toThrow(/越界/);
+    // R43 C5: climbing above the root is clamped, as before 0.22; the zip is read in memory only.
+    expect(normalizeArchivePath("OEBPS/../../secret.xml")).toBe("secret.xml");
     expect(
       decodeHtmlEntities("&emsp;李白&middot;字太白&ldquo;行路难&rdquo;&mdash;&hellip;&#20013;&#x6587;&amp;lt;"),
     ).toBe("\u3000李白·字太白“行路难”—…中文&lt;");

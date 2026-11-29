@@ -805,6 +805,7 @@ function TaskCard({ task, snapshot, toolMessages, replies, pending, liveLineId, 
       {(running || status === "waiting_user") && <button disabled={status === "stopping"} onClick={onStop}>{status === "stopping" ? "正在停止…" : "停止"}</button>}
       {question && <button className="primary" disabled={pending} onClick={onQuestion}>补充信息</button>}
       {status === "previewed" && !previewStale && <button className="primary" disabled={pending} onClick={onApply}>采用这批修改</button>}
+      {status === "previewed" && !previewStale && Boolean(actualResult && typeof actualResult === "object" && !Array.isArray(actualResult) && (actualResult as Record<string, unknown>).implicitFinish === true) && <button disabled={pending} onClick={onContinue}>继续执行</button>}
       {status === "previewed" && previewStale && <button className="primary" disabled={pending} onClick={onContinue}>按当前故事重新校对</button>}
       {status === "previewed" && previewStale && <button disabled={pending} onClick={onDiscardDrafts}>放弃这批修改</button>}
       {!running && task.canUndo && <button disabled={pending} onClick={onUndo}>撤回最近一批</button>}

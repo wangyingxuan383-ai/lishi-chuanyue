@@ -129,6 +129,8 @@ describe("readerTts helpers", () => {
     expect(isSpeakableParagraph(undefined)).toBe(false);
     expect(isSpeakableParagraph({ kind: "divider", text: "◇ 第三日 ◇" })).toBe(false);
     expect(isSpeakableParagraph({ kind: "prose", text: "   ◇ ✦ —  " })).toBe(false);
+    expect(isSpeakableParagraph({ kind: "prose", text: "======================================================================" })).toBe(false);
+    expect(isSpeakableParagraph({ kind: "prose", text: "～～～ ………… ═══" })).toBe(false);
     expect(isSpeakableParagraph({ kind: "prose", text: "长安西市的暮鼓敲响了。" })).toBe(true);
   });
 

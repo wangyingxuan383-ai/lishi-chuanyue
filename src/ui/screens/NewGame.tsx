@@ -10,7 +10,7 @@ import { fillGenreOpening, type GenreOpeningFields } from "./genreOpening";
 import { NarrativePresets } from "../components/NarrativePresets";
 import type { ChallengeCard } from "../../content/challenges";
 import { ERAS } from "../../content/eras";
-import type { TurnEvent } from "../../engine/game";
+import type { SavedExecution, TurnEvent } from "../../engine/game";
 import { FORTUNE_MODES } from "../../engine/fortune";
 import { explainFailure } from "../../engine/llm/providers";
 import type { Failure } from "../../platform";
@@ -93,7 +93,53 @@ function MyTemplateCard({ t, onUse, onMenu }: { t: UserTemplate; onUse: () => vo
   );
 }
 
-export default function NewGame({ resumeRunId }: { resumeRunId?: string } = {}) {
+export type ResumedOpeningView =
+  | {
+      mode: "follow";
+      runId: string;
+      phase: "writing" | "organizing";
+      text: string;
+      proseSaved: boolean;
+    }
+  | {
+      mode: "settled";
+      error: string;
+      failedRun: { id: string; revision: number; proseSaved?: boolean; partialText?: string };
+      failure: { failure?: Failure; detail?: string } | null;
+    };
+
+export function resolveResumedOpeningState(
+  saved: Pick<SavedExecution, "id" | "status" | "error"> &
+    Partial<Pick<SavedExecution, "reason" | "failure" | "proseSaved" | "partialText">>,
+  currentRevision: number,
+): ResumedOpeningView {
+  if (["running", "committing"].includes(saved.status)) {
+    const proseSaved = !!saved.proseSaved || saved.status === "committing";
+    return {
+      mode: "follow",
+      runId: saved.id,
+      phase: proseSaved ? "organizing" : "writing",
+      text: saved.partialText ?? "",
+      proseSaved,
+    };
+  }
+  return {
+    mode: "settled",
+    error: explainFailure(saved.reason ?? "interrupted", saved.failure?.status),
+    failedRun: {
+      id: saved.id,
+      revision: currentRevision,
+      proseSaved: saved.proseSaved,
+      partialText: saved.partialText,
+    },
+    failure:
+      saved.reason === "cancelled"
+        ? null
+        : { failure: saved.failure ?? undefined, detail: saved.error ?? undefined },
+  };
+}
+
+export default function NewGame({ resumeRunId, resumeSeq = 0 }: { resumeRunId?: string; resumeSeq?: number } = {}) {
   const { game, push, replace, pop, toast, ask, askName } = useApp();
   const notifications = useNotificationGate(game, toast);
   const [draft, setDraftState] = useState<Draft>(EMPTY);
@@ -168,6 +214,10 @@ export default function NewGame({ resumeRunId }: { resumeRunId?: string } = {}) 
     ? { ...EMPTY, settings: { ...EMPTY.settings, perspective: d.perspective, style: d.style, length: d.length, choiceCount: d.choiceCount, intensity: d.intensity, rules: d.rules } }
     : EMPTY;
 
+  const resumeRunIdRef = useRef(resumeRunId);
+  resumeRunIdRef.current = resumeRunId;
+  const followingRunIdRef = useRef<string | null>(null);
+
   // The draft survives leaving the screen.
   useEffect(() => {
     // A mount that is already gone (React's development double mount) leaves the work to the next one,
@@ -198,36 +248,70 @@ export default function NewGame({ resumeRunId }: { resumeRunId?: string } = {}) 
         const saved = JSON.parse(r.json as string) as Draft;
         return { id: r.id as string, name: r.name as string, draft: normalizeOpeningDraft(saved as unknown as Record<string, unknown>) };
       }));
-      if (resumeRunId) {
-        const saved = await game.unfinishedOpening(resumeRunId).catch(() => null);
-        if (live && saved) {
-          if (["running", "committing"].includes(saved.status)) {
-            setPhase("writing");
-            if (saved.partialText) setText(saved.partialText);
-            const h = game.followExecution(saved.id, (e) => {
-              if (!alive.current) return;
-              if (e.type === "thinking") setPhase("thinking");
-              else if (e.type === "text") { setPhase("writing"); setText(e.full); }
-              else if (e.type === "organizing") setPhase("organizing");
-              else if (e.type === "done") replace({ name: "play", worldId: e.cursor.worldId });
-              else if (e.type === "failed") {
-                setPhase("form");
-                setError(explainFailure(e.reason, e.status));
-                setFailedRun(e.runId ? { id: e.runId, revision: revision.current, partialText: saved.partialText } : null);
-                setFailure(e.reason === "cancelled" ? null : { failure: e.failure, failures: e.failures, detail: e.detail });
-              }
-            });
-            void h.done;
-            return;
-          }
-          setError(explainFailure(saved.reason ?? "interrupted", saved.failure?.status));
-          setFailedRun({ id: saved.id, revision: revision.current, proseSaved: saved.proseSaved, partialText: saved.partialText });
-          setFailure(saved.reason === "cancelled" ? null : { failure: saved.failure ?? undefined, detail: saved.error ?? undefined });
-        }
-      } else if (autostart && stored && saved.name && saved.identity) void start(restored, d);
+      if (!resumeRunIdRef.current && autostart && stored && saved.name && saved.identity) void start(restored, d);
     })();
     return () => { live = false; };
   }, []);
+
+  // Responds both on initial mount and when a launch notification arrives while already on NewGame,
+  // without remounting or discarding unsaved form edits (R43 D8).
+  useEffect(() => {
+    if (!resumeRunId) return;
+    if (phaseRef.current !== "form") return;
+    let live = true;
+    void (async () => {
+      const saved = await game.unfinishedOpening(resumeRunId).catch(() => null);
+      if (!live || !saved || phaseRef.current !== "form") return;
+      setSheet(null);
+      setTemplateMenu(null);
+      setGenre(null);
+      setSourceLibrary(false);
+      setWhy(false);
+      window.scrollTo?.(0, 0);
+      const resolved = resolveResumedOpeningState(saved, revision.current);
+      if (resolved.mode === "follow") {
+        let streamed = resolved.text;
+        let reachedOrg = resolved.proseSaved;
+        followingRunIdRef.current = resolved.runId;
+        setError(null);
+        setFailure(null);
+        setFailedRun(null);
+        setPhase(resolved.phase);
+        setText(streamed);
+        const h = game.followExecution(resolved.runId, (e) => {
+          if (!alive.current || followingRunIdRef.current !== resolved.runId) return;
+          if (e.type === "thinking") setPhase("thinking");
+          else if (e.type === "text") { streamed = e.full; setPhase("writing"); setText(e.full); }
+          else if (e.type === "organizing") { reachedOrg = true; setPhase("organizing"); }
+          else if (e.type === "done") {
+            followingRunIdRef.current = null;
+            replace({ name: "play", worldId: e.cursor.worldId });
+          } else if (e.type === "failed") {
+            followingRunIdRef.current = null;
+            setPhase("form");
+            setError(explainFailure(e.reason, e.status));
+            setFailedRun(
+              e.runId
+                ? {
+                    id: e.runId,
+                    revision: revision.current,
+                    proseSaved: reachedOrg,
+                    partialText: streamed.trim() || saved.partialText,
+                  }
+                : null,
+            );
+            setFailure(e.reason === "cancelled" ? null : { failure: e.failure, failures: e.failures, detail: e.detail });
+          }
+        });
+        void h.done;
+        return;
+      }
+      setError(resolved.error);
+      setFailedRun(resolved.failedRun);
+      setFailure(resolved.failure);
+    })();
+    return () => { live = false; };
+  }, [game, replace, resumeRunId, resumeSeq]);
   const persist = () => {
     dirtyDraftSaveRef.current = true;
     clearTimeout(saveTimer.current);
@@ -288,7 +372,7 @@ export default function NewGame({ resumeRunId }: { resumeRunId?: string } = {}) 
 
   // While the opening is written, back leaves the page; the opening keeps writing and shows up on the shelf (D160).
   const alive = useRef(true);
-  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; followingRunIdRef.current = null; }; }, []);
   const leaveWhileWriting = () => { toast("开场在后台继续写，写好后会出现在书架上"); pop(); };
   useBack(() => { leaveWhileWriting(); return true; }, phase !== "form");
   useEffect(() => () => { assistTicket.current++; draftTicket.current++; }, []);
@@ -420,6 +504,7 @@ export default function NewGame({ resumeRunId }: { resumeRunId?: string } = {}) 
     clearTimeout(saveTimer.current);
     saveTimer.current = undefined;
     dirtyDraftSaveRef.current = false;
+    followingRunIdRef.current = null;
     setError(null); setFailure(null); setFailedRun(null);
     let streamed = d.openingMode === "player" ? d.openingText : "";
     let reachedOrg = d.openingMode === "player";
@@ -451,6 +536,7 @@ export default function NewGame({ resumeRunId }: { resumeRunId?: string } = {}) 
 
   const retryOpening = (runId: string, initialText = "") => {
     if (!game.llm) { toastConnectAi(); return; }
+    followingRunIdRef.current = null;
     setError(null); setFailure(null);
     let streamed = initialText;
     let reachedOrg = !!failedRun?.proseSaved;

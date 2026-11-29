@@ -79,8 +79,11 @@ export class TaskContext {
     this.lastError = null;
     this.lastTaskId = null;
     this.lastSnapshotJson = null;
+    this.lastFullContent = null;
     this.lastTimestamp = null;
-    this.lastMessageCount = 0;
+    this.lastAnchorIndex = 0;
+    this.lastAnchorRole = null;
+    this.lastAnchorTimestamp = null;
     this.factory = api => {
       api.on("context", (event, context) => this.prepare(event, context));
       api.on("session_before_compact", (event, context) => this.prepareCompaction(event, context));
@@ -106,9 +109,18 @@ export class TaskContext {
       const snapshotJson = JSON.stringify(snapshot);
       const unchanged = !options.forceFull
         && this.lastTaskId === taskId
-        && this.lastSnapshotJson === snapshotJson;
+        && this.lastSnapshotJson === snapshotJson
+        && typeof this.lastFullContent === "string";
       const timestamp = unchanged && this.lastTimestamp !== null ? this.lastTimestamp : Date.now();
-      const compactUnchanged = unchanged && messages.length > this.lastMessageCount;
+      const boundary = this.lastAnchorIndex > 0 ? messages[this.lastAnchorIndex - 1] : null;
+      const canAnchor = unchanged
+        && this.lastAnchorIndex > 0
+        && this.lastAnchorIndex < messages.length
+        && boundary?.role === this.lastAnchorRole
+        && (boundary?.timestamp ?? null) === this.lastAnchorTimestamp
+        && messages[this.lastAnchorIndex]?.role !== "toolResult";
+      const compactUnchanged = canAnchor;
+      const fullContent = `本次任务实时约束 ${TASK_CONTEXT_VERSION}。以下是程序重新读取的任务要求、已生效补充及真实进度；对话摘要不能替代这些内容，草稿不是正式剧情。\n${snapshotJson}`;
       const body = compactUnchanged
         ? JSON.stringify({
             unchanged: true,
@@ -118,18 +130,42 @@ export class TaskContext {
             ...(Object.hasOwn(snapshot, "status") ? { status: snapshot.status } : {}),
           })
         : snapshotJson;
-      const content = `本次任务实时约束 ${TASK_CONTEXT_VERSION}。以下是程序重新读取的任务要求、已生效补充及真实进度；对话摘要不能替代这些内容，草稿不是正式剧情。\n${body}`;
-      if (options.recordCache !== false) {
+      const content = compactUnchanged
+        ? `本次任务实时约束 ${TASK_CONTEXT_VERSION}。以下是程序重新读取的任务要求、已生效补充及真实进度；对话摘要不能替代这些内容，草稿不是正式剧情。\n${body}`
+        : fullContent;
+      if (options.recordCache !== false && !compactUnchanged) {
+        const tail = messages.at(-1);
         this.lastTaskId = taskId;
         this.lastSnapshotJson = snapshotJson;
+        this.lastFullContent = fullContent;
         this.lastTimestamp = timestamp;
-        this.lastMessageCount = messages.length;
+        this.lastAnchorIndex = messages.length;
+        this.lastAnchorRole = tail?.role ?? null;
+        this.lastAnchorTimestamp = tail?.timestamp ?? null;
       }
       this.setError(null);
-      return { messages: [...messages, {
+      const tailBlock = {
         role: "custom", customType: TASK_CONTEXT_TYPE, display: false, content,
         details: { owner: "native-task-context", version: TASK_CONTEXT_VERSION, ephemeral: true, ...(compactUnchanged ? { unchanged: true } : {}) }, timestamp,
-      }] };
+      };
+      if (compactUnchanged) {
+        // Keep the full snapshot pinned at its original turn boundary (preserving Prompt Cache
+        // prefix bytes and full visibility of goal/plan/skills/corrections) while appending the
+        // tiny unchanged receipt at the tail (R43 F1).
+        const anchorBlock = {
+          role: "custom", customType: TASK_CONTEXT_TYPE, display: false, content: this.lastFullContent,
+          details: { owner: "native-task-context", version: TASK_CONTEXT_VERSION, ephemeral: true, anchor: true }, timestamp,
+        };
+        return {
+          messages: [
+            ...messages.slice(0, this.lastAnchorIndex),
+            anchorBlock,
+            ...messages.slice(this.lastAnchorIndex),
+            tailBlock,
+          ],
+        };
+      }
+      return { messages: [...messages, tailBlock] };
     } catch (error) {
       this.setError(["task_context_cancelled","progress_saved"].includes(error?.code) ? error : unavailable(context.signal?.aborted));
       // Pi catches extension exceptions. The host request guard checks this

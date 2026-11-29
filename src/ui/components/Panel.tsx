@@ -238,6 +238,13 @@ function StatusTidySheet({ worldId, headId, onClose, onSave }: { worldId: string
   );
 }
 
+/** The head moved further along the same route (a passage was written), not to another route. */
+function movedOn(path: { id: string }[], from: string, to: string): boolean {
+  const a = path.findIndex((n) => n.id === from);
+  const b = path.findIndex((n) => n.id === to);
+  return a >= 0 && b > a;
+}
+
 export function Panel({ worldId, headId, lineId, path, chapterEvery, state, settings, era, onClose, onSave, onOpenStory, onOrganize, onContinuitySaved, onJumpNode, captureReading, busy, docked = false, active = true, initialTab, initialTabNonce }: {
   worldId: string; headId: string; lineId?: string; path?: Pick<StoryNode, "id" | "kind" | "meta">[]; chapterEvery: number;
   onContinuitySaved?: () => void | Promise<void>;
@@ -289,8 +296,11 @@ export function Panel({ worldId, headId, lineId, path, chapterEvery, state, sett
       resetAll();
       return;
     }
+    // Beside a docked panel a passage can be written while editing: the draft is kept and saves on
+    // top of it (the patch is only what the player changed since the draft began; R43 D2).
+    const follows = (p: typeof path & object) => headFollowsUpkeep(p, prev.headId, headId) || (editingRef.current && movedOn(p, prev.headId, headId));
     if (path) {
-      if (headFollowsUpkeep(path, prev.headId, headId)) {
+      if (follows(path)) {
         setDraftHeadId(headId);
       } else {
         resetAll();
@@ -300,7 +310,7 @@ export function Panel({ worldId, headId, lineId, path, chapterEvery, state, sett
     let live = true;
     void game.repo.path(headId).then((loadedPath) => {
       if (!live) return;
-      if (headFollowsUpkeep(loadedPath, prev.headId, headId)) {
+      if (follows(loadedPath)) {
         setDraftHeadId(headId);
       } else {
         resetAll();
@@ -341,7 +351,7 @@ export function Panel({ worldId, headId, lineId, path, chapterEvery, state, sett
     if (docked) return false;
     close();
     return true;
-  }, !docked && active);
+  }, (!docked || editing) && active);
   const shown = draft ?? state;
   const me = shown.protagonist;
   const now = nowOf(era.clock, state.time.elapsedMinutes);
@@ -419,7 +429,12 @@ export function Panel({ worldId, headId, lineId, path, chapterEvery, state, sett
 
   return (
     <>
-    {!docked && <div className={`backdrop${leaving ? " closing" : ""}`} aria-hidden="true" onClick={() => { if (!saving) close(); }} />}
+    {!docked && <div className={`backdrop${leaving ? " closing" : ""}`} aria-hidden="true" onClick={() => {
+      if (saving) return;
+      // A tap beside the panel does not throw away an edit in progress (R43 D17).
+      if (editing) { setProblem("正在修改：先保存或取消，再关闭。"); return; }
+      close();
+    }} />}
     <div className={`panel${docked ? " docked" : ""}${leaving ? " leaving" : ""}`} role={docked ? "complementary" : "dialog"} aria-label="角色">
       <div className="topbar">
         {!docked && <button className="icon-btn" aria-label="关闭" disabled={saving} onClick={close}><Icon name="back" /></button>}

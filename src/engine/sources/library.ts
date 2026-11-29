@@ -1,6 +1,6 @@
 import type { Repo } from "../db/repo";
 import { newId } from "../db/repo";
-import type { Platform, SqlStatement } from "../../platform";
+import type { Json, Platform, SqlStatement } from "../../platform";
 import type { AnalysisJob, ReferenceContext, ReferencePassage, ReferenceQuery, SourceBinding, SourceBook } from "./types";
 import { checkCancelled } from "./parse";
 import { relevantSourceFacts, sourceAnalysisText } from "./facts";
@@ -850,33 +850,30 @@ export async function hasBookExternalReferences(
   opts?: { ignoreWorldId?: string },
 ): Promise<boolean> {
   if (!bookId) return false;
-  const uses = await bookUses(repo, bookId).catch(() => []);
+  // A failed query must not read as "nobody uses this book": the caller would then rewrite a
+  // book other stories cite in place. Errors propagate; only tables an older store lacks are skipped.
+  const uses = await bookUses(repo, bookId);
   const relevantUses = opts?.ignoreWorldId ? uses.filter((u) => u.id !== opts.ignoreWorldId) : uses;
   if (relevantUses.length > 0) return true;
 
-  const [noteRows, jobRows, analysisRows, factRows] = await Promise.all([
-    opts?.ignoreWorldId
-      ? repo.platform.sql
-          .query(
-            "SELECT 1 AS ok FROM canon_notes WHERE book_id = ? AND (world_id IS NULL OR world_id <> ?) LIMIT 1",
-            [bookId, opts.ignoreWorldId],
-          )
-          .catch(() => [])
-      : repo.platform.sql
-          .query("SELECT 1 AS ok FROM canon_notes WHERE book_id = ? LIMIT 1", [bookId])
-          .catch(() => []),
-    repo.platform.sql
-      .query("SELECT 1 AS ok FROM source_jobs WHERE book_id = ? LIMIT 1", [bookId])
-      .catch(() => []),
-    repo.platform.sql
-      .query("SELECT 1 AS ok FROM source_analysis WHERE book_id = ? LIMIT 1", [bookId])
-      .catch(() => []),
-    repo.platform.sql
-      .query("SELECT 1 AS ok FROM canon_facts WHERE book_id = ? LIMIT 1", [bookId])
-      .catch(() => []),
-  ]);
-
-  return noteRows.length > 0 || jobRows.length > 0 || analysisRows.length > 0 || factRows.length > 0;
+  const tables = new Set((await repo.platform.sql.query(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('canon_notes','source_jobs','source_analysis','canon_facts','companion_sessions')",
+  )).map((r) => String(r.name)));
+  const checks: [string, string, Json[]][] = [
+    ["canon_notes", opts?.ignoreWorldId
+      ? "SELECT 1 AS ok FROM canon_notes WHERE book_id = ? AND (world_id IS NULL OR world_id <> ?) LIMIT 1"
+      : "SELECT 1 AS ok FROM canon_notes WHERE book_id = ? LIMIT 1",
+      opts?.ignoreWorldId ? [bookId, opts.ignoreWorldId] : [bookId]],
+    ["source_jobs", "SELECT 1 AS ok FROM source_jobs WHERE book_id = ? LIMIT 1", [bookId]],
+    ["source_analysis", "SELECT 1 AS ok FROM source_analysis WHERE book_id = ? LIMIT 1", [bookId]],
+    ["canon_facts", "SELECT 1 AS ok FROM canon_facts WHERE book_id = ? LIMIT 1", [bookId]],
+    // A companion chat bound to this book keeps a chapter range by index.
+    ["companion_sessions", "SELECT 1 AS ok FROM companion_sessions WHERE bound_book_id = ? LIMIT 1", [bookId]],
+  ];
+  for (const [table, sql, params] of checks) {
+    if (tables.has(table) && (await repo.platform.sql.query(sql, params)).length > 0) return true;
+  }
+  return false;
 }
 export async function deleteBook(repo: Repo, id: string) {
   // Read references inside the write transaction, so a new reference cannot

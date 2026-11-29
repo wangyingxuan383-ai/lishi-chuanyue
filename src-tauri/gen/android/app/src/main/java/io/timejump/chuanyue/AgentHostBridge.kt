@@ -103,11 +103,18 @@ object AgentHostBridge {
                     if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(intent) else app.startService(intent)
                 }
                 if (onlyIfConnected && remote == null) {
-                    AgentIpc.discard(app, data)
-                    pending.remove(id)?.complete("{\"ok\":true,\"data\":{\"hostAbsent\":true}}")
-                    return@post
+                    val canReconnect = op in setOf("stop", "force_stop_attempt") && payload.optString("taskId").isNotEmpty() && run {
+                        val mgr = app.getSystemService(android.app.ActivityManager::class.java)
+                        val target = "${app.packageName}:agent"
+                        mgr?.runningAppProcesses?.any { it.processName == target } == true
+                    }
+                    if (!canReconnect) {
+                        AgentIpc.discard(app, data)
+                        pending.remove(id)?.complete("{\"ok\":true,\"data\":{\"hostAbsent\":true}}")
+                        return@post
+                    }
                 }
-                (if (onlyIfConnected) CompletableFuture.completedFuture(remote!!) else connect(app)).whenComplete { messenger, error ->
+                (if (onlyIfConnected && remote != null) CompletableFuture.completedFuture(remote!!) else connect(app)).whenComplete { messenger, error ->
                     if (error != null) {
                         AgentIpc.discard(app, data)
                         pending.remove(id)?.completeExceptionally(error)

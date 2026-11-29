@@ -355,6 +355,40 @@ describe("updateStore: offline retry (U1), packageStatus hydration (U3), and saf
     expect(getPublic).toHaveBeenCalledTimes(2);
   });
 
+  it("R43 H10: a refusal from GitHub backs automatic checks off; a manual check still goes", async () => {
+    const { repo } = memorySettings();
+    const getPublic = vi.fn(async () => ({ status: 403, body: "rate limited" }));
+    const platform = { name: "android", llm: { getPublic } } as unknown as Platform;
+    const store = createUpdateStore(repo, platform, "0.10.0");
+    await store.check(false);
+    await store.check(false);
+    await store.check(false);
+    expect(getPublic).toHaveBeenCalledTimes(1);
+    await store.check(true);
+    expect(getPublic).toHaveBeenCalledTimes(2);
+  });
+
+  it("R43 D9/H7/H9: a release without digests keeps a ready package, and resume refreshes are coalesced", async () => {
+    const cached: ReleaseInfo = {
+      version: "0.12.0", name: "v0.12.0", notes: "", url: `${REPO_URL}/releases/tag/v0.12.0`, publishedAt: "2026-11-20T00:00:00Z", prerelease: false,
+      assets: [{ name: "chuanyue-0.12.0.apk", size: 1024, url: `${REPO_URL}/releases/download/v0.12.0/chuanyue-0.12.0.apk`, sha256: HASH_A }],
+    };
+    const { repo } = memorySettings({ updateLatestRelease: cached });
+    const packageStatus = vi.fn(async (): Promise<UpdatePackageStatus> => ({ downloaded: true, verified: true, bytes: 1024, canInstall: false }));
+    const platform = { name: "android", llm: { getPublic: vi.fn() }, update: { packageStatus, download: vi.fn(), install: vi.fn(), canInstall: async () => true } } as unknown as Platform;
+    const store = createUpdateStore(repo, platform, "0.10.0");
+    await store.load();
+    expect(store.readyRelease?.version).toBe("0.12.0");
+    // Both resume events at once: one verification, then none again within the minute.
+    await Promise.all([store.refreshStatus(), store.refreshStatus()]);
+    await store.refreshStatus();
+    expect(packageStatus).toHaveBeenCalledTimes(2);
+    // The listing now comes without the digest: the ready package stays ready.
+    cached.assets[0]!.sha256 = null;
+    await store.refreshStatus(true);
+    expect(store.readyRelease?.version).toBe("0.12.0");
+  });
+
   it("U3: hydrates readyRelease and canInstall from packageStatus on startup without re-downloading", async () => {
     const cached: ReleaseInfo = {
       version: "0.12.0",

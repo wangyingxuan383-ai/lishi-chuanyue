@@ -26,6 +26,24 @@ mod file_access_android;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
 
+#[cfg(desktop)]
+struct InstanceLock(#[allow(dead_code)] std::fs::File);
+
+#[cfg(desktop)]
+fn acquire_instance_lock(data: &std::path::Path) -> std::io::Result<InstanceLock> {
+    std::fs::create_dir_all(data)?;
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(data.join(".instance.lock"))?;
+    lock_file
+        .try_lock()
+        .map_err(|_| std::io::Error::other("应用已在运行中，请切换到已打开的窗口"))?;
+    Ok(InstanceLock(lock_file))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -42,6 +60,8 @@ pub fn run() {
             #[cfg(target_os = "android")]
             keep_alive::initialize(app);
             let data = app.path().app_data_dir()?;
+            #[cfg(desktop)]
+            app.manage(acquire_instance_lock(&data)?);
             let cache = app.path().app_cache_dir()?;
             let updates = updates::Updates::new(&cache, &data);
             updates.housekeeping();
@@ -153,4 +173,20 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("平台服务启动失败");
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_instance_lock_blocks_second_holder_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = acquire_instance_lock(dir.path()).expect("first instance acquires lock");
+        let second = acquire_instance_lock(dir.path());
+        assert!(second.is_err(), "second desktop instance on same data dir must be rejected");
+        drop(first);
+        let third = acquire_instance_lock(dir.path());
+        assert!(third.is_ok(), "dropping first lock must allow next launch");
+    }
 }

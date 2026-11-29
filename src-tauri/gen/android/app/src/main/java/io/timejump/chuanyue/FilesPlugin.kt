@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Base64InputStream
 import androidx.activity.result.ActivityResult
@@ -65,6 +66,7 @@ class FilesPlugin(private val ownerActivity: Activity) : Plugin(ownerActivity) {
         @Volatile
         var callbackReceived: Boolean = false
         var timedOut: Boolean = false
+        var timedOutAtMs: Long = 0L
         lateinit var timeout: Runnable
         lateinit var quarantineWatch: Runnable
     }
@@ -136,7 +138,16 @@ class FilesPlugin(private val ownerActivity: Activity) : Plugin(ownerActivity) {
                 if (pending !== current || current.token != token) return@Runnable
                 if (current.callbackReceived) {
                     return@Runnable
-                } else if (!ownerActivity.isInMultiWindowMode && ownerActivity.hasWindowFocus()) {
+                }
+                if (current.timedOut) {
+                    val elapsed = SystemClock.elapsedRealtime() - current.timedOutAtMs
+                    if ((ownerActivity.isInMultiWindowMode && ownerActivity.hasWindowFocus() && elapsed >= 15_000L) || elapsed >= 60_000L) {
+                        cleanupSource(current.sourcePath)
+                        releaseSlot(current)
+                        return@Runnable
+                    }
+                }
+                if (!ownerActivity.isInMultiWindowMode && ownerActivity.hasWindowFocus()) {
                     scheduleReturnCheck(current, token, RETURN_CALLBACK_GRACE_MS, allowRetry = true)
                 } else if (!ownerActivity.isFinishing && !ownerActivity.isDestroyed) {
                     mainHandler.postDelayed(current.quarantineWatch, RETURN_FOCUS_RETRY_MS)
@@ -150,6 +161,7 @@ class FilesPlugin(private val ownerActivity: Activity) : Plugin(ownerActivity) {
                     // Resolve the JS Invoke on timeout, while keeping the slot quarantined
                     // until the SAF picker closes via ActivityResult or focused return.
                     current.timedOut = true
+                    current.timedOutAtMs = SystemClock.elapsedRealtime()
                     if (!current.callbackReceived) {
                         cleanupSource(current.sourcePath)
                     }
@@ -189,6 +201,7 @@ class FilesPlugin(private val ownerActivity: Activity) : Plugin(ownerActivity) {
             if (current.invoke !== invoke) return@post
             val expectedToken = current.token
             current.callbackReceived = true
+            mainHandler.removeCallbacks(current.timeout)
             mainHandler.removeCallbacks(current.quarantineWatch)
             if (current.timedOut || current.gate.isResolved()) {
                 cleanupSource(current.sourcePath)

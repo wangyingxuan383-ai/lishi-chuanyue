@@ -103,7 +103,7 @@ export interface UpdateEnvironmentStatus {
 }
 
 export type OemFamily = "xiaomi" | "vivo" | "oppo" | "honor" | "huawei" | "samsung" | "generic";
-export type SystemSettingsTarget = "notifications" | "app" | "channel_done" | "channel_failed" | "battery" | "autostart";
+export type SystemSettingsTarget = "notifications" | "app" | "channel_done" | "channel_failed" | "battery" | "autostart" | "tts";
 
 export interface NotificationStatus {
   granted: boolean;

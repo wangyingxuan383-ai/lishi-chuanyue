@@ -552,7 +552,26 @@ impl Engine {
         // When a downstream stage (e.g. extract/review) failed and the player switched
         // model/auxModel/depth with `allowModelSwitchReuse`, already-completed writing
         // steps may still be reused by their model-independent `input_fingerprint` (R31-P5).
-        let fingerprint=format!("{:x}",Sha256::digest(json!({"purpose":purpose,"model":plan.model,"messages":messages,"tools":tools,"state":plan.state,"base":plan.base_id,"source":plan.reference,"finalOnly":final_only.then_some(true)}).to_string()));
+        let fingerprint_for = |model_cfg: &crate::types::ModelConfig| {
+            format!(
+                "{:x}",
+                Sha256::digest(
+                    json!({
+                        "purpose": purpose,
+                        "model": model_cfg,
+                        "messages": messages,
+                        "tools": tools,
+                        "state": plan.state,
+                        "base": plan.base_id,
+                        "source": plan.reference,
+                        "finalOnly": final_only.then_some(true),
+                    })
+                    .to_string(),
+                )
+            )
+        };
+        let fingerprint = fingerprint_for(&plan.model);
+        let fallback_fingerprint = plan.fallback_model.as_ref().map(&fingerprint_for);
         let input_fingerprint=format!("{:x}",Sha256::digest(json!({"purpose":purpose,"messages":messages,"tools":tools,"state":plan.state,"base":plan.base_id,"source":plan.reference,"finalOnly":final_only.then_some(true)}).to_string()));
         let cached: Option<(String,String,String)> = self.store.lock()?.query_row("SELECT step_key,input_json,output_json FROM execution_steps WHERE run_id=? AND kind=? AND status='done' ORDER BY rowid DESC LIMIT 1", params![plan.id,purpose], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         if let Some((key,input,cached))=cached {
@@ -577,7 +596,18 @@ impl Engine {
                             && !chat::strip_inline_think(&c.text).trim().is_empty()
                     })
             };
+            // A step already answered by this run's backup service matches whether resumed on the
+            // backup (`keepFallbackOnResume`) or retried from primary after a later stage failed (R43 A4).
+            let backup_same = fallback_fingerprint
+                .as_deref()
+                .is_some_and(|fb| input["fingerprint"].as_str() == Some(fb))
+                || (input["inputFingerprint"] == input_fingerprint
+                    && plan
+                        .fallback_model
+                        .as_ref()
+                        .is_some_and(|b| input["model"].as_str() == Some(b.model.as_str())));
             let same = input["fingerprint"] == fingerprint
+                || backup_same
                 || (allow_switch_reuse
                     && (input["inputFingerprint"] == input_fingerprint
                         || (input.get("inputFingerprint").is_none() && messages_match())
@@ -585,7 +615,16 @@ impl Engine {
                 || (input.get("fingerprint").is_none() && messages_match());
             if same {
                 let result = serde_json::from_str(&cached)?;
-                shared.lock().map_err(|_| Error::Cancelled)?.replayed_reply = true;
+                {
+                    let mut c = shared.lock().map_err(|_| Error::Cancelled)?;
+                    c.replayed_reply = true;
+                    // Keep the model name that actually wrote the cached prose (R43 A15).
+                    if !aux && purpose.starts_with("writing:") {
+                        if let Some(m) = input["model"].as_str().filter(|s| !s.is_empty()) {
+                            c.draft["proseModel"] = m.into();
+                        }
+                    }
+                }
                 self.accept_response(shared, &plan, &key, purpose, &result, !tools.is_empty() && !final_only)?;
                 self.note_reading(shared,input["request"]["messages"].as_array().map(Vec::as_slice).unwrap_or(&[]))?;
                 return Ok(result);
@@ -694,9 +733,25 @@ impl Engine {
                 )
             };
             self.checkpoint(shared)?;
+            let step_fingerprint = format!(
+                "{:x}",
+                Sha256::digest(
+                    json!({
+                        "purpose": purpose,
+                        "model": plan.model,
+                        "messages": messages,
+                        "tools": tools,
+                        "state": plan.state,
+                        "base": plan.base_id,
+                        "source": plan.reference,
+                        "finalOnly": final_only.then_some(true),
+                    })
+                    .to_string(),
+                )
+            );
             self.store.owned(&plan, |tx| {
                 Store::guard_run(tx, &plan)?;
-                tx.execute("INSERT INTO execution_steps(run_id,step_key,kind,status,input_json) VALUES(?,?,?,'running',?)", params![plan.id,key,purpose,json!({"fingerprint":fingerprint,"inputFingerprint":input_fingerprint,"model":if aux {plan.model.aux_model.as_ref().unwrap_or(&plan.model.model)} else {&plan.model.model},"purpose":purpose,"request":body}).to_string()])?;
+                tx.execute("INSERT INTO execution_steps(run_id,step_key,kind,status,input_json) VALUES(?,?,?,'running',?)", params![plan.id,key,purpose,json!({"fingerprint":step_fingerprint,"inputFingerprint":input_fingerprint,"model":if aux {plan.model.aux_model.as_ref().unwrap_or(&plan.model.model)} else {&plan.model.model},"purpose":purpose,"request":body}).to_string()])?;
                 Ok(())
             })?;
             let show_text = purpose.starts_with("writing:")
@@ -1231,8 +1286,10 @@ impl Engine {
                 response.tool_calls.clear();
                 {
                     let mut c = shared.lock().map_err(|_| Error::Cancelled)?;
-                    let wrote = c.plan.model.model.clone();
-                    c.draft["proseModel"] = wrote.into();
+                    if !c.replayed_reply || !c.draft["proseModel"].is_string() {
+                        let wrote = c.plan.model.model.clone();
+                        c.draft["proseModel"] = wrote.into();
+                    }
                 }
                 break response;
             }
@@ -1329,8 +1386,11 @@ impl Engine {
         };
         if plan.kind=="opening"&&parsed["openingTitle"].is_string(){shared.lock().map_err(|_|Error::Cancelled)?.draft["openingTitle"]=parsed["openingTitle"].clone();}
         let mut record = parsed["record"].clone();
+        // 接着写: the kept text is already the passage; a reply that only closes it with the
+        // record block finishes it rather than "writing nothing" (R43 A5).
+        let continue_closed = plan.kind == "continue" && !plan.original.trim().is_empty() && !record.is_null();
         if narrative.trim().is_empty()
-            || (!plan.meta["playerNarrative"].is_string() && visible_prose.trim().is_empty())
+            || (!plan.meta["playerNarrative"].is_string() && visible_prose.trim().is_empty() && !continue_closed)
         {
             return Err(Error::fail(crate::failure::FailKind::Empty, "模型没有写出正文，草稿已保留"));
         }

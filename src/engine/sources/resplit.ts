@@ -5,6 +5,7 @@
 import type { SqlStatement } from "../../platform";
 import { newId, type Repo } from "../db/repo";
 import {
+  bookExists,
   chunkStatements,
   chunksOf,
   getBook,
@@ -520,6 +521,18 @@ function splitByFixedLength(rawText: string, targetChars = 4000): BookSection[] 
 
 export const DEFAULT_RESPLIT_TIMEOUT_MS = 800;
 
+/**
+ * The time a split may take, by rule and length. The work runs off the main thread, so a long
+ * web-novel TXT (10～20 MB) on a mid-range phone gets time in proportion; the built-in rules
+ * are known to be safe and get more than a player's own pattern (R43 C2).
+ */
+export function resplitBudgetMs(rule: ResplitRule, textLength: number): number {
+  const megaChars = Math.max(0, textLength) / 1_000_000;
+  return rule.preset === "custom"
+    ? Math.round(DEFAULT_RESPLIT_TIMEOUT_MS + 400 * megaChars)
+    : Math.round(3000 + 1000 * megaChars);
+}
+
 export function splitTextWithRule(
   rawText: string,
   rule: ResplitRule,
@@ -527,7 +540,7 @@ export function splitTextWithRule(
 ): BookSection[] {
   checkCancelled(opts?.signal);
   const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
-  const timeoutMs = opts?.timeoutMs ?? DEFAULT_RESPLIT_TIMEOUT_MS;
+  const timeoutMs = opts?.timeoutMs ?? resplitBudgetMs(rule, rawText.length);
   const checkBudget = () => {
     checkCancelled(opts?.signal);
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -730,7 +743,7 @@ self.onmessage = (ev) => {
 `;
 
 /**
- * Asynchronous, abortable, hard-time-bounded (`800ms` default) chapter splitter.
+ * Asynchronous, abortable, hard-time-bounded (see `resplitBudgetMs`) chapter splitter.
  * Uses an isolated `Blob` Web Worker in browser environments so extreme inputs can be
  * terminated instantaneously via `worker.terminate()` without blocking the UI thread,
  * and falls back cleanly to synchronous safe validation + budget checks in Node/Vitest.
@@ -741,7 +754,7 @@ export async function splitTextWithRuleAsync(
   opts?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<BookSection[]> {
   const signal = opts?.signal;
-  const timeoutMs = opts?.timeoutMs ?? DEFAULT_RESPLIT_TIMEOUT_MS;
+  const timeoutMs = opts?.timeoutMs ?? resplitBudgetMs(rule, rawText.length);
   checkCancelled(signal);
 
   // Always validate custom regex syntax and backtracking safety upfront before spawning a worker.
@@ -958,6 +971,74 @@ function nextForkedResplitTitle(currentTitle: string, usedTitles: ReadonlySet<st
 }
 
 /**
+ * Atomic SQLite NOT-NULL constraint guard executed as the first statement of an
+ * in-place resplit batch: if `bookId` was deleted or gained ANY world/assistant/note/job/companion
+ * reference before the write transaction acquired its lock, this statement aborts and rolls back
+ * the batch before any `DELETE`/`UPDATE` touches `bookId`.
+ */
+function buildInPlaceResplitGuard(bookId: string, existingTables: ReadonlySet<string>): SqlStatement {
+  const clauses: string[] = [];
+  const params: NonNullable<SqlStatement["params"]> = [];
+
+  const docBranches: string[] = [];
+  if (existingTables.has("states") && existingTables.has("nodes")) {
+    docBranches.push("SELECT n.world_id, s.state_json AS body FROM states s JOIN nodes n ON n.id = s.node_id");
+  }
+  if (existingTables.has("nodes")) {
+    docBranches.push("SELECT world_id, meta_json AS body FROM nodes");
+    docBranches.push("SELECT world_id, record_json AS body FROM nodes");
+    docBranches.push("SELECT world_id, choices_json AS body FROM nodes");
+  }
+  if (existingTables.has("story_fact_sources")) {
+    docBranches.push("SELECT world_id, source_json AS body FROM story_fact_sources");
+  }
+  if (existingTables.has("fact_corrections")) {
+    docBranches.push("SELECT world_id, json AS body FROM fact_corrections");
+  }
+  if (existingTables.has("pi_tasks")) {
+    docBranches.push("SELECT world_id, result_json AS body FROM pi_tasks");
+    docBranches.push("SELECT world_id, workspace_json AS body FROM pi_tasks WHERE status IN ('running', 'committing', 'previewed')");
+  }
+  if (existingTables.has("pi_calls") && existingTables.has("pi_tasks")) {
+    docBranches.push("SELECT t.world_id, c.output_json AS body FROM pi_calls c JOIN pi_tasks t ON t.id = c.task_id");
+  }
+  if (existingTables.has("execution_runs")) {
+    docBranches.push("SELECT world_id, plan_json AS body FROM execution_runs WHERE status IN ('running', 'committing')");
+  }
+  if (existingTables.has("worlds") && docBranches.length > 0) {
+    clauses.push(`EXISTS (
+      WITH documents(world_id, body) AS (${docBranches.join(" UNION ALL ")})
+      SELECT 1
+      FROM documents d JOIN worlds w ON w.id = d.world_id
+      JOIN json_tree(CASE WHEN json_valid(d.body) THEN d.body ELSE '{}' END) reference
+        ON reference.key = 'bookId' AND reference.type = 'text' AND reference.atom = ?
+    )`);
+    params.push(bookId);
+  }
+  for (const [tbl, col] of [
+    ["canon_notes", "book_id"],
+    ["source_jobs", "book_id"],
+    ["source_analysis", "book_id"],
+    ["canon_facts", "book_id"],
+    ["companion_sessions", "bound_book_id"],
+  ] as const) {
+    if (existingTables.has(tbl)) {
+      clauses.push(`EXISTS (SELECT 1 FROM ${tbl} WHERE ${col} = ?)`);
+      params.push(bookId);
+    }
+  }
+  clauses.push("NOT EXISTS (SELECT 1 FROM source_books WHERE id = ?)");
+  params.push(bookId);
+
+  return {
+    sql: `INSERT INTO source_books(id, title, format, created_at, json)
+          SELECT 'resplit-ref-guard', NULL, 'txt', '', '{}'
+          WHERE ${clauses.join(" OR ")}`,
+    params,
+  };
+}
+
+/**
  * Rebuilds a book's chapters, chunks, and inverted search terms:
  * - When `bookId` has ZERO external world/note/job references, atomically updates `bookId` in-place
  *   and re-anchors `reader_bookmarks`, `reader_highlights`, and `reader_progress` (`forked: false`).
@@ -1012,57 +1093,59 @@ export async function applyBookResplit(
 
   if (!sections.length) throw new Error("重分章后内容为空");
 
-  const hasExternalRefs = await hasBookExternalReferences(repo, bookId);
-  checkCancelled(signal);
-
-  const targetBookId = hasExternalRefs ? newId() : bookId;
-  const nowIso = new Date().toISOString();
-  let resolvedBookTitle = bookHeader.title;
-  if (hasExternalRefs) {
-    const titleRows = await repo.platform.sql
-      .query("SELECT title FROM source_books")
-      .catch(() => []);
-    const usedTitles = new Set(titleRows.map((r) => String(r.title ?? "")));
-    resolvedBookTitle = nextForkedResplitTitle(bookHeader.title, usedTitles);
-  }
-  const updatedBook: SourceBook = {
-    id: targetBookId,
-    title: resolvedBookTitle,
+  const draftBook: SourceBook = {
+    id: bookId,
+    title: bookHeader.title,
     format: bookHeader.format,
-    createdAt: hasExternalRefs ? nowIso : bookHeader.createdAt,
+    createdAt: bookHeader.createdAt,
     sections,
   };
-  const chunks = chunksOf(updatedBook);
+  const chunks = chunksOf(draftBook);
   const index = await indexChunksTermsAsync(chunks, signal);
   checkCancelled(signal);
 
   const tableRows = await repo.platform.sql.query(
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('canon_facts','source_analysis','source_jobs','reader_progress','reader_bookmarks','reader_highlights')",
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('canon_facts','source_analysis','source_jobs','canon_notes','companion_sessions','worlds','nodes','states','story_fact_sources','fact_corrections','pi_tasks','pi_calls','execution_runs','reader_progress','reader_bookmarks','reader_highlights')",
   );
   const existingTables = new Set(tableRows.map((r) => String(r.name)));
 
   const { maxSection, getParas, locateSnippet } = createSectionSnippetLocator(sections, oldSectionCount);
-  const annotationStmts: SqlStatement[] = [];
+  const bmRows = existingTables.has("reader_bookmarks")
+    ? await repo.platform.sql.query(
+        "SELECT id, section_index, snippet, node_id, created_at FROM reader_bookmarks WHERE target_type = 'book' AND target_id = ?",
+        [bookId],
+      )
+    : [];
+  const hlRows = existingTables.has("reader_highlights")
+    ? await repo.platform.sql.query(
+        "SELECT id, world_id, section_index, char_start, char_end, selected_text, note, color, node_id, created_at, updated_at FROM reader_highlights WHERE target_type = 'book' AND target_id = ?",
+        [bookId],
+      )
+    : [];
+  const progRows = existingTables.has("reader_progress")
+    ? await repo.platform.sql.query(
+        "SELECT section_index, page_index, scroll_ratio, anchor_text, node_id FROM reader_progress WHERE target_type = 'book' AND target_id = ?",
+        [bookId],
+      )
+    : [];
 
-  if (existingTables.has("reader_bookmarks")) {
-    const bmRows = await repo.platform.sql.query(
-      "SELECT id, section_index, snippet, node_id, created_at FROM reader_bookmarks WHERE target_type = 'book' AND target_id = ?",
-      [bookId],
-    );
+  const buildAnnotationStmts = (forkBookId: string | null, nowIso: string): SqlStatement[] => {
+    const annotationStmts: SqlStatement[] = [];
+
     for (const r of bmRows) {
       const oldSec = Number(r.section_index ?? 0);
       const hit = locateSnippet(String(r.snippet ?? ""), oldSec);
       const nextSec = hit ? hit.sectionIndex : Math.min(maxSection, Math.max(0, oldSec));
       const nextTitle = hit ? hit.sectionTitle : sections[nextSec]!.title;
       const nextPara = hit ? hit.paragraphIndex : 0;
-      if (hasExternalRefs) {
+      if (forkBookId !== null) {
         annotationStmts.push({
           sql: `INSERT INTO reader_bookmarks (
                   id, target_type, target_id, section_index, section_title, snippet, paragraph_index, node_id, created_at
                 ) VALUES (?, 'book', ?, ?, ?, ?, ?, ?, ?)`,
           params: [
             newId(),
-            targetBookId,
+            forkBookId,
             nextSec,
             nextTitle,
             String(r.snippet ?? ""),
@@ -1078,13 +1161,7 @@ export async function applyBookResplit(
         });
       }
     }
-  }
 
-  if (existingTables.has("reader_highlights")) {
-    const hlRows = await repo.platform.sql.query(
-      "SELECT id, world_id, section_index, char_start, char_end, selected_text, note, color, node_id, created_at, updated_at FROM reader_highlights WHERE target_type = 'book' AND target_id = ?",
-      [bookId],
-    );
     for (const r of hlRows) {
       const oldSec = Number(r.section_index ?? 0);
       const hit = locateSnippet(String(r.selected_text ?? ""), oldSec);
@@ -1094,7 +1171,7 @@ export async function applyBookResplit(
       const nextPara = hit ? hit.paragraphIndex : 0;
       const nextStart = hit ? hit.charStart : Number(r.char_start ?? 0);
       const nextEnd = hit ? hit.charEnd : Number(r.char_end ?? 0);
-      if (hasExternalRefs) {
+      if (forkBookId !== null) {
         annotationStmts.push({
           sql: `INSERT INTO reader_highlights (
                   id, target_type, target_id, world_id, section_index, section_title,
@@ -1103,7 +1180,7 @@ export async function applyBookResplit(
                 ) VALUES (?, 'book', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           params: [
             newId(),
-            targetBookId,
+            forkBookId,
             r.world_id == null ? null : String(r.world_id),
             nextSec,
             nextTitle,
@@ -1130,18 +1207,12 @@ export async function applyBookResplit(
         });
       }
     }
-  }
 
-  if (existingTables.has("reader_progress")) {
-    const progRows = await repo.platform.sql.query(
-      "SELECT section_index, page_index, scroll_ratio, anchor_text, node_id FROM reader_progress WHERE target_type = 'book' AND target_id = ?",
-      [bookId],
-    );
     if (progRows[0]) {
       const pRow = progRows[0];
       const oldSec = Number(pRow.section_index ?? 0);
       const hit = locateSnippet(String(pRow.anchor_text ?? ""), oldSec);
-      if (hasExternalRefs) {
+      if (forkBookId !== null) {
         const nextSec = hit ? hit.sectionIndex : Math.min(maxSection, Math.max(0, oldSec));
         const paras = hit ? getParas(hit.sectionIndex) : [];
         const nextRatio = hit
@@ -1164,7 +1235,7 @@ export async function applyBookResplit(
                   node_id = excluded.node_id,
                   updated_at = excluded.updated_at`,
           params: [
-            targetBookId,
+            forkBookId,
             nextSec,
             nextPage,
             nextRatio,
@@ -1191,26 +1262,38 @@ export async function applyBookResplit(
         });
       }
     }
-  }
 
-  checkCancelled(signal);
+    return annotationStmts;
+  };
 
-  if (hasExternalRefs) {
+  const commitFork = async (): Promise<ApplyBookResplitResult> => {
+    const targetBookId = newId();
+    const nowIso = new Date().toISOString();
+    const titleRows = await repo.platform.sql.query("SELECT title FROM source_books");
+    const usedTitles = new Set(titleRows.map((r) => String(r.title ?? "")));
+    const resolvedBookTitle = nextForkedResplitTitle(bookHeader.title, usedTitles);
+    const forkedBook: SourceBook = {
+      id: targetBookId,
+      title: resolvedBookTitle,
+      format: bookHeader.format,
+      createdAt: nowIso,
+      sections,
+    };
     const forkStatements: SqlStatement[] = [
       {
         sql: "INSERT INTO source_books(id,title,format,created_at,json) VALUES(?,?,?,?,?)",
         params: [
-          updatedBook.id,
-          updatedBook.title,
-          updatedBook.format,
-          updatedBook.createdAt,
-          slimBookJson(updatedBook),
+          forkedBook.id,
+          forkedBook.title,
+          forkedBook.format,
+          forkedBook.createdAt,
+          slimBookJson(forkedBook),
         ],
       },
       ...sectionStatements(targetBookId, sections),
       ...chunkStatements(targetBookId, chunks),
       ...termStatements(targetBookId, index),
-      ...annotationStmts,
+      ...buildAnnotationStmts(targetBookId, nowIso),
     ];
     await repo.platform.sql.batch(forkStatements);
 
@@ -1247,13 +1330,30 @@ export async function applyBookResplit(
     return {
       bookId: targetBookId,
       forked: true,
-      title: updatedBook.title,
+      title: forkedBook.title,
       sectionCount: sections.length,
       sampleTitles: sections.slice(0, 8).map((s) => s.title),
     };
+  };
+
+  // Re-verify external references AFTER the multi-second split + chunk/term indexing finishes.
+  const hasExternalRefs = await hasBookExternalReferences(repo, bookId);
+  checkCancelled(signal);
+
+  if (hasExternalRefs) {
+    return commitFork();
   }
 
+  const nowIso = new Date().toISOString();
+  const updatedBook: SourceBook = {
+    id: bookId,
+    title: bookHeader.title,
+    format: bookHeader.format,
+    createdAt: bookHeader.createdAt,
+    sections,
+  };
   const statements: SqlStatement[] = [
+    buildInPlaceResplitGuard(bookId, existingTables),
     ...(existingTables.has("canon_facts")
       ? [{ sql: "DELETE FROM canon_facts WHERE book_id = ?", params: [bookId] }]
       : []),
@@ -1273,10 +1373,20 @@ export async function applyBookResplit(
     ...sectionStatements(bookId, sections),
     ...chunkStatements(bookId, chunks),
     ...termStatements(bookId, index),
-    ...annotationStmts,
+    ...buildAnnotationStmts(null, nowIso),
   ];
 
-  await repo.platform.sql.batch(statements);
+  try {
+    await repo.platform.sql.batch(statements);
+  } catch (err) {
+    if (!(await bookExists(repo, bookId))) throw new Error("找不到该书籍");
+    // Refresh table set in case `companion_sessions` etc. was created right before batch,
+    // or if a reference arrived between `hasBookExternalReferences` and `sql.batch` BEGIN.
+    if (await hasBookExternalReferences(repo, bookId)) {
+      return commitFork();
+    }
+    throw err;
+  }
 
   const existingPrefs = await repo.getSetting<Record<string, unknown> | null>("reader:bookPrefs", null);
   if (

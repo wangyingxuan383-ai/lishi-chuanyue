@@ -12,6 +12,13 @@
     <!-- In-app update: lets the player allow “安装未知应用” for this app (UpdatePlugin). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Android 11+ (API 30+) package visibility: required so TextToSpeech and PackageManager can discover OEM / third-party TTS engines (e.g. Xiaomi XiaoAi, Vivo/OPPO/Honor/Huawei TTS, Google TTS, MultiTTS, iFlytek). -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
         android:fullBackupContent="@xml/backup_rules"

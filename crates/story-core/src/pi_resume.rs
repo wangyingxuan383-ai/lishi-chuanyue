@@ -15,8 +15,9 @@ pub fn check(store:&Store, request:&Value)->Result<Value> {
     let db=store.lock()?;
     crate::maintenance::guard(&db)?;
     let id=ws::text(request,"taskId");
-    let task=ws::rows(&db,"SELECT id,world_id,line_id,status,base_json,metadata_json,model_json FROM pi_tasks WHERE id=?",&[&id])?.into_iter().next().ok_or_else(||Error::Invalid("任务不存在，旧引擎对话不能恢复执行".into()))?;
+    let task=ws::rows(&db,"SELECT id,world_id,line_id,status,base_json,metadata_json,model_json,result_json FROM pi_tasks WHERE id=?",&[&id])?.into_iter().next().ok_or_else(||Error::Invalid("任务不存在，旧引擎对话不能恢复执行".into()))?;
     let meta=ws::parse(ws::text(&task,"metadata_json"));
+    let implicit_preview = ws::parse(ws::text(&task, "result_json"))["implicitFinish"] == true;
     let usage=pi_budget::read_budget(&db,id)?;
     let limits=pi_budget::limits(request.get("limits").filter(|v|!v.is_null()).unwrap_or(&meta["limits"]))?;
     let status = ws::text(&task, "status");
@@ -45,7 +46,7 @@ pub fn check(store:&Store, request:&Value)->Result<Value> {
             message = "当前路线已归档、删除或无法进入。请恢复后再继续。".into();
         }
         let diverged = raw_route_changed || story_changed;
-        if reason.is_empty() && !diverged {
+        if reason.is_empty() && !diverged && !implicit_preview {
             reason = "task_not_resumable";
             message = "这项任务当前不能继续，请先完成正在等待的操作".into();
         } else if reason.is_empty() && diverged && request["recheck"] != true {

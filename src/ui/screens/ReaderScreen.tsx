@@ -26,6 +26,7 @@ import {
   type HighlightColor,
   type ReaderBookmark,
   type ReaderHighlight,
+  type ReaderProgress,
   type ReaderTargetType,
 } from "../../engine/reader/store";
 import {
@@ -68,10 +69,53 @@ interface UnifiedTocItem {
   chars: number;
 }
 
-interface SelectionAnchorRect {
+export interface SelectionAnchorRect {
   top: number;
   bottom: number;
   centerX: number;
+}
+
+export function computeSelectionPopoverPlacement(
+  anchorRect: SelectionAnchorRect,
+  vw: number,
+  vh: number,
+  opts?: { avoidTouchNativeBar?: boolean },
+): { placement: "above" | "below"; style: CSSProperties } {
+  const bubbleH = 88;
+  const bubbleW = Math.min(296, Math.max(220, vw - 24));
+  const halfW = bubbleW / 2;
+  const avoidTouchNativeBar = Boolean(opts?.avoidTouchNativeBar);
+  let preferAbove: boolean;
+  let rawTop: number;
+  if (avoidTouchNativeBar) {
+    // On mobile WebView, the OS floating ActionMode sits ~56px above the selection and
+    // selection teardrop handles hang ~34px below it; prefer placing below the teardrops.
+    const belowTop = anchorRect.bottom + 42;
+    const fitsBelow = belowTop + bubbleH <= vh - 96;
+    preferAbove = !fitsBelow;
+    rawTop = preferAbove ? anchorRect.top - bubbleH - 64 : belowTop;
+  } else {
+    preferAbove = anchorRect.top - bubbleH - 12 >= 64;
+    rawTop = preferAbove ? anchorRect.top - bubbleH - 10 : anchorRect.bottom + 10;
+  }
+  const minTop = 64;
+  const maxTop = Math.max(64, vh - 150);
+  const clampedTop = Math.round(Math.min(maxTop, Math.max(minTop, rawTop)));
+  const clampedCenterX = Math.round(
+    Math.min(Math.max(12 + halfW, anchorRect.centerX), vw - 12 - halfW),
+  );
+  const arrowOffset = Math.round(
+    Math.min(halfW - 20, Math.max(-(halfW - 20), anchorRect.centerX - clampedCenterX)),
+  );
+  return {
+    placement: preferAbove ? ("above" as const) : ("below" as const),
+    style: {
+      top: `${clampedTop}px`,
+      left: `${clampedCenterX}px`,
+      bottom: "auto",
+      "--rsb-arrow-x": `${arrowOffset}px`,
+    } as CSSProperties,
+  };
 }
 
 interface SelectionDraft {
@@ -81,6 +125,7 @@ interface SelectionDraft {
   selectedText: string;
   nodeId: string | null;
   anchorRect?: SelectionAnchorRect | null;
+  fromNativeRange?: boolean;
 }
 
 interface SearchResultRow {
@@ -349,6 +394,179 @@ function hasTextSnippet(text: string, needle: string): boolean {
   return t.length > 0 && text.includes(t);
 }
 
+function splitHighlightSegments(selectedText: string): string[] {
+  return selectedText
+    .split(/\r?\n+/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        line !== "◇" &&
+        !/^[◇✦◆]{1,3}$/.test(line) &&
+        !/^◇\s+.+?\s+◇$/.test(line) &&
+        !/^\*\s*\*\s*\*$/.test(line),
+    );
+}
+
+function canHighlightStartAtParagraph(
+  h: Pick<ReaderHighlight, "nodeId">,
+  para: { kind?: string; nodeId?: string | null },
+  targetType: ReaderTargetType,
+  activeLineId?: string | null,
+): boolean {
+  if (para.kind === "divider") return false;
+  if (targetType === "book") return true;
+  if (isLineScopedNodeId(h.nodeId)) {
+    const cleanLine = activeLineId?.trim();
+    return Boolean(cleanLine && h.nodeId === `${LINE_SCOPED_NODE_PREFIX}${cleanLine}` && !para.nodeId);
+  }
+  if (h.nodeId) {
+    return (para.nodeId ?? null) === h.nodeId;
+  }
+  return !para.nodeId;
+}
+
+function matchMultiParagraphHighlightSpans(
+  h: Pick<ReaderHighlight, "paragraphIndex" | "charStart" | "selectedText" | "nodeId">,
+  allParagraphs: { kind?: string; text: string; nodeId?: string | null }[],
+  targetType: ReaderTargetType,
+  activeLineId?: string | null,
+): { pIdx: number; start: number; end: number }[] | null {
+  const segments = splitHighlightSegments(h.selectedText ?? "");
+  if (segments.length >= 2) {
+    const tryStart = (startIdx: number): { pIdx: number; start: number; end: number }[] | null => {
+      const p0 = allParagraphs[startIdx];
+      if (!p0 || !canHighlightStartAtParagraph(h, p0, targetType, activeLineId)) return null;
+      const seg0 = segments[0]!;
+      let s0Start = -1;
+      let s0End = p0.text.length;
+      if (startIdx === h.paragraphIndex && h.charStart >= 0 && h.charStart < p0.text.length) {
+        const sliced = p0.text.slice(h.charStart);
+        if (sliced.trim() === seg0) {
+          const lead = sliced.length - sliced.trimStart().length;
+          s0Start = h.charStart + lead;
+          s0End = s0Start + seg0.length;
+        }
+      }
+      if (s0Start < 0) {
+        const lastIdx = p0.text.lastIndexOf(seg0);
+        if (lastIdx < 0 || p0.text.slice(lastIdx + seg0.length).trim() !== "") return null;
+        s0Start = lastIdx;
+        s0End = lastIdx + seg0.length;
+      }
+
+      const matched: { pIdx: number; start: number; end: number }[] = [
+        { pIdx: startIdx, start: s0Start, end: s0End },
+      ];
+      let cursor = startIdx + 1;
+      for (let k = 1; k < segments.length; k++) {
+        while (cursor < allParagraphs.length && allParagraphs[cursor]?.kind === "divider") {
+          cursor++;
+        }
+        const pk = allParagraphs[cursor];
+        if (!pk) return null;
+        const segK = segments[k]!;
+        if (k < segments.length - 1) {
+          if (pk.text.trim() !== segK) return null;
+          const pos = pk.text.indexOf(segK);
+          matched.push({
+            pIdx: cursor,
+            start: pos >= 0 ? pos : 0,
+            end: pos >= 0 ? pos + segK.length : pk.text.length,
+          });
+        } else {
+          const trimmedStart = pk.text.trimStart();
+          if (!trimmedStart.startsWith(segK)) return null;
+          const lead = pk.text.length - trimmedStart.length;
+          matched.push({
+            pIdx: cursor,
+            start: lead,
+            end: lead + segK.length,
+          });
+        }
+        cursor++;
+      }
+      return matched;
+    };
+
+    if (h.paragraphIndex >= 0 && h.paragraphIndex < allParagraphs.length) {
+      const direct = tryStart(h.paragraphIndex);
+      if (direct) return direct;
+    }
+    for (let i = 0; i < allParagraphs.length; i++) {
+      if (i === h.paragraphIndex) continue;
+      const found = tryStart(i);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  // Fallback for selections serialized without newline separators across adjacent `<p>` nodes (e.g. W3C Range.toString)
+  const raw = (h.selectedText ?? "").trim();
+  if (!raw) return null;
+  const tryConcatStart = (startIdx: number): { pIdx: number; start: number; end: number }[] | null => {
+    const p0 = allParagraphs[startIdx];
+    if (!p0 || !canHighlightStartAtParagraph(h, p0, targetType, activeLineId)) return null;
+    if (hasTextSnippet(p0.text, raw)) return null; // Single-paragraph highlight
+    const cStart =
+      startIdx === h.paragraphIndex && h.charStart > 0 && h.charStart < p0.text.length ? h.charStart : -1;
+    let s0Start = -1;
+    let firstPart = "";
+    if (cStart >= 0) {
+      const cand = p0.text.slice(cStart).trimEnd();
+      if (cand.length > 0 && raw.startsWith(cand) && raw.length > cand.length) {
+        s0Start = cStart;
+        firstPart = cand;
+      }
+    }
+    if (s0Start < 0) return null;
+    const matched: { pIdx: number; start: number; end: number }[] = [
+      { pIdx: startIdx, start: s0Start, end: s0Start + firstPart.length },
+    ];
+    let rem = raw.slice(firstPart.length).trimStart();
+    let cursor = startIdx + 1;
+    while (rem.length > 0) {
+      while (cursor < allParagraphs.length && allParagraphs[cursor]?.kind === "divider") {
+        cursor++;
+      }
+      const pk = allParagraphs[cursor];
+      if (!pk) return null;
+      const pkTrim = pk.text.trim();
+      if (!pkTrim) {
+        cursor++;
+        continue;
+      }
+      if (rem.length >= pkTrim.length && rem.startsWith(pkTrim)) {
+        const pos = pk.text.indexOf(pkTrim);
+        matched.push({
+          pIdx: cursor,
+          start: pos >= 0 ? pos : 0,
+          end: pos >= 0 ? pos + pkTrim.length : pk.text.length,
+        });
+        rem = rem.slice(pkTrim.length).trimStart();
+        cursor++;
+      } else if (pkTrim.startsWith(rem)) {
+        const lead = pk.text.length - pk.text.trimStart().length;
+        matched.push({
+          pIdx: cursor,
+          start: lead,
+          end: lead + rem.length,
+        });
+        rem = "";
+        break;
+      } else {
+        return null;
+      }
+    }
+    return matched.length >= 2 && rem.length === 0 ? matched : null;
+  };
+
+  if (h.paragraphIndex >= 0 && h.paragraphIndex < allParagraphs.length) {
+    return tryConcatStart(h.paragraphIndex);
+  }
+  return null;
+}
+
 export function resolveWorldNovelSectionIndex(
   sections: { title: string }[],
   sectionIndex: number,
@@ -427,7 +645,7 @@ export function findCurrentSectionBookmark(
 export function filterWorldNovelHighlights(
   highlights: ReaderHighlight[],
   routeNodeIds: ReadonlySet<string>,
-  sections: { title: string; paragraphs?: { text: string; nodeId?: string | null }[] }[],
+  sections: { title: string; paragraphs?: { kind?: string; text: string; nodeId?: string | null }[] }[],
   activeLineId?: string | null,
 ): ReaderHighlight[] {
   return highlights.filter((h) => {
@@ -445,75 +663,36 @@ export function filterWorldNovelHighlights(
     }
     const sec = sections[secIdx];
     if (!sec?.paragraphs) return true;
-    return sec.paragraphs.some((p) => hasTextSnippet(p.text, h.selectedText));
+    if (sec.paragraphs.some((p) => hasTextSnippet(p.text, h.selectedText))) return true;
+    return matchMultiParagraphHighlightSpans(h, sec.paragraphs, "world_novel", activeLineId) !== null;
   });
 }
 
-export function filterParagraphHighlights(
-  sectionHighlights: ReaderHighlight[],
+function matchSingleParagraphHighlight(
+  h: ReaderHighlight,
   para: NovelParagraph,
   pIdx: number,
   allParagraphs: NovelParagraph[],
   targetType: ReaderTargetType,
   activeLineId?: string | null,
-): ReaderHighlight[] {
+): boolean {
   if (targetType === "book") {
-    return sectionHighlights.filter((h) => {
-      if (!hasTextSnippet(para.text, h.selectedText)) return false;
-      if (h.paragraphIndex === pIdx) return true;
-      const exactSlot = allParagraphs[h.paragraphIndex];
-      if (exactSlot && exactSlot.kind !== "divider" && hasTextSnippet(exactSlot.text, h.selectedText)) {
-        return false;
-      }
-      const firstIdx = allParagraphs.findIndex(
-        (cand) => cand.kind !== "divider" && hasTextSnippet(cand.text, h.selectedText),
-      );
-      return firstIdx === pIdx;
-    });
-  }
-  return sectionHighlights.filter((h) => {
-    if (isLineScopedNodeId(h.nodeId)) {
-      const cleanLine = activeLineId?.trim();
-      if (!cleanLine || h.nodeId !== `${LINE_SCOPED_NODE_PREFIX}${cleanLine}`) {
-        return false;
-      }
-      if (para.nodeId) return false;
-      if (!hasTextSnippet(para.text, h.selectedText)) return false;
-      if (h.paragraphIndex === pIdx) return true;
-      const exactSlot = allParagraphs[h.paragraphIndex];
-      if (
-        exactSlot &&
-        exactSlot.kind !== "divider" &&
-        !exactSlot.nodeId &&
-        hasTextSnippet(exactSlot.text, h.selectedText)
-      ) {
-        return false;
-      }
-      const firstIdx = allParagraphs.findIndex(
-        (cand) => cand.kind !== "divider" && !cand.nodeId && hasTextSnippet(cand.text, h.selectedText),
-      );
-      return firstIdx === pIdx;
+    if (!hasTextSnippet(para.text, h.selectedText)) return false;
+    if (h.paragraphIndex === pIdx) return true;
+    const exactSlot = allParagraphs[h.paragraphIndex];
+    if (exactSlot && exactSlot.kind !== "divider" && hasTextSnippet(exactSlot.text, h.selectedText)) {
+      return false;
     }
-    if (h.nodeId) {
-      if ((para.nodeId ?? null) !== h.nodeId) return false;
-      if (!hasTextSnippet(para.text, h.selectedText)) return false;
-      if (h.paragraphIndex === pIdx) return true;
-      const exactSlot = allParagraphs[h.paragraphIndex];
-      if (
-        exactSlot &&
-        exactSlot.kind !== "divider" &&
-        (exactSlot.nodeId ?? null) === h.nodeId &&
-        hasTextSnippet(exactSlot.text, h.selectedText)
-      ) {
-        return false;
-      }
-      const firstIdx = allParagraphs.findIndex(
-        (cand) =>
-          cand.kind !== "divider" &&
-          (cand.nodeId ?? null) === h.nodeId &&
-          hasTextSnippet(cand.text, h.selectedText),
-      );
-      return firstIdx === pIdx;
+    const firstIdx = allParagraphs.findIndex(
+      (cand) => cand.kind !== "divider" && hasTextSnippet(cand.text, h.selectedText),
+    );
+    return firstIdx === pIdx;
+  }
+
+  if (isLineScopedNodeId(h.nodeId)) {
+    const cleanLine = activeLineId?.trim();
+    if (!cleanLine || h.nodeId !== `${LINE_SCOPED_NODE_PREFIX}${cleanLine}`) {
+      return false;
     }
     if (para.nodeId) return false;
     if (!hasTextSnippet(para.text, h.selectedText)) return false;
@@ -531,7 +710,90 @@ export function filterParagraphHighlights(
       (cand) => cand.kind !== "divider" && !cand.nodeId && hasTextSnippet(cand.text, h.selectedText),
     );
     return firstIdx === pIdx;
-  });
+  }
+
+  if (h.nodeId) {
+    if ((para.nodeId ?? null) !== h.nodeId) return false;
+    if (!hasTextSnippet(para.text, h.selectedText)) return false;
+    if (h.paragraphIndex === pIdx) return true;
+    const exactSlot = allParagraphs[h.paragraphIndex];
+    if (
+      exactSlot &&
+      exactSlot.kind !== "divider" &&
+      (exactSlot.nodeId ?? null) === h.nodeId &&
+      hasTextSnippet(exactSlot.text, h.selectedText)
+    ) {
+      return false;
+    }
+    const firstIdx = allParagraphs.findIndex(
+      (cand) =>
+        cand.kind !== "divider" &&
+        (cand.nodeId ?? null) === h.nodeId &&
+        hasTextSnippet(cand.text, h.selectedText),
+    );
+    return firstIdx === pIdx;
+  }
+
+  if (para.nodeId) return false;
+  if (!hasTextSnippet(para.text, h.selectedText)) return false;
+  if (h.paragraphIndex === pIdx) return true;
+  const exactSlot = allParagraphs[h.paragraphIndex];
+  if (
+    exactSlot &&
+    exactSlot.kind !== "divider" &&
+    !exactSlot.nodeId &&
+    hasTextSnippet(exactSlot.text, h.selectedText)
+  ) {
+    return false;
+  }
+  const firstIdx = allParagraphs.findIndex(
+    (cand) => cand.kind !== "divider" && !cand.nodeId && hasTextSnippet(cand.text, h.selectedText),
+  );
+  return firstIdx === pIdx;
+}
+
+export function filterParagraphHighlights(
+  sectionHighlights: ReaderHighlight[],
+  para: NovelParagraph,
+  pIdx: number,
+  allParagraphs: NovelParagraph[],
+  targetType: ReaderTargetType,
+  activeLineId?: string | null,
+): ReaderHighlight[] {
+  if (para.kind === "divider") return [];
+  const out: ReaderHighlight[] = [];
+  for (const h of sectionHighlights) {
+    if (matchSingleParagraphHighlight(h, para, pIdx, allParagraphs, targetType, activeLineId)) {
+      out.push(h);
+      continue;
+    }
+    const multi = matchMultiParagraphHighlightSpans(h, allParagraphs, targetType, activeLineId);
+    const hit = multi?.find((m) => m.pIdx === pIdx);
+    if (hit && hit.end > hit.start) {
+      out.push({
+        ...h,
+        paragraphIndex: pIdx,
+        charStart: hit.start,
+        charEnd: hit.end,
+        selectedText: para.text.slice(hit.start, hit.end),
+      });
+    }
+  }
+  return out;
+}
+
+function isTailParagraphOfHighlight(
+  h: ReaderHighlight,
+  pIdx: number,
+  allParagraphs: NovelParagraph[],
+  targetType: ReaderTargetType,
+  activeLineId?: string | null,
+): boolean {
+  const multi = matchMultiParagraphHighlightSpans(h, allParagraphs, targetType, activeLineId);
+  if (multi && multi.length > 0) {
+    return multi[multi.length - 1]!.pIdx === pIdx;
+  }
+  return true;
 }
 
 export function resolveWorldNovelBookmarkJump(
@@ -586,6 +848,13 @@ export function locateNovelNodeTarget(
       (p) => p.nodeId === nodeId && p.kind !== "divider" && p.text.includes(cleanSel),
     );
     if (byText >= 0) return { sectionIndex: sec.index, paragraphIndex: byText };
+    const firstSeg = splitHighlightSegments(cleanSel)[0];
+    if (firstSeg && firstSeg !== cleanSel) {
+      const bySeg = sec.paragraphs.findIndex(
+        (p) => p.nodeId === nodeId && p.kind !== "divider" && p.text.includes(firstSeg),
+      );
+      if (bySeg >= 0) return { sectionIndex: sec.index, paragraphIndex: bySeg };
+    }
   }
   if (
     preferredParaIdx !== undefined &&
@@ -605,6 +874,116 @@ export type PendingScrollAction =
   | { section: number; kind: "selector"; selector: string; flash: boolean }
   | { section: number; kind: "ratio"; ratio: number }
   | { section: number; kind: "top" };
+
+export interface ResolvedNovelProgressPosition {
+  sectionIndex: number;
+  entryPage: number;
+  entrySelector: string | null;
+  paragraphIndex: number | null;
+  scrollRatio: number;
+  scrollAction: PendingScrollAction;
+}
+
+/**
+ * Resolves saved `ReaderProgress` onto a freshly compiled `NovelBook`.
+ * When chapter boundaries or chapter length shifted around the saved `nodeId` / `anchorText`
+ * (e.g. new turns appended to an auto-chapter, AI chapter split/merge, or Appendix index shift),
+ * anchors directly to the located paragraph instead of misapplying stale `pageIndex`/`scrollRatio`.
+ */
+export function resolveWorldNovelSavedPosition(
+  built: NovelBook,
+  saved: Pick<ReaderProgress, "sectionIndex" | "pageIndex" | "scrollRatio" | "anchorText" | "nodeId">,
+): ResolvedNovelProgressPosition {
+  const maxSec = Math.max(0, built.sections.length - 1);
+  let resolvedSec = Math.max(0, Math.min(maxSec, saved.sectionIndex));
+  let anchorParaIdx: number | null = null;
+  const cleanAnchor = saved.anchorText.trim();
+
+  if (saved.nodeId && !isLineScopedNodeId(saved.nodeId)) {
+    const nodeLoc = locateNovelNodeTarget(built, saved.nodeId, undefined, cleanAnchor);
+    if (nodeLoc) {
+      resolvedSec = nodeLoc.sectionIndex;
+      anchorParaIdx = nodeLoc.paragraphIndex;
+    }
+  } else if (cleanAnchor) {
+    const directSec = built.sections[resolvedSec];
+    const directHit = directSec
+      ? directSec.paragraphs.findIndex((p) => p.kind !== "divider" && hasTextSnippet(p.text, cleanAnchor))
+      : -1;
+    if (directHit >= 0) {
+      anchorParaIdx = directHit;
+    } else {
+      const ordered = [
+        ...built.sections.filter((s) => s.kind === "preface" || s.kind === "appendix"),
+        ...built.sections.filter((s) => s.kind !== "preface" && s.kind !== "appendix"),
+      ];
+      for (const candSec of ordered) {
+        const pHit = candSec.paragraphs.findIndex(
+          (p) => p.kind !== "divider" && hasTextSnippet(p.text, cleanAnchor),
+        );
+        if (pHit >= 0) {
+          resolvedSec = candSec.index;
+          anchorParaIdx = pHit;
+          break;
+        }
+      }
+    }
+  }
+
+  if (anchorParaIdx !== null) {
+    const sec = built.sections[resolvedSec];
+    if (sec && sec.paragraphs[anchorParaIdx]) {
+      let paraCharStart = 0;
+      for (let i = 0; i < anchorParaIdx; i++) {
+        paraCharStart += sec.paragraphs[i]!.text.length;
+      }
+      const paraCharEnd = paraCharStart + sec.paragraphs[anchorParaIdx]!.text.length;
+      const totalChars = Math.max(
+        1,
+        sec.chars || sec.paragraphs.reduce((sum, p) => sum + p.text.length, 0),
+      );
+      const impliedChars = saved.scrollRatio * totalChars;
+      const sameSection = resolvedSec === saved.sectionIndex;
+      const ratioAligned =
+        impliedChars >= paraCharStart - 600 && impliedChars <= paraCharEnd + 900;
+      const pagePlausible =
+        saved.pageIndex <= 0 || paraCharEnd + 900 >= saved.pageIndex * 150;
+
+      if (!sameSection || !ratioAligned || !pagePlausible) {
+        const approxRatio =
+          totalChars > 1
+            ? Math.min(1, Math.max(0, Number((paraCharStart / totalChars).toFixed(4))))
+            : 0;
+        return {
+          sectionIndex: resolvedSec,
+          entryPage: 0,
+          entrySelector: `[data-para-index="${anchorParaIdx}"]`,
+          paragraphIndex: anchorParaIdx,
+          scrollRatio: approxRatio,
+          scrollAction: {
+            section: resolvedSec,
+            kind: "para",
+            paraIndex: anchorParaIdx,
+            flash: false,
+          },
+        };
+      }
+    }
+  }
+
+  return {
+    sectionIndex: resolvedSec,
+    entryPage: saved.pageIndex,
+    entrySelector: null,
+    paragraphIndex: anchorParaIdx,
+    scrollRatio: saved.scrollRatio,
+    scrollAction: {
+      section: resolvedSec,
+      kind: "ratio",
+      ratio: saved.scrollRatio,
+    },
+  };
+}
 
 export interface ScrollableStageLike {
   scrollTop: number;
@@ -1098,19 +1477,18 @@ export default function ReaderScreen({
             };
             setJumpNonce((n) => n + 1);
           } else if (saved && initialSection === undefined) {
-            const nodeLoc = saved.nodeId ? locateNovelNodeTarget(built, saved.nodeId) : null;
-            const resolvedSec = Math.max(
-              0,
-              Math.min(built.sections.length - 1, nodeLoc ? nodeLoc.sectionIndex : saved.sectionIndex),
-            );
-            setSectionIndex(resolvedSec);
-            setEntryPage(saved.pageIndex);
-            setScrollRatio(saved.scrollRatio);
-            pendingScrollActionRef.current = {
-              section: resolvedSec,
-              kind: "ratio",
-              ratio: saved.scrollRatio,
-            };
+            const restored = resolveWorldNovelSavedPosition(built, saved);
+            setSectionIndex(restored.sectionIndex);
+            setEntryPage(restored.entryPage);
+            setEntrySelector(restored.entrySelector);
+            if (restored.paragraphIndex !== null) {
+              lastVisibleParaRef.current = restored.paragraphIndex;
+            }
+            setScrollRatio(restored.scrollRatio);
+            pendingScrollActionRef.current = restored.scrollAction;
+            if (restored.entrySelector) {
+              setJumpNonce((n) => n + 1);
+            }
           } else {
             const startSec = Math.max(0, Math.min(built.sections.length - 1, initialSection ?? 0));
             setSectionIndex(startSec);
@@ -1141,9 +1519,13 @@ export default function ReaderScreen({
     worldId,
   ]);
 
+  // A chapter that cannot be read says so and can be tried again, instead of “正在读取” forever (R43 G11).
+  const [sectionFailed, setSectionFailed] = useState("");
+  const [sectionRetry, setSectionRetry] = useState(0);
   useEffect(() => {
     if (!bookId || !toc.length) return;
     let live = true;
+    setSectionFailed("");
     void fetchSectionCached(sectionIndex).then((sec) => {
       if (!live) return;
       setBookSection(sec);
@@ -1151,11 +1533,13 @@ export default function ReaderScreen({
       if (nextIdx < toc.length) {
         void fetchSectionCached(nextIdx).catch(() => {});
       }
+    }, (err) => {
+      if (live) setSectionFailed(err instanceof Error && err.message ? err.message : "这一章没能读出来");
     });
     return () => {
       live = false;
     };
-  }, [bookId, fetchSectionCached, sectionIndex, toc.length]);
+  }, [bookId, fetchSectionCached, sectionIndex, toc.length, sectionRetry]);
 
   const reloadAfterResplit = useCallback(async () => {
     if (!bookId) return;
@@ -1968,9 +2352,15 @@ export default function ReaderScreen({
       longPressTimer.current = null;
     }
     const pIdx = Number(startEl.dataset.paraIndex ?? 0);
+    const endEl =
+      range.endContainer instanceof HTMLElement
+        ? range.endContainer.closest<HTMLElement>("[data-para-index]")
+        : range.endContainer.parentElement?.closest<HTMLElement>("[data-para-index]");
+    const endPIdx = endEl ? Number(endEl.dataset.paraIndex ?? pIdx) : pIdx;
     const fullText = currentSection?.paragraphs[pIdx]?.text ?? startEl.textContent ?? "";
     let charStart = 0;
     let charEnd = fullText.length;
+    let resolvedSelectedText = raw;
     try {
       const preRange = document.createRange();
       preRange.selectNodeContents(startEl);
@@ -1986,6 +2376,34 @@ export default function ReaderScreen({
       }
       while (charStart < charEnd && /\s/.test(fullText[charStart] ?? "")) charStart++;
       while (charEnd > charStart && /\s/.test(fullText[charEnd - 1] ?? "")) charEnd--;
+
+      if (currentSection && endEl && Number.isFinite(endPIdx) && endPIdx > pIdx) {
+        const endFullText = currentSection.paragraphs[endPIdx]?.text ?? endEl.textContent ?? "";
+        const endParaRange = document.createRange();
+        endParaRange.selectNodeContents(endEl);
+        endParaRange.setEnd(range.endContainer, range.endOffset);
+        let endOffset = Math.max(0, Math.min(endFullText.length, endParaRange.toString().length));
+        while (endOffset > 0 && /\s/.test(endFullText[endOffset - 1] ?? "")) endOffset--;
+
+        const parts: string[] = [];
+        if (currentSection.paragraphs[pIdx]?.kind !== "divider") {
+          const headSlice = fullText.slice(charStart, charEnd).trim();
+          if (headSlice) parts.push(headSlice);
+        }
+        for (let k = pIdx + 1; k < endPIdx; k++) {
+          const mid = currentSection.paragraphs[k];
+          if (mid && mid.kind !== "divider" && mid.text.trim()) {
+            parts.push(mid.text.trim());
+          }
+        }
+        if (currentSection.paragraphs[endPIdx]?.kind !== "divider" && endOffset > 0) {
+          const tailSlice = endFullText.slice(0, endOffset).trim();
+          if (tailSlice) parts.push(tailSlice);
+        }
+        if (parts.length > 0) {
+          resolvedSelectedText = parts.join("\n");
+        }
+      }
     } catch {
       charEnd = charStart;
     }
@@ -1999,11 +2417,44 @@ export default function ReaderScreen({
       paragraphIndex: pIdx,
       charStart,
       charEnd,
-      selectedText: raw.slice(0, 1200),
+      selectedText: resolvedSelectedText.slice(0, 1200),
       nodeId: startEl.dataset.nodeId ?? null,
       anchorRect,
+      fromNativeRange: true,
     });
   }, [currentSection]);
+
+  const mouseSelectingRef = useRef(false);
+  useEffect(() => {
+    const clearMouseSelecting = () => {
+      mouseSelectingRef.current = false;
+    };
+    window.addEventListener("mouseup", clearMouseSelecting, true);
+    return () => window.removeEventListener("mouseup", clearMouseSelecting, true);
+  }, []);
+
+  // Sync mobile WebView native long-press & teardrop-handle selections (which fire touchcancel + selectionchange, never touchend)
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onSelectionChange = () => {
+      if (mouseSelectingRef.current) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        if (mouseSelectingRef.current) return;
+        const sel = window.getSelection?.();
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+        const root = proseRef.current;
+        if (!root || !root.contains(sel.getRangeAt(0).commonAncestorContainer)) return;
+        checkTextSelection();
+      }, 120);
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("selectionchange", onSelectionChange);
+    };
+  }, [checkTextSelection]);
 
   const applyQuickHighlight = async (color: HighlightColor, note = "") => {
     if (!selection || !currentSection) return;
@@ -2164,8 +2615,15 @@ export default function ReaderScreen({
     <div
       className="reader-prose"
       ref={proseRef}
-      onMouseUp={checkTextSelection}
+      onMouseDown={(e) => {
+        if (e.button === 0) mouseSelectingRef.current = true;
+      }}
+      onMouseUp={() => {
+        mouseSelectingRef.current = false;
+        checkTextSelection();
+      }}
       onTouchEnd={() => setTimeout(checkTextSelection, 60)}
+      onTouchCancel={() => setTimeout(checkTextSelection, 80)}
     >
       <TitleCartouche
         title={currentSection.title}
@@ -2188,7 +2646,19 @@ export default function ReaderScreen({
           targetType,
           effectiveLineId,
         );
-        const notesWithText = paraHighlights.filter((h) => h.note.trim());
+        const notesWithText = paraHighlights
+          .map((h) => sectionHighlights.find((orig) => orig.id === h.id) ?? h)
+          .filter(
+            (h) =>
+              Boolean(h.note.trim()) &&
+              isTailParagraphOfHighlight(
+                h,
+                pIdx,
+                currentSection.paragraphs,
+                targetType,
+                effectiveLineId,
+              ),
+          );
         const isSpeaking = tts.status !== "idle" && tts.speakingIndex === pIdx;
         const isSelected = selection?.paragraphIndex === pIdx;
         const paraClassName = para.isColophon
@@ -2263,9 +2733,10 @@ export default function ReaderScreen({
                 touchStartPosRef.current = null;
               }}
             >
-              {renderHighlightedText(para.text, paraHighlights, (h) => {
-                setActiveHighlight(h);
-                setNoteInput(h.note);
+              {renderHighlightedText(para.text, paraHighlights, (picked) => {
+                const canonical = sectionHighlights.find((orig) => orig.id === picked.id) ?? picked;
+                setActiveHighlight(canonical);
+                setNoteInput(canonical.note);
               })}
             </p>
             {notesWithText.map((h) => (
@@ -2310,32 +2781,10 @@ export default function ReaderScreen({
     if (!selection?.anchorRect || typeof window === "undefined") return null;
     const vw = window.innerWidth || 390;
     const vh = window.innerHeight || 800;
-    const bubbleH = 88;
-    const bubbleW = Math.min(296, Math.max(220, vw - 24));
-    const halfW = bubbleW / 2;
-    const preferAbove = selection.anchorRect.top - bubbleH - 12 >= 64;
-    const rawTop = preferAbove
-      ? selection.anchorRect.top - bubbleH - 10
-      : selection.anchorRect.bottom + 10;
-    const minTop = 64;
-    const maxTop = Math.max(64, vh - 150);
-    const clampedTop = Math.round(Math.min(maxTop, Math.max(minTop, rawTop)));
-    const clampedCenterX = Math.round(
-      Math.min(Math.max(12 + halfW, selection.anchorRect.centerX), vw - 12 - halfW),
-    );
-    const arrowOffset = Math.round(
-      Math.min(halfW - 20, Math.max(-(halfW - 20), selection.anchorRect.centerX - clampedCenterX)),
-    );
-    return {
-      placement: preferAbove ? ("above" as const) : ("below" as const),
-      style: {
-        top: `${clampedTop}px`,
-        left: `${clampedCenterX}px`,
-        bottom: "auto",
-        "--rsb-arrow-x": `${arrowOffset}px`,
-      } as CSSProperties,
-    };
-  }, [selection]);
+    return computeSelectionPopoverPlacement(selection.anchorRect, vw, vh, {
+      avoidTouchNativeBar: !mouse && Boolean(selection.fromNativeRange),
+    });
+  }, [mouse, selection]);
 
   // Desktop & hardware-keyboard reader shortcuts (inactive while any sheet/dialog/input is focused)
   useShortcuts(
@@ -2522,7 +2971,10 @@ export default function ReaderScreen({
           </div>
         ) : !currentSection ? (
           <div className="screen-body">
-            <p className="muted">正在读取章节正文…</p>
+            {sectionFailed ? <div className="stack">
+              <p className="muted">这一章没能读出来：{sectionFailed}</p>
+              <button type="button" onClick={() => { sectionCache.current.delete(sectionIndex); setSectionRetry((n) => n + 1); }}>再试一次</button>
+            </div> : <p className="muted">正在读取章节正文…</p>}
           </div>
         ) : reading.pageMode === "paged" ? (
           <Paginator
@@ -2866,6 +3318,8 @@ export default function ReaderScreen({
           role="toolbar"
           aria-label="划线与摘录工具"
           style={selectionPopover?.style}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.preventDefault()}
         >
           <div className="rsb-row rsb-row-top">
             <div className="rsb-dots">
@@ -3538,10 +3992,11 @@ export default function ReaderScreen({
                 const fullSec = novelBook.sections[targetSec];
                 let targetPara = h.paragraphIndex;
                 if (fullSec && h.selectedText.trim()) {
+                  const needle = splitHighlightSegments(h.selectedText)[0] ?? h.selectedText;
                   const curP = fullSec.paragraphs[targetPara];
-                  if (!curP || !hasTextSnippet(curP.text, h.selectedText)) {
+                  if (!curP || !hasTextSnippet(curP.text, needle)) {
                     const pHit = fullSec.paragraphs.findIndex(
-                      (p) => p.kind !== "divider" && hasTextSnippet(p.text, h.selectedText),
+                      (p) => p.kind !== "divider" && hasTextSnippet(p.text, needle),
                     );
                     if (pHit >= 0) targetPara = pHit;
                   }

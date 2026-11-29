@@ -11,7 +11,7 @@ import {
   importHandoffMessages,
   listMemories,
   listPersonas,
-  listSessions,
+  listAllSessions,
   resolveCompanionAgentPolicy,
   resolveEscalatedAgentModel,
   resolveSessionDraftSource,
@@ -59,6 +59,7 @@ import { useApp, useBack } from "../app/context";
 import { localFind } from "../app/localFind";
 import { loadPlayDefaults } from "../app/playDefaults";
 import { openLink } from "../app/update";
+import { allowedLink } from "../../platform/linkPolicy";
 import { Icon } from "../components/Icon";
 import { BudgetReminder } from "../components/MonthlyBudget";
 import { MenuSheet, Sheet } from "../components/Sheet";
@@ -433,7 +434,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
   const [books, setBooks] = useState<BookBrief[]>([]);
   const [boundWorldMissing, setBoundWorldMissing] = useState(false);
   const [boundBookMissing, setBoundBookMissing] = useState(false);
-  const [memoryCount, setMemoryCount] = useState(0);
+  const [storedMemoryCount, setMemoryCount] = useState(0);
   const [budgetTick, setBudgetTick] = useState(0);
 
   const [input, setInput] = useState(props.handoff?.draftQuestion ?? props.prompt ?? "");
@@ -504,6 +505,8 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
       BUILTIN_PERSONAS[0]
     );
   }, [personas, session?.personaId, props.personaId, lastPersonaId]);
+  // A role set to 不记长期记忆 uses none of them, so no count is shown for it (R43 E25).
+  const memoryCount = activePersona?.memoryScope === "off" ? 0 : storedMemoryCount;
 
   const preferredNonNpcPersonaId = useMemo(() => {
     if (lastPersonaId) {
@@ -541,13 +544,28 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
     return { briefs, bookList };
   }, [game]);
 
+  // The search runs on the stored chats (titles and what was said); the role's name is matched
+  // here, since the store does not know it. All pages, not only the newest 40 (R43 E1, E5).
+  const [sessionsQuery, setSessionsQuery] = useState("");
+  const allSessionsRef = useRef<CompanionSession[]>([]);
   const refreshSessions = useCallback(
     async (query = sessionQuery) => {
-      const list = await listSessions(game, query.trim() ? { query: query.trim() } : undefined);
-      if (aliveRef.current) setSessions(list);
+      const q = query.trim();
+      let list: CompanionSession[];
+      if (q) {
+        const hits = await listAllSessions(game, { query: q });
+        const seen = new Set(hits.map((s) => s.id));
+        const byRole = new Set(personas.filter((p) => localFind(q, p.name)).map((p) => p.id));
+        list = [...hits, ...allSessionsRef.current.filter((s) => !seen.has(s.id) && byRole.has(s.personaId))]
+          .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+      } else {
+        list = await listAllSessions(game);
+        allSessionsRef.current = list;
+      }
+      if (aliveRef.current) { setSessions(list); setSessionsQuery(q); }
       return list;
     },
-    [game, sessionQuery],
+    [game, sessionQuery, personas],
   );
 
   const loadSessionRef = useRef<(sessionId: string) => Promise<unknown>>(async () => null);
@@ -707,7 +725,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
         await Promise.all([
           listPersonas(game).catch(() => BUILTIN_PERSONAS),
           refreshReferenceLists(),
-          listSessions(game).catch(() => [] as CompanionSession[]),
+          listAllSessions(game).catch(() => [] as CompanionSession[]),
           resolveCompanionAgentPolicy(game).catch(() => "preview" as AgentPolicy),
           game.repo.getSetting<string | null>("companion:lastPersonaId", null).catch(() => null),
         ]);
@@ -716,6 +734,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
       const availPersonas = loadedPersonas.length ? loadedPersonas : BUILTIN_PERSONAS;
       setPersonas(availPersonas);
       setSessions(existingSessions);
+      allSessionsRef.current = existingSessions;
 
       const savedPersona = savedLastPersonaId
         ? availPersonas.find((p) => p.id === savedLastPersonaId && !isNpcPersona(p))
@@ -1691,7 +1710,17 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
 
   const handleOpenCitation = async (cite: CompanionCitation) => {
     if (cite.kind === "web" && cite.url) {
-      await openLink(platform, toast, cite.url);
+      // Search results come from anywhere, and only the app's own trusted links open directly;
+      // for the rest the player gets the address to open themselves (R43 E4).
+      if (allowedLink(cite.url, "browser")) { await openLink(platform, toast, cite.url); return; }
+      let host = cite.url;
+      try { host = new URL(cite.url).host || cite.url; } catch { /* keep the raw text */ }
+      try {
+        await navigator.clipboard.writeText(cite.url);
+        toast(`网址已复制（${host}），可以粘贴到浏览器里打开`);
+      } catch {
+        toast(`来源网址：${cite.url}`);
+      }
       return;
     }
     if (cite.kind === "book" && cite.bookId) {
@@ -1770,11 +1799,13 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
   // Filter sessions for sidebar & sheet.
   const filteredSessions = useMemo(
     () =>
-      sessions.filter((s) => {
+      // Results already searched for this text are kept as they are (they include matches inside
+      // the chat); while a new search is on its way, the list narrows by title and role at once.
+      sessionsQuery === sessionQuery.trim() ? sessions : sessions.filter((s) => {
         const pName = personas.find((p) => p.id === s.personaId)?.name ?? "";
         return localFind(sessionQuery, s.title, pName);
       }),
-    [sessions, personas, sessionQuery],
+    [sessions, personas, sessionQuery, sessionsQuery],
   );
   const pinnedSessions = useMemo(() => filteredSessions.filter((s) => s.pinned), [filteredSessions]);
   const recentSessions = useMemo(() => filteredSessions.filter((s) => !s.pinned), [filteredSessions]);
@@ -1942,6 +1973,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
                     </span>
                   </span>
                   {cite.quote && <span className="companion-citation-quote">{cite.quote}</span>}
+                  {cite.kind === "web" && cite.url && <span className="companion-citation-quote muted">{(() => { try { return new URL(cite.url).host; } catch { return cite.url; } })()}</span>}
                 </button>
               ))}
             </div>
@@ -2327,6 +2359,15 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
               }
             >
               采用这批修改
+            </button>
+          )}
+          {status === "previewed" && !previewStale && Boolean(task.result && typeof task.result === "object" && !Array.isArray(task.result) && (task.result as Record<string, unknown>).implicitFinish === true) && (
+            <button
+              type="button"
+              disabled={agentBusy}
+              onClick={() => void handleContinueAgentTask(task)}
+            >
+              继续执行
             </button>
           )}
           {status === "previewed" && previewStale && (

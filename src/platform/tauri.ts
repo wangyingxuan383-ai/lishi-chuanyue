@@ -90,18 +90,101 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 export function createOrderedTtsQueue(
   speak: (payload: { utteranceId: string; text: string; rate: number }) => Promise<boolean>,
   stop: () => Promise<void>,
+  opts?: { speakTimeoutMs?: number },
 ) {
-  let tail: Promise<unknown> = Promise.resolve();
-  const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = tail.catch(() => {}).then(fn);
-    tail = next;
-    return next;
+  const speakTimeoutMs = Math.max(50, opts?.speakTimeoutMs ?? 8_000);
+  let generation = 0;
+  let nextOpId = 0;
+  let lastStopOpId = 0;
+  let stopChain: Promise<void> = Promise.resolve();
+  let speakChain: Promise<unknown> = Promise.resolve();
+  const abortWaiters = new Set<() => void>();
+
+  const enqueueStop = (): Promise<void> => {
+    const run = stopChain.catch(() => {}).then(() => stop().catch(() => {}));
+    stopChain = run;
+    return run;
   };
+
+  const abortPendingSpeaks = () => {
+    generation += 1;
+    speakChain = Promise.resolve();
+    const listeners = [...abortWaiters];
+    abortWaiters.clear();
+    for (const abort of listeners) abort();
+  };
+
   return {
-    ttsSpeak: (payload: { utteranceId: string; text: string; rate: number }): Promise<boolean> =>
-      enqueue(() => speak(payload).catch(() => false)),
-    ttsStop: (): Promise<void> =>
-      enqueue(() => stop().catch(() => {})),
+    ttsSpeak: (payload: { utteranceId: string; text: string; rate: number }): Promise<boolean> => {
+      const myGen = generation;
+      const myOpId = ++nextOpId;
+      const prevSpeakChain = speakChain;
+
+      let resolveOuter!: (ok: boolean) => void;
+      const outer = new Promise<boolean>((resolve) => {
+        resolveOuter = resolve;
+      });
+
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        abortWaiters.delete(onAbort);
+        resolveOuter(ok);
+      };
+      const onAbort = () => finish(false);
+      abortWaiters.add(onAbort);
+
+      const step = prevSpeakChain
+        .catch(() => {})
+        .then(async () => {
+          await stopChain.catch(() => {});
+          if (settled || myGen !== generation) {
+            finish(false);
+            return;
+          }
+          timer = setTimeout(() => {
+            timer = null;
+            if (settled) return;
+            if (myGen === generation) {
+              lastStopOpId = ++nextOpId;
+              abortPendingSpeaks();
+              void enqueueStop();
+            } else {
+              finish(false);
+            }
+          }, speakTimeoutMs);
+
+          try {
+            const ok = await speak(payload);
+            if (settled || myGen !== generation) {
+              if (ok && myOpId < lastStopOpId && nextOpId === lastStopOpId) {
+                void enqueueStop();
+              }
+              finish(false);
+              return;
+            }
+            finish(Boolean(ok));
+          } catch {
+            finish(false);
+          }
+        });
+
+      if (myGen === generation) {
+        speakChain = step;
+      }
+      return outer;
+    },
+    ttsStop: (): Promise<void> => {
+      lastStopOpId = ++nextOpId;
+      abortPendingSpeaks();
+      return enqueueStop();
+    },
   };
 }
 
@@ -117,6 +200,7 @@ const setNativeSystemBars = coalescedSystemBars((background, dark) =>
 const nativeTts = createOrderedTtsQueue(
   (payload) => call<{ ok: boolean }>("plugin:notifications|tts_speak", payload).then((r) => !!r?.ok),
   () => call<void>("plugin:notifications|tts_stop"),
+  { speakTimeoutMs: 12_000 },
 );
 let backListening = false;
 let escapeListening = false;

@@ -1852,9 +1852,19 @@ export class CompanionClient {
           windowMsgs.push(m);
         }
         windowMsgs.reverse();
+        const rootMsg = branchToParent[0];
         if (windowMsgs[0]?.role === "assistant") {
-          const greet = windowMsgs.shift()!;
-          sysParts.push(`【开场白】\n${greet.content}`);
+          const first = windowMsgs[0]!;
+          const isTrueGreeting = startIdx === 0 && rootMsg?.id === first.id && !first.parentId;
+          if (isTrueGreeting) {
+            windowMsgs.shift();
+            sysParts.push(`【开场白】\n${first.content}`);
+          } else {
+            // Drop any clipped leading assistant turn so an old reply never masquerades as 【开场白】 (R43 E3).
+            while (windowMsgs.length > 1 && windowMsgs[0]?.role === "assistant") {
+              windowMsgs.shift();
+            }
+          }
         }
 
         const wire: ChatMessage[] = [{ role: "system", content: sysParts.join("\n\n") }];
@@ -2037,6 +2047,23 @@ export async function deleteMemory(
   id: string,
 ): Promise<{ id: string; deleted: boolean }> {
   return new CompanionClient(game).deleteMemory(id);
+}
+
+/** Every page of the session list (not only the newest 40), so old chats can be found again (R43 E5). */
+export async function listAllSessions(
+  game: Game,
+  opts: Omit<NonNullable<Parameters<CompanionClient["listSessions"]>[0]>, "offset" | "limit"> = {},
+): Promise<CompanionSession[]> {
+  const client = new CompanionClient(game);
+  const out: CompanionSession[] = [];
+  let offset = 0;
+  for (let page = 0; page < 20; page++) {
+    const { sessions, nextOffset } = await client.listSessions({ ...opts, offset, limit: 100 });
+    out.push(...sessions);
+    if (nextOffset == null || nextOffset <= offset) break;
+    offset = nextOffset;
+  }
+  return out;
 }
 
 export async function listSessions(

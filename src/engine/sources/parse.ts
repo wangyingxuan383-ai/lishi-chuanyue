@@ -135,7 +135,8 @@ const SKIP_ZIP_ASSET_RE =
 
 /**
  * Safely normalizes an internal ZIP/EPUB path: strips leading `/` or `./`, resolves internal
- * `a/../b` segments, and throws if `..` attempts to escape above the archive root.
+ * `a/../b` segments, and clamps a `..` that would climb above the archive root (many converters
+ * write such links; lookups only ever read entries of the in-memory zip, so clamping is safe).
  */
 export function normalizeArchivePath(rawPath: string): string {
   const slashNormalized = rawPath.replace(/\\/g, "/").replace(/^\/+/, "");
@@ -143,9 +144,6 @@ export function normalizeArchivePath(rawPath: string): string {
   for (const part of slashNormalized.split("/")) {
     if (!part || part === ".") continue;
     if (part === "..") {
-      if (parts.length === 0) {
-        throw new Error("书籍包含越界的内部路径");
-      }
       parts.pop();
     } else {
       parts.push(part);

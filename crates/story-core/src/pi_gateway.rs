@@ -23,6 +23,156 @@ impl TaskPermit {
     pub(crate) fn attempt_id(&self)->String {pi_store::arguments_hash(&serde_json::to_value(&self.ticket).expect("lease serialization"))}
 }
 
+fn source_cache_stamp(
+    tx: &rusqlite::Connection,
+    plan: &RunPlan,
+    tool: &str,
+    args: &Value,
+) -> Result<Value> {
+    let table_exists = |name: &str| -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [name],
+            |r| r.get(0),
+        )?)
+    };
+    let mut book_id = plan.meta["agent"]["referenceScope"]["bookId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| plan.state["source"]["bookId"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or("")
+        .to_owned();
+    if book_id.is_empty() && !plan.world_id.is_empty() && table_exists("worlds")? {
+        if let Ok(Some(found)) = tx
+            .query_row(
+                "SELECT json_extract(s.state_json,'$.source.bookId')
+                 FROM worlds w
+                 JOIN lines l ON l.id=w.current_line_id
+                 JOIN states s ON s.node_id=l.head_id
+                 WHERE w.id=?1",
+                [&plan.world_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+        {
+            if let Some(found) = found.filter(|s| !s.is_empty()) {
+                book_id = found;
+            }
+        }
+    }
+    if tool == "read_canon_notes" {
+        let mut canon = Vec::<Value>::new();
+        if !book_id.is_empty() && table_exists("canon_notes")? {
+            let mut stmt = tx.prepare(
+                "SELECT id, updated_at, active, status, title, scope_json, content
+                 FROM canon_notes WHERE book_id=?1 AND (world_id IS NULL OR world_id=?2)
+                 ORDER BY id",
+            )?;
+            let rows = stmt.query_map(params![book_id, plan.world_id], |r| {
+                let content: String = r.get(6)?;
+                Ok(json!([
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    pi_store::arguments_hash(&json!(content)),
+                ]))
+            })?;
+            for row in rows {
+                canon.push(row?);
+            }
+        }
+        let mut story = Vec::<Value>::new();
+        if table_exists("story_notes")? {
+            let mut stmt = tx.prepare(
+                "SELECT id, updated_at, active, status, title, scope_json, content
+                 FROM story_notes WHERE world_id=?1 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([&plan.world_id], |r| {
+                let content: String = r.get(6)?;
+                Ok(json!([
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    pi_store::arguments_hash(&json!(content)),
+                ]))
+            })?;
+            for row in rows {
+                story.push(row?);
+            }
+        }
+        return Ok(json!({"canon": canon, "story": story}));
+    }
+    let is_book_tool = matches!(
+        tool,
+        "list_sections" | "search_original" | "read_original" | "read_canon_facts"
+    ) || (tool == "read_resource" && ws::canonical_kind(ws::text(args, "kind")) == "book");
+    if is_book_tool {
+        let target_book = if tool == "read_resource" && !ws::text(args, "id").is_empty() {
+            ws::text(args, "id")
+        } else {
+            book_id.as_str()
+        };
+        if !target_book.is_empty() && table_exists("source_books")? {
+            let book_meta: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT title, LENGTH(json) FROM source_books WHERE id=?1",
+                    [target_book],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let mut sec_hash = String::new();
+            if table_exists("source_sections")? {
+                let has_chunks = table_exists("source_chunks")?;
+                let sql = if has_chunks {
+                    "SELECT s.section, s.title, COALESCE(s.page, -1), COALESCE(cs.chars, 0), COALESCE(cs.chunks, 0)
+                     FROM source_sections s
+                     LEFT JOIN (
+                       SELECT section, SUM(LENGTH(text)) AS chars, COUNT(ordinal) AS chunks
+                       FROM source_chunks WHERE book_id=?1 GROUP BY section
+                     ) cs ON cs.section=s.section
+                     WHERE s.book_id=?1 ORDER BY s.section"
+                } else {
+                    "SELECT section, title, COALESCE(page, -1), 0, 0 FROM source_sections WHERE book_id=?1 ORDER BY section"
+                };
+                let mut stmt = tx.prepare(sql)?;
+                let rows = stmt.query_map([target_book], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })?;
+                let list: Vec<_> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+                sec_hash = pi_store::arguments_hash(&json!(list));
+            }
+            let facts_stamp: (i64, i64) = if table_exists("canon_facts")? {
+                tx.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(statement)+LENGTH(quote)), 0) FROM canon_facts WHERE book_id=?1",
+                    [target_book],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
+            return Ok(json!({
+                "book": book_meta,
+                "sections": sec_hash,
+                "facts": facts_stamp,
+            }));
+        }
+    }
+    Ok(Value::Null)
+}
+
 impl StoryToolGateway {
     pub fn new(store: Store) -> Self {
         if let Ok(db) = store.lock() {
@@ -476,7 +626,12 @@ impl StoryToolGateway {
             args["_agentCall"] = request.call_id.clone().into();
         }
         let cacheable=matches!(request.tool.as_str(),"read_resource"|"read_timeline"|"search_resources"|"list_sections"|"search_original"|"read_original"|"read_canon_notes"|"read_canon_facts");
-        let cache_key=pi_store::arguments_hash(&json!([request.world_version,task["workspace_json"],plan.meta["agent"]["referenceScope"],child.map(|c|c.id.as_str()).unwrap_or(""),request.tool,args]));
+        let external_stamp = if cacheable {
+            source_cache_stamp(&tx, &plan, &request.tool, &args)?
+        } else {
+            Value::Null
+        };
+        let cache_key=pi_store::arguments_hash(&json!([request.world_version,task["workspace_json"],plan.meta["agent"]["referenceScope"],external_stamp,child.map(|c|c.id.as_str()).unwrap_or(""),request.tool,args]));
         let cached:Option<String>=if cacheable{tx.query_row("SELECT data_json FROM pi_read_cache WHERE task_id=? AND cache_key=?",params![request.task_id,cache_key],|r|r.get(0)).optional()?}else{None};
         let mut data = if let Some(raw)=cached {serde_json::from_str(&raw)?}else{match request.tool.as_str() {
             "list_resources" => ws::list_page(&tx, &plan, &args)?,
@@ -781,9 +936,19 @@ impl StoryToolGateway {
             return Ok(false);
         }
         let steps = ws::parse(ws::text(&task, "plan_json"));
-        if steps
-            .as_array()
-            .is_some_and(|items| items.iter().any(|s| s["status"] == "blocked"))
+        let metadata = ws::parse(ws::text(&task, "metadata_json"));
+        // Do not lock an in-progress multi-step plan, an incomplete goal report, or an open
+        // question to the player into `previewed` on an intermediate plain-text turn (R43 F5).
+        if answer.trim_end().ends_with(['?', '？'])
+            || (metadata["goalResult"].is_object() && metadata["goalResult"]["status"] != "completed")
+            || steps.as_array().is_some_and(|items| {
+                items.iter().any(|s| {
+                    !matches!(
+                        ws::text(s, "status"),
+                        "completed" | "done" | "cancelled" | "skipped"
+                    )
+                })
+            })
         {
             return Ok(false);
         }
@@ -798,12 +963,20 @@ impl StoryToolGateway {
             external_write: false,
         };
         let plan = task_plan(&tx, &task)?;
-        let Ok(result) = finish(&tx, &task, &plan, &request, false) else {
+        let Ok(mut result) = finish(&tx, &task, &plan, &request, false) else {
             return Ok(false);
         };
-        if result["status"] != "previewed" {
+        if result["status"] != "previewed"
+            || result["goalStatus"] != "completed"
+            || result["pendingChanges"].as_array().is_some_and(|v| !v.is_empty())
+        {
             return Ok(false);
         }
+        result["implicitFinish"] = true.into();
+        tx.execute(
+            "UPDATE pi_tasks SET result_json=? WHERE id=?",
+            params![result.to_string(), permit.task_id],
+        )?;
         tx.commit()?;
         Ok(true)
     }
@@ -868,7 +1041,8 @@ impl StoryToolGateway {
         };
         let current=ws::base(&tx,world,target_line)?;
         let diverged = current["fingerprint"]!=old_base["fingerprint"] || target_line != line;
-        if was_previewed && !diverged {
+        let implicit_preview = ws::parse(ws::text(&task, "result_json"))["implicitFinish"] == true;
+        if was_previewed && !diverged && !implicit_preview {
             return Err(Error::Invalid("这项任务当前不能继续，请先完成正在等待的操作".into()));
         }
         if diverged {
@@ -884,6 +1058,8 @@ impl StoryToolGateway {
                 )?;
             }
         }
+        // Always drop cached reads on resume so notes or section edits made while paused take effect (R43 F6).
+        tx.execute("DELETE FROM pi_read_cache WHERE task_id=?", [task_id])?;
         let task=task_row(&tx,task_id)?;
         let ticket = lease::acquire_tx(
             &tx,

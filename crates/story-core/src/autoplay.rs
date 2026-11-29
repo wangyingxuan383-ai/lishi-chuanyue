@@ -279,8 +279,9 @@ impl Engine {
 
     fn autoplay_plan(&self, parent: &RunPlan, live: Live, index: u64, total: u64, director_note: Option<String>) -> Result<RunPlan> {
         let mut plan = parent.clone();
-        let true_spectator = parent.meta["autoplayPilot"] != "temporary-ai"
-            && live
+        // The story's own setting decides (every 连播 runs with the temporary AI pilot, so that
+        // flag cannot tell a story the AI always plays from one the player plays; R43 A6).
+        let true_spectator = live
                 .raw_settings
                 .get("pilot")
                 .and_then(Value::as_str)

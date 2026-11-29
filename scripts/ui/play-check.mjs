@@ -242,7 +242,7 @@ async function main() {
     await step(1, async () => {
       // A fresh store opened first by another page (a preview pane) starts at home.
       const service = page.getByRole("button", { name: /^服务商：/ });
-      const begin = page.getByRole("button", { name: /^开始穿越/ });
+      const begin = page.getByRole("button", { name: /开始(?:第一场)?穿越/ });
       await service.or(begin).first().waitFor({ timeout: 120_000 });
       if (!await service.isVisible()) await begin.click();
       await service.waitFor({ timeout: 120_000 });

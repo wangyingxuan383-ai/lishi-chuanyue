@@ -75,6 +75,67 @@ interface NavigatorBatteryManager extends EventTarget {
   charging: boolean;
 }
 
+interface ReadingAnchor {
+  attr: "data-para-index" | "data-node-id";
+  id: string;
+  charOffset: number | null;
+  pageOffset: number;
+  spanPages: number;
+}
+
+function collectElementTextNodes(root: Node, out: Text[] = []): Text[] {
+  const children = root.childNodes;
+  if (!children) return out;
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i]!;
+    if (child.nodeType === 3) {
+      const t = child as Text;
+      if ((t.data?.length ?? 0) > 0) out.push(t);
+    } else if (child.nodeType === 1) {
+      const el = child as HTMLElement;
+      if (el.getAttribute?.("aria-hidden") === "true") continue;
+      collectElementTextNodes(el, out);
+    }
+  }
+  return out;
+}
+
+function locateTextNodeAtOffset(
+  nodes: Text[],
+  charOffset: number,
+): { node: Text; offset: number } | null {
+  if (!nodes.length) return null;
+  let remaining = Math.max(0, charOffset);
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i]!;
+    const len = n.data.length;
+    if (remaining < len) {
+      return { node: n, offset: remaining };
+    }
+    remaining -= len;
+  }
+  const last = nodes[nodes.length - 1]!;
+  return { node: last, offset: Math.max(0, last.data.length - 1) };
+}
+
+function measureCharRectInElement(el: HTMLElement, nodes: Text[], charOffset: number): DOMRect | null {
+  if (typeof document === "undefined" || typeof document.createRange !== "function") return null;
+  const loc = locateTextNodeAtOffset(nodes, charOffset);
+  if (!loc || loc.node.data.length === 0) return null;
+  try {
+    const range = document.createRange();
+    const start = Math.min(loc.offset, loc.node.data.length - 1);
+    range.setStart(loc.node, start);
+    range.setEnd(loc.node, start + 1);
+    const rects = range.getClientRects?.();
+    const r = (rects && rects.length > 0 ? rects[0] : null) ?? range.getBoundingClientRect?.();
+    if (!r || (r.width <= 0 && r.height <= 0)) return null;
+    return r;
+  } catch {
+    return null;
+  }
+}
+
 export interface PaginatorHandle {
   page: number;
   totalPages: number;
@@ -199,13 +260,13 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
   pageRef.current = page;
   const totalRef = useRef(1);
   totalRef.current = totalPages;
-  const followTailRef = useRef(initialPage === "last" || autoFollow);
+  const followTailRef = useRef(initialPage === "last");
   const initializedRef = useRef(false);
   const appliedJumpNonceRef = useRef<number | undefined>(jumpNonce);
   const prevSectionKeyRef = useRef<string | number | undefined>(sectionKey);
   const prevContentKeyRef = useRef<string | number | undefined>(contentKey);
-  const lastSettledAnchorRef = useRef<string | null>(null);
-  const anchorBeforeResizeRef = useRef<string | null>(null);
+  const lastSettledAnchorRef = useRef<ReadingAnchor | null>(null);
+  const anchorBeforeResizeRef = useRef<ReadingAnchor | null>(null);
   const turnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wheelCooldownRef = useRef(0);
@@ -358,14 +419,157 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
     [box.w],
   );
 
+  const captureReadingAnchor = useCallback(
+    (targetPage = pageRef.current): ReadingAnchor | null => {
+      const stage = stageRef.current;
+      const cols = columnsRef.current;
+      if (!stage || !cols) return null;
+      const sr = stage.getBoundingClientRect();
+      if (sr.width <= 0) return null;
+      const colsRect = cols.getBoundingClientRect();
+      const colW = box.w > 0 ? box.w : sr.width;
+      const s = colW + COLUMN_GAP;
+      if (s <= 0) return null;
+      const colLeft = colsRect.left + targetPage * s;
+      const colRight = colLeft + colW;
+      const pageOfLeft = (leftPx: number) =>
+        Math.max(0, Math.floor((leftPx - colsRect.left + COLUMN_GAP * 0.35) / s));
+
+      const paraEls = cols.querySelectorAll<HTMLElement>("[data-para-index]");
+      const attr: "data-para-index" | "data-node-id" =
+        paraEls.length > 0 ? "data-para-index" : "data-node-id";
+      const candidates =
+        paraEls.length > 0 ? paraEls : cols.querySelectorAll<HTMLElement>("[data-node-id]");
+
+      for (const el of candidates) {
+        const rawRects = el.getClientRects();
+        const rects = rawRects.length > 0 ? Array.from(rawRects) : [el.getBoundingClientRect()];
+        let visibleOnTarget = false;
+        let startPage = Infinity;
+        let endPage = 0;
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i]!;
+          const p = pageOfLeft(r.left);
+          if (p < startPage) startPage = p;
+          if (p > endPage) endPage = p;
+          if (r.right > colLeft + 6 && r.left < colRight - 6 && r.bottom > sr.top + 4) {
+            visibleOnTarget = true;
+          }
+        }
+        if (!visibleOnTarget) continue;
+        const id = el.getAttribute(attr);
+        if (id === null) continue;
+        if (!Number.isFinite(startPage)) {
+          startPage = targetPage;
+          endPage = targetPage;
+        }
+        const pageOffset = Math.max(0, targetPage - startPage);
+        const spanPages = Math.max(1, endPage - startPage + 1);
+        let charOffset: number | null = null;
+        if (pageOffset > 0) {
+          const textNodes = collectElementTextNodes(el);
+          const totalChars = textNodes.reduce((sum, n) => sum + n.data.length, 0);
+          if (totalChars > 1) {
+            const firstR = measureCharRectInElement(el, textNodes, 0);
+            const lastR = measureCharRectInElement(el, textNodes, totalChars - 1);
+            if (firstR && lastR && pageOfLeft(lastR.left) > pageOfLeft(firstR.left)) {
+              let lo = 0;
+              let hi = totalChars - 1;
+              let ans = totalChars - 1;
+              while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                const mr = measureCharRectInElement(el, textNodes, mid);
+                if (!mr) break;
+                const mp = pageOfLeft(mr.left);
+                if (mp > targetPage || (mp === targetPage && mr.bottom > sr.top + 4)) {
+                  ans = mid;
+                  hi = mid - 1;
+                } else {
+                  lo = mid + 1;
+                }
+              }
+              charOffset = ans;
+            }
+          }
+        }
+        return { attr, id, charOffset, pageOffset, spanPages };
+      }
+      return null;
+    },
+    [box.w],
+  );
+
   const updateSettledAnchor = useCallback(
     (targetPage = pageRef.current) => {
-      const id = findVisibleAnchor("data-node-id", targetPage) ?? findVisibleAnchor("data-para-index", targetPage);
-      if (id !== null) {
-        lastSettledAnchorRef.current = id;
+      const captured = captureReadingAnchor(targetPage);
+      if (captured !== null) {
+        lastSettledAnchorRef.current = captured;
       }
     },
-    [findVisibleAnchor],
+    [captureReadingAnchor],
+  );
+
+  const restoreReadingAnchor = useCallback(
+    (anchor: ReadingAnchor): boolean => {
+      const cols = columnsRef.current;
+      if (!cols || stride <= 0) return false;
+      const esc = escapeSelectorAttr(anchor.id);
+      const target = cols.querySelector<HTMLElement>(`[${anchor.attr}="${esc}"]`);
+      if (!target) return false;
+      const colsRect = cols.getBoundingClientRect();
+      const pageOfLeft = (leftPx: number) =>
+        Math.max(0, Math.floor((leftPx - colsRect.left + COLUMN_GAP * 0.35) / stride));
+      const rawRects = target.getClientRects();
+      const rects = rawRects.length > 0 ? Array.from(rawRects) : [target.getBoundingClientRect()];
+      let newStartPage = Infinity;
+      let newEndPage = 0;
+      for (let i = 0; i < rects.length; i++) {
+        const p = pageOfLeft(rects[i]!.left);
+        if (p < newStartPage) newStartPage = p;
+        if (p > newEndPage) newEndPage = p;
+      }
+      if (!Number.isFinite(newStartPage)) return false;
+      const newSpanPages = Math.max(1, newEndPage - newStartPage + 1);
+
+      let resolvedPage = newStartPage;
+      if (anchor.pageOffset > 0) {
+        let usedCharOffset = false;
+        if (anchor.charOffset !== null) {
+          const textNodes = collectElementTextNodes(target);
+          const totalChars = textNodes.reduce((sum, n) => sum + n.data.length, 0);
+          if (totalChars > 1) {
+            const firstR = measureCharRectInElement(target, textNodes, 0);
+            const lastR = measureCharRectInElement(target, textNodes, totalChars - 1);
+            const mr = measureCharRectInElement(target, textNodes, anchor.charOffset);
+            if (firstR && lastR && mr && pageOfLeft(lastR.left) > pageOfLeft(firstR.left)) {
+              const cp = pageOfLeft(mr.left);
+              if (cp >= newStartPage && cp <= newEndPage) {
+                resolvedPage = cp;
+                usedCharOffset = true;
+              }
+            }
+          }
+        }
+        if (!usedCharOffset) {
+          if (newSpanPages === anchor.spanPages) {
+            resolvedPage = newStartPage + Math.min(newSpanPages - 1, anchor.pageOffset);
+          } else {
+            const ratio = anchor.pageOffset / Math.max(1, anchor.spanPages);
+            resolvedPage =
+              newStartPage + Math.min(newSpanPages - 1, Math.max(0, Math.round(ratio * newSpanPages)));
+          }
+        }
+      }
+
+      const maxPage = Math.max(0, totalRef.current - 1);
+      const clamped = Math.max(0, Math.min(maxPage, resolvedPage));
+      followTailRef.current = clamped >= maxPage;
+      pageRef.current = clamped;
+      setPage(clamped);
+      updateSettledAnchor(clamped);
+      return true;
+    },
+    [stride, updateSettledAnchor],
   );
 
   const measureColumns = useCallback(() => {
@@ -376,10 +580,7 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
     if (w <= 0 || h <= 0) return totalRef.current;
     if (w !== box.w || h !== box.h) {
       if (initializedRef.current && !anchorBeforeResizeRef.current) {
-        anchorBeforeResizeRef.current =
-          lastSettledAnchorRef.current ??
-          findVisibleAnchor("data-node-id") ??
-          findVisibleAnchor("data-para-index");
+        anchorBeforeResizeRef.current = lastSettledAnchorRef.current ?? captureReadingAnchor();
       }
       setBox({ w, h });
       return totalRef.current;
@@ -389,20 +590,20 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
     setTotalPages((prev) => (prev === computed ? prev : computed));
     totalRef.current = computed;
     return computed;
-  }, [box.h, box.w, findVisibleAnchor]);
+  }, [box.h, box.w, captureReadingAnchor]);
 
   const goToPage = useCallback(
     (target: number) => {
       const maxPage = Math.max(0, totalRef.current - 1);
       const clamped = Math.max(0, Math.min(maxPage, target));
       const prev = pageRef.current;
-      followTailRef.current = clamped >= maxPage && autoFollow;
+      followTailRef.current = clamped >= maxPage;
       pageRef.current = clamped;
       setPage(clamped);
       updateSettledAnchor(clamped);
       triggerTurnVisual(prev, clamped);
     },
-    [autoFollow, triggerTurnVisual, updateSettledAnchor],
+    [triggerTurnVisual, updateSettledAnchor],
   );
 
   const jumpToSelector = useCallback(
@@ -412,9 +613,10 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
       const target = cols.querySelector(selector);
       const p = pageOfElement(target);
       if (p === null) return false;
-      const clamped = Math.max(0, Math.min(Math.max(0, totalRef.current - 1), p));
+      const maxPage = Math.max(0, totalRef.current - 1);
+      const clamped = Math.max(0, Math.min(maxPage, p));
       const prev = pageRef.current;
-      followTailRef.current = false;
+      followTailRef.current = clamped >= maxPage;
       pageRef.current = clamped;
       setPage(clamped);
       updateSettledAnchor(clamped);
@@ -436,13 +638,12 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
           onBoundaryStart?.();
         }
       } else if (cur < last) {
-        followTailRef.current = cur + 1 >= last && autoFollow;
         goToPage(cur + 1);
       } else {
         onBoundaryEnd?.();
       }
     },
-    [autoFollow, goToPage, onBoundaryEnd, onBoundaryStart],
+    [goToPage, onBoundaryEnd, onBoundaryStart],
   );
 
   useImperativeHandle(
@@ -506,10 +707,7 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
         !streaming &&
         anchorBeforeResizeRef.current === null
       ) {
-        anchorBeforeResizeRef.current =
-          lastSettledAnchorRef.current ??
-          findVisibleAnchor("data-node-id") ??
-          findVisibleAnchor("data-para-index");
+        anchorBeforeResizeRef.current = lastSettledAnchorRef.current ?? captureReadingAnchor();
       }
     }
 
@@ -532,8 +730,8 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
         updateSettledAnchor(last);
         return;
       }
-      followTailRef.current = autoFollow;
       const start = Math.max(0, Math.min(count - 1, initialPage));
+      followTailRef.current = start >= Math.max(0, count - 1);
       pageRef.current = start;
       setPage(start);
       updateSettledAnchor(start);
@@ -553,8 +751,8 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
         triggerTurnVisual(prev, last);
         return;
       }
-      followTailRef.current = autoFollow;
       const target = Math.max(0, Math.min(count - 1, initialPage));
+      followTailRef.current = target >= Math.max(0, count - 1);
       const prev = pageRef.current;
       pageRef.current = target;
       setPage(target);
@@ -562,7 +760,7 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
       triggerTurnVisual(prev, target);
       return;
     }
-    if ((streaming && (autoFollow || followTailRef.current)) || (followTailRef.current && initialPage === "last")) {
+    if (autoFollow && followTailRef.current && (streaming || initialPage === "last")) {
       anchorBeforeResizeRef.current = null;
       const last = Math.max(0, count - 1);
       if (pageRef.current !== last) {
@@ -573,13 +771,9 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
       return;
     }
     if (anchorBeforeResizeRef.current) {
-      const id = anchorBeforeResizeRef.current;
+      const savedAnchor = anchorBeforeResizeRef.current;
       anchorBeforeResizeRef.current = null;
-      const esc = escapeSelectorAttr(id);
-      if (
-        jumpToSelector(`[data-node-id="${esc}"]`, false) ||
-        jumpToSelector(`[data-para-index="${esc}"]`, false)
-      ) {
+      if (restoreReadingAnchor(savedAnchor)) {
         return;
       }
     }
@@ -588,20 +782,23 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
       pageRef.current = clamped;
       setPage(clamped);
     }
+    followTailRef.current = pageRef.current >= Math.max(0, count - 1);
     updateSettledAnchor(pageRef.current);
   }, [
     autoFollow,
     box.h,
     box.w,
+    captureReadingAnchor,
     contentKey,
-    findVisibleAnchor,
     initialPage,
     initialSelector,
     jumpNonce,
     jumpToSelector,
     measureColumns,
+    restoreReadingAnchor,
     sectionKey,
     streaming,
+    totalPages,
     triggerTurnVisual,
     updateSettledAnchor,
   ]);
@@ -617,18 +814,21 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
     };
   }, [measureColumns]);
 
-  // Notify parent of page & anchor changes
+  // Notify parent of page & anchor changes. The handler is read through a ref: callers pass a new
+  // function on every render, and re-running this on each one kept resetting the progress save (R43 G4).
+  const onPageChangeRef = useRef(onPageChange);
+  onPageChangeRef.current = onPageChange;
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage || stage.clientWidth <= 0 || box.w <= 0 || box.h <= 0) return;
     const { w, h } = readStageInnerBox(stage);
     if (w <= 0 || h <= 0) return;
-    const id = findVisibleAnchor("data-node-id") ?? findVisibleAnchor("data-para-index");
-    if (id !== null && !anchorBeforeResizeRef.current) {
-      lastSettledAnchorRef.current = id;
+    if (!anchorBeforeResizeRef.current) {
+      updateSettledAnchor(page);
     }
-    onPageChange?.(page, totalPages, id);
-  }, [box.h, box.w, findVisibleAnchor, onPageChange, page, totalPages]);
+    const anchorNodeId = findVisibleAnchor("data-node-id");
+    onPageChangeRef.current?.(page, totalPages, anchorNodeId);
+  }, [box.h, box.w, findVisibleAnchor, page, totalPages, sectionKey, contentKey, updateSettledAnchor]);
 
   const isOverlayOrInputActive = () => {
     const active = document.activeElement as HTMLElement | null;

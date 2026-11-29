@@ -323,15 +323,16 @@ impl Engine {
                     unresolved.push("部分更正未能同时校准正文与回合记录，已跳过冲突条目。".into());
                 }
                 let findings = report["findings"].as_array().cloned().unwrap_or_default();
-                let final_record = if turn_record_problem(plan, &revised_record).is_none() {
-                    revised_record
+                let record_ok = turn_record_problem(plan, &revised_record).is_none();
+                let (final_narrative, final_record, final_applied, final_skipped) = if record_ok {
+                    (revised, revised_record, applied, skipped)
                 } else {
-                    record.clone()
-                };
-                let final_narrative = if turn_record_problem(plan, &final_record).is_none() {
-                    revised
-                } else {
-                    narrative.to_owned()
+                    // Revert prose and record together so they never diverge (R43 A3).
+                    if !applied.is_empty() {
+                        unresolved.push("核对后的回合记录格式异常，已回退本轮文字与记录更正。".into());
+                    }
+                    let dropped = applied.len();
+                    (narrative.to_owned(), record.clone(), Vec::new(), skipped + dropped)
                 };
                 return Ok(json!({
                     "narrative": final_narrative,
@@ -339,11 +340,11 @@ impl Engine {
                     "report": {
                         "version": "reference-review-5",
                         "parts": 1,
-                        "issues": applied,
+                        "issues": final_applied,
                         "findings": findings,
-                        "skipped": skipped,
+                        "skipped": final_skipped,
                         "unresolved": unresolved,
-                        "status": if skipped > 0 || !unresolved.is_empty() { "partial" } else { "reviewed" }
+                        "status": if final_skipped > 0 || !unresolved.is_empty() { "partial" } else { "reviewed" }
                     }
                 }));
             }

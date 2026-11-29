@@ -178,6 +178,105 @@ const archivedSources = (value: unknown): NonNullable<AgentArchivedSubtask["sour
   return [{ title: source.title, ...(typeof source.quote === "string" ? { quote: source.quote } : typeof source.text === "string" ? { quote: source.text } : {}), ...(typeof source.url === "string" && /^https?:\/\//i.test(source.url) ? { url: source.url } : {}), ...(Number.isInteger(source.section) && source.section >= 0 ? { section: source.section } : {}), ...(Number.isInteger(source.page) && source.page > 0 ? { page: source.page } : {}) }];
 });
 
+const PI_MAX_MESSAGES = 500;
+const PI_MAX_STEPS = 1000;
+const PI_MAX_PLAN = 1000;
+const PI_MAX_SOURCES = 100;
+const PI_MAX_FIELD_CHARS = 16_000;
+const PI_MAX_JSON_BYTES = 512 * 1024;
+const utf8Encoder = new TextEncoder();
+
+function normalizeExportedTaskHistory(rawHistory: Record<string, any>, fallbackPrefix: string): Record<string, any> {
+  let truncated = rawHistory.truncated === true;
+  let messages: Record<string, any>[] = [];
+  if (Array.isArray(rawHistory.messages)) {
+    const valid: Record<string, any>[] = [];
+    for (let idx = 0; idx < rawHistory.messages.length; idx++) {
+      const m = rawHistory.messages[idx];
+      if (!isObject(m) || !["user", "assistant"].includes(String(m.role)) || typeof m.content !== "string" || !m.content.trim()) {
+        truncated = true;
+        continue;
+      }
+      const rawId = typeof m.id === "string" && m.id.trim()
+        ? Array.from(m.id).slice(0, 1024).join("")
+        : `${fallbackPrefix}:msg:${idx}`;
+      const chars = Array.from(m.content);
+      const cut = chars.length > PI_MAX_FIELD_CHARS || m.truncated === true;
+      if (cut) truncated = true;
+      const content = cut ? chars.slice(0, PI_MAX_FIELD_CHARS).join("") : m.content;
+      const rawAt = typeof m.createdAt === "string" ? m.createdAt : typeof m.at === "string" ? m.at : undefined;
+      const createdAt = rawAt !== undefined ? Array.from(rawAt).slice(0, PI_MAX_FIELD_CHARS).join("") : undefined;
+      valid.push({
+        id: rawId,
+        role: String(m.role),
+        content,
+        ...(createdAt !== undefined ? { createdAt } : {}),
+        ...(typeof m.seq === "number" && Number.isSafeInteger(m.seq) && m.seq >= 0 ? { seq: m.seq } : {}),
+        ...(typeof m.truncated === "boolean" || cut ? { truncated: cut } : {}),
+      });
+    }
+    if (valid.length > PI_MAX_MESSAGES) truncated = true;
+    const latest = valid.length > PI_MAX_MESSAGES ? valid.slice(-PI_MAX_MESSAGES) : valid;
+    const seenIds = new Set<string>();
+    for (const item of latest) {
+      if (seenIds.has(item.id)) {
+        truncated = true;
+        continue;
+      }
+      seenIds.add(item.id);
+      messages.push(item);
+    }
+  }
+  let steps = Array.isArray(rawHistory.steps) ? rawHistory.steps : [];
+  if (steps.length > PI_MAX_STEPS) {
+    truncated = true;
+    steps = steps.slice(-PI_MAX_STEPS);
+  }
+  if (Array.isArray(rawHistory.plan) && rawHistory.plan.length > PI_MAX_PLAN) truncated = true;
+  if (Array.isArray(rawHistory.sources) && rawHistory.sources.length > PI_MAX_SOURCES) truncated = true;
+  return {
+    ...rawHistory,
+    messages,
+    steps,
+    truncated,
+  };
+}
+
+function preservePiMessageScalars(raw: PiReadableArchive, cleaned: PiReadableArchive): PiReadableArchive {
+  const rawTaskMap = new Map(raw.tasks.map((t) => [t.id, t]));
+  return {
+    ...cleaned,
+    tasks: cleaned.tasks.map((task) => {
+      const rawTask = rawTaskMap.get(task.id);
+      const rawHistory = rawTask && isObject(rawTask.history) ? (rawTask.history as Record<string, any>) : null;
+      const cleanHistory = isObject(task.history) ? (task.history as Record<string, any>) : null;
+      if (!rawHistory || !cleanHistory || !Array.isArray(rawHistory.messages) || !Array.isArray(cleanHistory.messages)) {
+        return task;
+      }
+      const rawMsgById = new Map<string, Record<string, any>>();
+      for (const rm of rawHistory.messages) {
+        if (isObject(rm) && typeof rm.id === "string") rawMsgById.set(rm.id, rm);
+      }
+      return {
+        ...task,
+        history: {
+          ...cleanHistory,
+          messages: cleanHistory.messages.map((cm: any) => {
+            if (!isObject(cm) || typeof cm.id !== "string") return cm;
+            const rm = rawMsgById.get(cm.id);
+            if (!rm) return cm;
+            return {
+              ...cm,
+              ...(typeof rm.seq === "number" && Number.isSafeInteger(rm.seq) && rm.seq >= 0 ? { seq: rm.seq } : {}),
+              ...(typeof rm.truncated === "boolean" ? { truncated: rm.truncated } : {}),
+            };
+          }),
+        },
+      };
+    }),
+  };
+}
+
 export async function exportWorld(repo: Repo, worldId: string): Promise<WorldArchive> {
   if(repo.platform.execution?.agent) return await repo.platform.execution.agent({op:"archive_export",worldId}) as unknown as WorldArchive;
 
@@ -204,8 +303,12 @@ export async function exportWorld(repo: Repo, worldId: string): Promise<WorldArc
     : (lines[0]?.id ? String(lines[0].id) : "");
   const pi:PiReadableArchive={engine:"pi",version:1,readOnly:true,sessions:[],tasks:[]};
   for(const row of await q("SELECT * FROM pi_sessions WHERE world_id=? ORDER BY created_at,id")) {
+    // Match native `pi_archive.rs`: fetch DESC LIMIT 501, mark truncated if > 500, and reverse the newest 500 into chronological ASC order.
     const inheritedRows = await repo.platform.sql
-      .query("SELECT seq, message_json FROM pi_session_messages WHERE session_id=? ORDER BY seq ASC LIMIT 500", [row.id])
+      .query(
+        `SELECT seq, substr(message_json, 1, ${PI_MAX_JSON_BYTES + 1}) AS message_json, length(CAST(message_json AS BLOB)) AS byte_len FROM pi_session_messages WHERE session_id=? ORDER BY seq DESC LIMIT ${PI_MAX_MESSAGES + 1}`,
+        [row.id],
+      )
       .catch(() => []);
     const tasks=await repo.platform.sql.query(
       "SELECT * FROM pi_tasks WHERE session_id=? AND status IN ('completed','committed','undone','archived') AND CASE WHEN json_valid(metadata_json) THEN COALESCE(json_extract(metadata_json,'$._nativeHostActive'),0)=0 ELSE 1 END ORDER BY created_at,id",
@@ -216,12 +319,50 @@ export async function exportWorld(repo: Repo, worldId: string): Promise<WorldArc
     const sessionLineId = validLineIds.has(rawSessionLine) ? rawSessionLine : fallbackLineId;
     pi.sessions.push({id:String(row.id),worldId,lineId:sessionLineId,title:String(row.title || "助手对话"),createdAt:String(row.created_at),updatedAt:String(row.updated_at)});
     if (inheritedRows.length) {
-      const messages = inheritedRows.flatMap((mRow) => {
-        const item = parseJson(mRow.message_json);
-        if (!["user", "assistant"].includes(String(item.role)) || typeof item.content !== "string" || !item.content.trim()) return [];
-        const msgId = typeof item.id === "string" && item.id.trim() ? item.id : `msg:${row.id}:${String(mRow.seq)}`;
-        return [{ id: msgId, role: String(item.role), content: item.content, ...(typeof item.createdAt === "string" ? { createdAt: item.createdAt } : {}) }];
-      });
+      let truncated = inheritedRows.length > PI_MAX_MESSAGES;
+      const latestInherited = inheritedRows.slice(0, PI_MAX_MESSAGES).reverse();
+      const seenMsgIds = new Set<string>();
+      const messages: Record<string, any>[] = [];
+      for (const mRow of latestInherited) {
+        const rawText = typeof mRow.message_json === "string" ? mRow.message_json : JSON.stringify(mRow.message_json ?? "");
+        const byteLen = typeof mRow.byte_len === "number" ? mRow.byte_len : utf8Encoder.encode(rawText).length;
+        if (byteLen > PI_MAX_JSON_BYTES) {
+          truncated = true;
+          continue;
+        }
+        let item: unknown = null;
+        try {
+          item = JSON.parse(rawText);
+        } catch {
+          item = null;
+        }
+        if (!isObject(item) || !["user", "assistant"].includes(String(item.role)) || typeof item.content !== "string" || !item.content.trim()) {
+          truncated = true;
+          continue;
+        }
+        const msgId = typeof item.id === "string" && item.id.trim()
+          ? Array.from(item.id).slice(0, 1024).join("")
+          : `msg:${String(row.id)}:${String(mRow.seq)}`;
+        if (seenMsgIds.has(msgId)) {
+          truncated = true;
+          continue;
+        }
+        seenMsgIds.add(msgId);
+        const chars = Array.from(item.content);
+        const cut = chars.length > PI_MAX_FIELD_CHARS || item.truncated === true;
+        if (cut) truncated = true;
+        const content = cut ? chars.slice(0, PI_MAX_FIELD_CHARS).join("") : item.content;
+        const rawCreatedAt = typeof item.createdAt === "string" ? item.createdAt : typeof item.at === "string" ? item.at : undefined;
+        const createdAt = rawCreatedAt !== undefined ? Array.from(rawCreatedAt).slice(0, PI_MAX_FIELD_CHARS).join("") : undefined;
+        messages.push({
+          id: msgId,
+          role: String(item.role),
+          content,
+          ...(createdAt !== undefined ? { createdAt } : {}),
+          ...(typeof item.seq === "number" && Number.isSafeInteger(item.seq) && item.seq >= 0 ? { seq: item.seq } : {}),
+          truncated: cut,
+        });
+      }
       pi.tasks.push({
         id: `history:${String(row.id)}`,
         sessionId: String(row.id),
@@ -230,12 +371,15 @@ export async function exportWorld(repo: Repo, worldId: string): Promise<WorldArc
         policy: "auto",
         createdAt: String(row.created_at),
         updatedAt: String(row.created_at),
-        history: { messages, steps: [], plan: [], sources: [], result: { status: "inherited", summary: "另起对话时保留的记录；故事修改并未撤回。" }, truncated: false },
+        history: { messages, steps: [], plan: [], sources: [], result: { status: "inherited", summary: "另起对话时保留的记录；故事修改并未撤回。" }, truncated },
       });
     }
     for(const task of tasks) {
       const result=parseJson(task.result_json);
       const rawTaskLine = task.line_id == null ? "" : String(task.line_id);
+      const normalizedHistory = isObject(result.history)
+        ? normalizeExportedTaskHistory(result.history, String(task.id))
+        : {messages:[],steps:[],plan:[],sources:[],result:{status:task.status,summary:result.summary??""},truncated:true};
       pi.tasks.push({
         id:String(task.id),
         sessionId:String(row.id),
@@ -245,11 +389,11 @@ export async function exportWorld(repo: Repo, worldId: string): Promise<WorldArc
         policy:["auto-reversible","preview","auto"].includes(String(task.policy)) ? String(task.policy) : "auto",
         createdAt:String(task.created_at),
         updatedAt:String(task.updated_at),
-        history:result.history??{messages:[],steps:[],plan:[],sources:[],result:{status:task.status,summary:result.summary??""},truncated:true},
+        history:normalizedHistory,
       });
     }
   }
-  const readable=cleanReadablePi(pi);
+  const readable=preservePiMessageScalars(pi, cleanReadablePi(pi));
   findBooks(readable);
   for(const source of factSources){source.source_json=JSON.stringify(cleanSource(JSON.parse(String(source.source_json))));findBooks(JSON.parse(String(source.source_json)));}
   for(const correction of factCorrections)findBooks(JSON.parse(String(correction.json)));
@@ -806,7 +950,7 @@ export async function importWorld(repo: Repo, raw: unknown, mode: "new" | "repla
     if (optionalTables.has("settings")) statements.push({ sql: "DELETE FROM settings WHERE key IN (?, ?)", params: [`autoplayUnusedNote:${worldId}`, `carriedDone:${worldId}`] });
     if (optionalTables.has("reader_progress")) statements.push({ sql: "DELETE FROM reader_progress WHERE target_type = 'world_novel' AND (target_id = ? OR (target_id LIKE ? || ':%' AND instr(target_id, ? || ':') = 1))", params: [worldId, worldId, worldId] });
     if (optionalTables.has("reader_bookmarks")) statements.push({ sql: "DELETE FROM reader_bookmarks WHERE target_type = 'world_novel' AND target_id = ?", params: [worldId] });
-    if (optionalTables.has("reader_highlights")) statements.push({ sql: "DELETE FROM reader_highlights WHERE (target_type = 'world_novel' AND target_id = ?) OR world_id = ?", params: [worldId, worldId] });
+    if (optionalTables.has("reader_highlights")) statements.push({ sql: "DELETE FROM reader_highlights WHERE target_type = 'world_novel' AND (target_id = ? OR world_id = ?)", params: [worldId, worldId] });
     statements.push(
       { sql: "DELETE FROM pins WHERE world_id = ?", params: [worldId] },
       { sql: "DELETE FROM chapters WHERE world_id = ?", params: [worldId] },
@@ -869,7 +1013,7 @@ export async function importWorld(repo: Repo, raw: unknown, mode: "new" | "repla
   }
   const mapBooksDeep=(value:any):any=>Array.isArray(value)?value.map(mapBooksDeep):value&&typeof value==="object"?Object.fromEntries(Object.entries(value).map(([k,v])=>[k,k==="bookId"&&typeof v==="string"?bookIds.get(v)??v:mapBooksDeep(v)])):value;
   if(archive.version>=7 && archive.pi) {
-    let pi=repo.platform.execution?.agent ? archive.pi : cleanReadablePi(archive.pi);
+    let pi=repo.platform.execution?.agent ? archive.pi : preservePiMessageScalars(archive.pi, cleanReadablePi(archive.pi));
     if(repo.platform.execution?.agent) pi=await repo.platform.execution.agent({op:"archive_validate",worldId:String(worldId),lineIds:archive.lines.map(line=>line.id),pi:JSON.parse(JSON.stringify(pi))}) as unknown as PiReadableArchive;
     for(const session of pi.sessions) statements.push({sql:"INSERT INTO pi_sessions(id,world_id,line_id,title,created_at,updated_at) VALUES(?,?,?,?,?,?)",params:[session.id,worldId,session.lineId,session.title,session.createdAt,session.updatedAt]});
     for(const task of pi.tasks) {

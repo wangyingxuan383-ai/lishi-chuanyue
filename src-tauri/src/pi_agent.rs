@@ -352,6 +352,7 @@ mod desktop {
             .await
             .map_err(|_| unavailable())?;
             let app = self.app.clone();
+            let notify_store = self.store.clone();
             let service = match AgentHostService::new(
                 self.store.clone(),
                 process.connection(),
@@ -361,8 +362,62 @@ mod desktop {
                 Arc::new(|_| {}),
                 Arc::new(move |world| {
                     let app = app.clone();
+                    let store = notify_store.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = crate::notifications::story_committed(app, world).await;
+                        let (completion_id, notice) = {
+                            let fallback_id = format!("agent:{world}:{}", uuid::Uuid::new_v4());
+                            match store.lock() {
+                                Ok(db) => {
+                                    use rusqlite::OptionalExtension;
+                                    let title: String = db
+                                        .query_row(
+                                            "SELECT title FROM worlds WHERE id=?1",
+                                            [&world],
+                                            |r| r.get(0),
+                                        )
+                                        .optional()
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_default();
+                                    let batch: Option<(String, String)> = db
+                                        .query_row(
+                                            "SELECT id, receipt_json FROM pi_commit_batches WHERE world_id=?1 ORDER BY rowid DESC LIMIT 1",
+                                            [&world],
+                                            |r| Ok((r.get(0)?, r.get(1)?)),
+                                        )
+                                        .optional()
+                                        .ok()
+                                        .flatten();
+                                    match batch {
+                                        Some((batch_id, receipt_raw)) => {
+                                            let summary = serde_json::from_str::<Value>(&receipt_raw)
+                                                .ok()
+                                                .and_then(|v| v["summary"].as_str().map(str::to_owned))
+                                                .unwrap_or_default();
+                                            let excerpt = story_core::notice::excerpt(&summary, 60);
+                                            (
+                                                format!("agent:{world}:{batch_id}"),
+                                                Some(story_core::notice::Notice {
+                                                    world_id: world.clone(),
+                                                    title,
+                                                    excerpt,
+                                                }),
+                                            )
+                                        }
+                                        None => (
+                                            fallback_id,
+                                            Some(story_core::notice::Notice {
+                                                world_id: world.clone(),
+                                                title,
+                                                excerpt: String::new(),
+                                            }),
+                                        ),
+                                    }
+                                }
+                                Err(_) => (fallback_id, None),
+                            }
+                        };
+                        let _ = crate::notifications::story_ready(app, completion_id, notice).await;
                     });
                 }),
             ) {

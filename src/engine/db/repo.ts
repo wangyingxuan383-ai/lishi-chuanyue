@@ -352,9 +352,15 @@ export class Repo {
           });
         }
       } else if (hasWorldId) {
+        // Marks on a library book stay with the book; only the world's own novel goes, and
+        // book marks made from this world just lose the pointer to it.
         readerCleanups.push({
-          sql: `DELETE FROM ${table} WHERE (target_type = 'world_novel' AND target_id = ?) OR world_id = ?`,
+          sql: `DELETE FROM ${table} WHERE target_type = 'world_novel' AND (target_id = ? OR world_id = ?)`,
           params: [worldId, worldId],
+        });
+        readerCleanups.push({
+          sql: `UPDATE ${table} SET world_id = NULL WHERE target_type <> 'world_novel' AND world_id = ?`,
+          params: [worldId],
         });
       } else {
         readerCleanups.push({

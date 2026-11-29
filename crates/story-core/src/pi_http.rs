@@ -248,11 +248,20 @@ impl SseUsageTracker {
     }
 
     fn to_usage(&self) -> Option<Value> {
-        if self.input.is_none()
-            && self.output.is_none()
-            && self.cache_read.is_none()
-            && self.cache_write.is_none()
-        {
+        // All-zero usage payloads mean the provider did not report real token counts, matching
+        // `model-fetch.mjs` so 0-usage streams never masquerade as failed partial runs (R43 F2).
+        let any_nonzero = [
+            self.input,
+            self.output,
+            self.cache_read,
+            self.cache_write,
+            self.reasoning,
+            self.total_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| v > 0);
+        if !any_nonzero {
             return None;
         }
         let mut out = json!({
@@ -430,7 +439,12 @@ impl ModelHttpController {
             return Some((normalized_tokens(u), st));
         }
         if let Some(partial) = meta.partial_usage {
-            let st = if user_cancelled { "cancelled" } else { "failed" };
+            let st = match supplied_status {
+                Some("success") if !meta.http_status.is_some_and(|c| c >= 400) => "success",
+                Some("cancelled") => "cancelled",
+                _ if user_cancelled => "cancelled",
+                _ => "failed",
+            };
             return Some((partial, st));
         }
         if let Some(code) = meta.http_status.filter(|c| *c >= 400) {
@@ -473,34 +487,38 @@ impl ModelHttpController {
                 let raw_status = args["status"].as_str().unwrap_or("failed");
                 let aborted_hint =
                     raw_status == "cancelled" || args["stopReason"] == "aborted";
-                if let Some((resolved_usage, resolved_status)) =
+                let out = if let Some((resolved_usage, resolved_status)) =
                     self.resolve_final_usage(&id, Some(&args["usage"]), Some(raw_status), aborted_hint)
                 {
-                    return self.0.gateway.finish_model_context(
+                    self.0.gateway.finish_model_context(
                         &self.0.permit,
                         &id,
                         &resolved_usage,
                         resolved_status,
                         args["accepted"] == true && resolved_status == "success",
-                    );
-                }
-                if status.as_deref() == Some("unknown") {
-                    return self.0.gateway.model_budget(&self.0.permit);
-                }
-                let fallback_status = match raw_status {
-                    "success" => "success",
-                    "cancelled" => "cancelled",
-                    "unknown" => "unknown",
-                    _ if aborted_hint && self.is_user_stop() => "cancelled",
-                    _ => "failed",
+                    )
+                } else if status.as_deref() == Some("unknown") {
+                    self.0.gateway.model_budget(&self.0.permit)
+                } else {
+                    let fallback_status = match raw_status {
+                        "success" => "success",
+                        "cancelled" => "cancelled",
+                        "unknown" => "unknown",
+                        _ if aborted_hint && self.is_user_stop() => "cancelled",
+                        _ => "failed",
+                    };
+                    self.0.gateway.finish_model_context(
+                        &self.0.permit,
+                        &id,
+                        &args["usage"],
+                        fallback_status,
+                        args["accepted"] == true,
+                    )
                 };
-                self.0.gateway.finish_model_context(
-                    &self.0.permit,
-                    &id,
-                    &args["usage"],
-                    fallback_status,
-                    args["accepted"] == true,
-                )
+                if let Ok(mut m) = self.0.meta.lock() {
+                    m.remove(&id);
+                }
+                out
             }
             _ => Err(invalid("未知模型传输控制")),
         }
@@ -801,6 +819,9 @@ impl ModelHttpController {
                     .gateway
                     .finish_model_request(&self.0.permit, &id, &json!({}), "unknown");
             }
+        }
+        if let Ok(mut meta) = self.0.meta.lock() {
+            meta.clear();
         }
     }
 }
@@ -1165,5 +1186,66 @@ mod tests {
         assert_eq!(final_budget["unknownRequests"], 0);
         assert_eq!(final_budget["usageKnown"], true);
         assert_eq!(final_budget["priceKnown"], true);
+
+        // 3) R43 F2 + F13: zero-token SSE usage on a successful 200 response stays "success" and cleans per-request meta
+        let zero_host: ModelHttpHost = Arc::new(|_, req, _, admit| {
+            Box::pin(async move {
+                assert_eq!(req["url"].as_str(), Some("https://relay.example/v1/chat/completions"));
+                admit()?;
+                Ok(ModelHttpResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                    body: Arc::new(Body(Mutex::new(VecDeque::from([
+                        b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\ndata: [DONE]\n\n".to_vec(),
+                    ])))),
+                })
+            })
+        });
+        let zero_ctrl = ModelHttpController::new(
+            gateway.clone(),
+            permit.clone(),
+            json!({
+                "id":"zero-usage-relay",
+                "baseUrl":"https://relay.example/v1",
+                "protocol":"chat-completions",
+                "apiKey":"SECRET"
+            }),
+            json!({"id":"zero-usage-relay","slot":"own-slot"}),
+            zero_host,
+            CancellationToken::new(),
+        );
+        let tok2 = CancellationToken::new();
+        let zero_req = json!({
+            "requestId":"model-zero1",
+            "method":"POST",
+            "url":"https://relay.example/v1/chat/completions",
+            "headers":[["content-type","application/json"]],
+            "body":STANDARD.encode(b"{\"messages\":[]}")
+        });
+        assert_eq!(zero_ctrl.invoke("start", &zero_req, tok2.clone()).await.unwrap()["status"], 200);
+        zero_ctrl.invoke("read", &json!({"requestId":"model-zero1"}), tok2.clone()).await.unwrap();
+        zero_ctrl.invoke("read", &json!({"requestId":"model-zero1"}), tok2.clone()).await.unwrap();
+        zero_ctrl
+            .invoke(
+                "usage",
+                &json!({"requestId":"model-zero1","status":"success","accepted":true,"usage":{"input":0,"output":0,"totalTokens":0}}),
+                tok2,
+            )
+            .await
+            .unwrap();
+        let recorded_status: String = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM pi_model_requests WHERE request_id='model-zero1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded_status, "success", "0-token successful model call must stay success (R43 F2)");
+        assert!(
+            zero_ctrl.0.meta.lock().unwrap().is_empty(),
+            "per-request meta entry must be evicted after usage settles (R43 F13)"
+        );
     }
 }

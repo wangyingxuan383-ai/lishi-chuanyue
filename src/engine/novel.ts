@@ -438,7 +438,7 @@ function buildAppendixSection(
       const text = gist
         ? `${heading}${when ? `（${when}）` : ""}：${gist}`
         : `${heading}${when ? `（${when}）` : ""}。`;
-      paragraphs.push({ kind: "prose", text: ensureSentence(text), nodeId: c.firstNodeId });
+      paragraphs.push({ kind: "prose", text: ensureSentence(text), nodeId: null });
     }
   } else if (chapterSections.length > 0) {
     for (const sec of chapterSections) {
@@ -448,7 +448,7 @@ function buildAppendixSection(
       paragraphs.push({
         kind: "prose",
         text: ensureSentence(`${sec.title}${detail ? `：记${detail}前后诸事` : ""}`),
-        nodeId: sec.firstNodeId ?? null,
+        nodeId: null,
       });
     }
   }

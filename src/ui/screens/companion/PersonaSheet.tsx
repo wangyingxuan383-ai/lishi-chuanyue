@@ -40,6 +40,8 @@ interface PersonaFormState {
   sourceWorldId?: string | null;
   sourcePersonId?: string | null;
   sourceHeadId?: string | null;
+  /** Editing in place carries these through untouched, so a save keeps the source story's route and the order (R43 E7). */
+  kept?: { metadata?: Record<string, unknown>; boundLineId?: string | null; sortOrder?: number };
 }
 
 const ROLE_LABELS: Record<CompanionPersona["roleKind"], string> = {
@@ -86,6 +88,7 @@ function toForm(p: CompanionPersona, asCopy = false): PersonaFormState {
     sourceWorldId: asCopy ? null : p.sourceWorldId,
     sourcePersonId: asCopy ? null : p.sourcePersonId,
     sourceHeadId: asCopy ? null : p.sourceHeadId,
+    kept: asCopy ? undefined : { metadata: p.metadata, boundLineId: extractNpcLineId(p), sortOrder: p.sortOrder },
   };
 }
 
@@ -299,6 +302,9 @@ export function PersonaSheet({
         sourceWorldId: form.sourceWorldId ?? null,
         sourcePersonId: form.sourcePersonId ?? null,
         sourceHeadId: form.sourceHeadId ?? null,
+        ...(form.kept?.metadata ? { metadata: form.kept.metadata } : {}),
+        ...(form.kept?.boundLineId ? { boundLineId: form.kept.boundLineId } : {}),
+        ...(typeof form.kept?.sortOrder === "number" ? { sortOrder: form.kept.sortOrder } : {}),
         builtin: false,
       });
       const updated = await listPersonas(game);

@@ -333,6 +333,7 @@ async fn carried_notes_queued_director_note_clock_taboos_upkeep_and_final_choice
         .unwrap();
     }
     let mut plan = f.plan(2);
+    plan.messages = vec![json!({"role":"system","content":"沿用原叙事规则（给出剧情走向选项）"})];
     plan.meta["autoplayPilot"] = "temporary-ai".into();
     plan.meta["autoplayPauseMs"] = 10.into();
     plan.meta["upkeepEvery"] = 2.into();
@@ -399,4 +400,32 @@ async fn carried_notes_queued_director_note_clock_taboos_upkeep_and_final_choice
     let step2_plan = f.engine.store.plan("auto:step:2").unwrap();
     let upkeep_str = step2_plan.meta["upkeepMessages"].to_string();
     assert!(upkeep_str.contains("【设定集里已有的卡片】") && upkeep_str.contains("玩家写的，不要改"), "{upkeep_str}");
+}
+
+#[tokio::test]
+async fn ai_piloted_world_with_temporary_ai_flag_keeps_spectator_choices_on_final_step() {
+    let f = Fixture::new(false);
+    let mut plan = f.plan(2);
+    plan.messages = vec![json!({"role":"system","content":"沿用原叙事规则（给出剧情走向选项）"})];
+    plan.meta["autoplayPilot"] = "temporary-ai".into();
+    plan.settings = json!({"pilot":"ai","choiceCount":3,"difficulty":"标准"});
+    f.engine
+        .store
+        .lock()
+        .unwrap()
+        .execute("UPDATE worlds SET settings_json=? WHERE id='w'", [plan.settings.to_string()])
+        .unwrap();
+    f.engine.start(plan).unwrap();
+    let saved = f.settled().await;
+    assert_eq!(saved.status, "committed", "{:?}", saved.error);
+    let requests = f.model.requests.lock().unwrap().clone();
+    let turn_reqs: Vec<String> = requests
+        .iter()
+        .map(|r| r.to_string())
+        .filter(|s| !s.contains("提取本回合记录") && !s.contains("你是资料员"))
+        .collect();
+    assert_eq!(turn_reqs.len(), 2);
+    let req2 = &turn_reqs[1];
+    assert!(!req2.contains("建议行动"), "AI-piloted world must not switch final step to player protagonist choices: {req2}");
+    assert!(req2.contains("剧情走向") || req2.contains("choices"), "{req2}");
 }

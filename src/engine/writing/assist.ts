@@ -507,6 +507,9 @@ export function playerRevisionRules(settings: WorldSettings, state: WorldState, 
 记录字段：\n${recordFields(settings, state)}\n${opening ? openingExtra(settings) : ""}`;
 }
 
+/** Record lists whose entries carry `op` as a change to the story (“某人离开”, “删一条大事”), not as
+ * “drop this entry from the record”; only `remove: true` deletes a mistaken entry there (R43 A7). */
+const OP_LIST_KEYS = ["status", "goals", "people", "timeline", "cards", "places"];
 const WHOLE_STORY_KEYS = ["protagonist", "source", "executionMode", "facts", "settings", "rules", "sourceSet", "executionSet", "setStats", "scriptSet", "challengeSet"];
 /** The turn's record with only the patched fields changed: arrays by id or name, objects merged (as 按原著纠错 does). */
 export function mergeRecordPatch(original: TurnRecord | null, patch: unknown): TurnRecord {
@@ -520,7 +523,7 @@ export function mergeRecordPatch(original: TurnRecord | null, patch: unknown): T
       for (const change of value) {
         if (!change || typeof change !== "object" || Array.isArray(change)) continue;
         const entry = change as Record<string, unknown>;
-        const isRemove = entry.remove === true || (key !== "status" && entry.op === "remove");
+        const isRemove = entry.remove === true || (!OP_LIST_KEYS.includes(key) && entry.op === "remove");
         const lookupId = entry.oldName ?? entry.id ?? entry.name;
         const at = lookupId === undefined ? -1 : list.findIndex((v) => (v?.id ?? v?.name) === lookupId);
         if (isRemove) {
