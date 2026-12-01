@@ -11,7 +11,7 @@ import { checkChallenge, checkScript } from "./modes";
 import { bookStatements, chunksOf, getBook } from "./sources/library";
 import { validBinding, type SourceBook, type AnalysisJob, type BookSection } from "./sources/types";
 import { sourceAnalysisResult, structuredSourceAnalysis } from "./sources/facts";
-import { listNotes, listStoryNotes, type CanonNote } from "./sources/notes";
+import { listNotes, listStoryNotes, type CanonNote, type NoteOutline } from "./sources/notes";
 
 export const ARCHIVE_FORMAT = "lishi-world";
 // v7 preserves formal provenance and readable Pi history. Imported
@@ -21,15 +21,37 @@ export const ARCHIVE_FORMAT = "lishi-world";
 // Old readers reject newer versions rather than silently losing their meaning.
 export const ARCHIVE_VERSION = 8;
 
-/** Strips path separators, Windows/Android illegal characters, control characters and reserved device names. */
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])$/i;
+
+function truncateCodePointsSafe(input: string, maxCodePoints: number): string {
+  let count = 0;
+  let out = "";
+  for (const ch of input) {
+    const cp = ch.codePointAt(0)!;
+    if (cp >= 0xd800 && cp <= 0xdfff) continue;
+    if (count >= maxCodePoints) break;
+    out += ch;
+    count++;
+  }
+  return out;
+}
+
+/** Strips path separators, Windows/Android illegal characters, control characters, lone surrogates and reserved device stems. */
 export function sanitizeArchiveFileTitle(title: string): string {
-  const cleaned = String(title ?? "")
-    .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]+/g, "·")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/^[.\s]+|[.\s]+$/g, "");
+  const cleaned = truncateCodePointsSafe(
+    String(title ?? "")
+      .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]+/g, "·")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^[.\s]+|[.\s]+$/g, ""),
+    120,
+  ).replace(/^[.\s]+|[.\s]+$/g, "");
   const base = cleaned || "世界存档";
-  return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(base) ? `_${base}` : base.slice(0, 120);
+  const firstStem = base.split(".")[0]?.trim() ?? "";
+  if (WINDOWS_RESERVED_DEVICE_RE.test(firstStem)) {
+    return truncateCodePointsSafe(`_${base}`, 120).replace(/[.\s]+$/g, "") || "_世界存档";
+  }
+  return base;
 }
 
 /** Export cancellation stays distinct from preparation/selection/write errors. */
@@ -91,6 +113,11 @@ function validNoteBody(note: any, section: (n: unknown) => boolean): boolean {
     || (note.previousContent != null && typeof note.previousContent !== "string")
     || typeof note.createdAt!=="string" || typeof note.updatedAt!=="string" || !Array.isArray(note.refs) || !note.refs.every(section)) return false;
   const scope=note.scope, progress=note.progress;
+  const validOutlines = (value: unknown): boolean => value === undefined || Array.isArray(value)
+    && value.every((o) => !!o && typeof o === "object"
+      && Number.isSafeInteger(o.batch) && o.batch >= 0
+      && section(o.from) && section(o.to) && o.from <= o.to
+      && typeof o.text === "string" && (o.toNode === undefined || typeof o.toNode === "string"));
   if (!progress || !Array.isArray(progress.parts)) return false;
   const gaps: unknown = progress.gaps ?? [];
   if (!Array.isArray(gaps) || gaps.some(gap => !gap || !Number.isSafeInteger(gap.batch) || gap.batch < 0
@@ -108,7 +135,10 @@ function validNoteBody(note: any, section: (n: unknown) => boolean): boolean {
     && (progress.materialKeys === undefined || Array.isArray(progress.materialKeys)
       && progress.materialKeys.every((key: unknown) => typeof key === "string" && /^\d+:\d+$/.test(key)))
     && (progress.merges === undefined || Array.isArray(progress.merges)
-      && progress.merges.every((level: unknown) => Array.isArray(level) && level.every((part: unknown) => typeof part === "string")));
+      && progress.merges.every((level: unknown) => Array.isArray(level) && level.every((part: unknown) => typeof part === "string")))
+    && validOutlines(progress.outlines)
+    && validOutlines(scope.previous?.outlines)
+    && validOutlines(progress.update?.baseOutlines);
 }
 
 export interface PiReadableArchive {
@@ -711,6 +741,9 @@ function remap(a: WorldArchive): WorldArchive {
     return ids.get(old as string)!;
   };
   const worldId = id(a.world.id);
+  const mapOutlines = (outlines: NoteOutline[] | undefined) => outlines?.map((o) => ({
+    ...o, ...(o.toNode ? { toNode: id(o.toNode)! } : {}),
+  }));
   const mapState = (state: any) => ({ ...state, ...(Array.isArray(state.facts) ? { facts: state.facts.map((f: any) => ({ ...f, id: id(f.id), ...(f.nodeId ? { nodeId: id(f.nodeId) } : {}), ...(f.supersedes ? { supersedes: f.supersedes.map(id) } : {}) })) } : {}) });
   const mapMeta = (text: Json) => {
     const meta = JSON.parse(String(text));
@@ -721,9 +754,28 @@ function remap(a: WorldArchive): WorldArchive {
     return JSON.stringify(meta);
   };
   const sourceIds=(value:any):any=>Array.isArray(value)?value.map(sourceIds):value&&typeof value==="object"?Object.fromEntries(Object.entries(value).map(([key,v])=>[key,["nodeId","lineId","taskId","sessionId"].includes(key)&&typeof v==="string"?id(v):key==="playerReferenceId"&&typeof v==="string"&&v.includes(":")?`${id(v.slice(0,v.lastIndexOf(":")))}${v.slice(v.lastIndexOf(":"))}`:sourceIds(v)])):value;
+  const remapWorldSettings = (text: Json) => {
+    if (typeof text !== "string") return text;
+    const settings = parseJson(text);
+    if (isObject(settings.epilogue)) {
+      settings.epilogue = {
+        ...settings.epilogue,
+        ...(typeof settings.epilogue.headId === "string" ? { headId: id(settings.epilogue.headId) } : {}),
+        ...(typeof settings.epilogue.lineId === "string" ? { lineId: id(settings.epilogue.lineId) } : {}),
+      };
+      return JSON.stringify(settings);
+    }
+    return text;
+  };
   return {
     ...a,
-    world: { ...a.world, id: worldId, current_line_id: id(a.world.current_line_id), title: `${a.world.title as string}（导入）` },
+    world: {
+      ...a.world,
+      id: worldId,
+      current_line_id: id(a.world.current_line_id),
+      title: `${a.world.title as string}（导入）`,
+      ...(a.world.settings_json != null ? { settings_json: remapWorldSettings(a.world.settings_json) } : {}),
+    },
     nodes: a.nodes.map((n) => {
       const record = parseJson(n.record_json);
       if (record.continuity) record.continuity = remapContinuity(record.continuity, old => id(old)!);
@@ -736,11 +788,18 @@ function remap(a: WorldArchive): WorldArchive {
     ...(a.storyNotes ? { storyNotes: a.storyNotes.map((note) => ({
       ...note,
       scope: { ...note.scope, ...(note.scope.toNode ? { toNode: id(note.scope.toNode)! } : {}),
-        ...(note.scope.previous?.toNode ? { previous: { ...note.scope.previous, toNode: id(note.scope.previous.toNode)! } } : {}) },
+        ...(note.scope.previous ? { previous: { ...note.scope.previous,
+          ...(note.scope.previous.toNode ? { toNode: id(note.scope.previous.toNode)! } : {}),
+          ...(note.scope.previous.outlines ? { outlines: mapOutlines(note.scope.previous.outlines) } : {}),
+        } } : {}) },
       progress: {
         ...note.progress,
+        ...(note.progress.outlines ? { outlines: mapOutlines(note.progress.outlines) } : {}),
         ...(note.progress.routeNode ? { routeNode: id(note.progress.routeNode)! } : {}),
-        ...(note.progress.update?.baseToNode ? { update: { ...note.progress.update, baseToNode: id(note.progress.update.baseToNode)! } } : {}),
+        ...(note.progress.update ? { update: { ...note.progress.update,
+          ...(note.progress.update.baseToNode ? { baseToNode: id(note.progress.update.baseToNode)! } : {}),
+          ...(note.progress.update.baseOutlines ? { baseOutlines: mapOutlines(note.progress.update.baseOutlines) } : {}),
+        } } : {}),
       },
     })) } : {}),
     ...(a.pi ? {pi:{...a.pi,sessions:a.pi.sessions.map(item=>({...item,id:id(item.id)!,worldId:worldId!,lineId:id(item.lineId)!})),tasks:a.pi.tasks.map(item=>({...item,id:id(item.id)!,sessionId:id(item.sessionId)!,...(item.lineId ? {lineId:id(item.lineId)!} : {}),history:sourceIds(item.history)}))}} : {}),

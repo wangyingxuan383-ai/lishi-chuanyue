@@ -451,7 +451,7 @@ impl Engine {
     fn finish_autoplay(&self, shared: &Shared, reason: &str) -> Result<()> {
         self.checkpoint(shared)?;
         let mut c = shared.lock().map_err(|_| Error::Cancelled)?;
-        let mut result = json!({"steps":c.draft["steps"].as_u64().unwrap_or(0),"reason":reason,"nodeId":c.draft["lastNodeId"]});
+        let mut result = json!({"steps":c.draft["steps"].as_u64().unwrap_or(0),"reason":reason,"nodeId":c.draft["lastNodeId"],"headId":c.plan.head_id,"lineId":c.plan.line_id});
         let mut db = self.store.lock()?;
         let tx = db.transaction()?;
         let mut route = c.plan.clone();
@@ -626,6 +626,56 @@ fn clip_note_content(content: &str, cap: usize) -> String {
     out
 }
 
+fn clip_story_note_content(content: &str, cap: usize) -> String {
+    if content.chars().count() <= cap {
+        return content.to_owned();
+    }
+    let lines: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let has_notice = lines[0].starts_with("【部分札记】");
+    let mut chosen: Vec<(usize, String)> = Vec::new();
+    let mut used = 0usize;
+    if has_notice {
+        let len = lines[0].chars().count();
+        if len < cap {
+            chosen.push((0, lines[0].to_owned()));
+            used += len;
+        }
+    }
+    let start_idx = usize::from(has_notice);
+    for idx in (start_idx..lines.len()).rev() {
+        let line = lines[idx];
+        let len = line.chars().count();
+        let sep = if chosen.is_empty() { 0 } else { 1 };
+        if used + sep + len <= cap {
+            chosen.push((idx, line.to_owned()));
+            used += sep + len;
+        } else if chosen.len() == usize::from(has_notice && !chosen.is_empty()) {
+            let avail = cap.saturating_sub(used + sep);
+            if avail > 0 {
+                let total_chars = line.chars().count();
+                let tail: String = line.chars().skip(total_chars.saturating_sub(avail)).collect();
+                chosen.push((idx, tail));
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    chosen.sort_by_key(|(idx, _)| *idx);
+    chosen
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Refresh active story & book canon notes per autoplay step instead of keeping
 /// step-0's frozen snapshot (R31-P4).
 fn dynamic_canon_notes(store: &Store, plan: &RunPlan, history: &[Value], director_note: &str) -> Result<Vec<Value>> {
@@ -648,7 +698,8 @@ fn dynamic_canon_notes(store: &Store, plan: &RunPlan, history: &[Value], directo
     let mut stmt = db.prepare(
         "SELECT kind, title, scope_json, content, progress_json, origin_world_id, origin_title
          FROM story_notes
-         WHERE world_id=? AND active=1 AND status='done' AND TRIM(content)<>''
+         WHERE world_id=? AND active=1 AND status='done'
+           AND (TRIM(content)<>'' OR (json_valid(progress_json) AND COALESCE(json_array_length(progress_json,'$.outlines'),0)>0))
          ORDER BY updated_at DESC",
     )?;
     let story_rows = stmt
@@ -669,9 +720,11 @@ fn dynamic_canon_notes(store: &Store, plan: &RunPlan, history: &[Value], directo
         let scope: Value = serde_json::from_str(&scope_raw).unwrap_or_default();
         let progress: Value = serde_json::from_str(&progress_raw).unwrap_or_default();
         let carried = origin_world_id.is_some();
-        let route_anchor = scope["toNode"].as_str().or_else(|| progress["routeNode"].as_str());
+        let route_anchor = progress["routeNode"].as_str().or_else(|| scope["toNode"].as_str());
+        let outline_anchors: Vec<&str> = progress["outlines"].as_array().into_iter().flatten()
+            .filter_map(|outline| outline["toNode"].as_str()).filter(|id| !id.is_empty()).collect();
         if !carried {
-            if let Some(anchor) = route_anchor {
+            if route_anchor.is_some() || !outline_anchors.is_empty() {
                 let ids = route_ids.get_or_insert_with(|| {
                     let mut set = std::collections::HashSet::new();
                     if let Ok(mut q) = db.prepare(
@@ -690,34 +743,70 @@ fn dynamic_canon_notes(store: &Store, plan: &RunPlan, history: &[Value], directo
                     }
                     set
                 });
-                if !ids.contains(anchor) {
+                if route_anchor.is_some_and(|anchor| !ids.contains(anchor)) || outline_anchors.iter().any(|anchor| !ids.contains(*anchor)) {
                     continue;
                 }
             }
+        }
+        let (merged_content, outlines, prio_order) =
+            crate::runtime_sources::merge_story_trailing_outlines(
+                &content,
+                &scope,
+                &progress,
+                None,
+                None,
+                carried,
+                route_ids.as_ref(),
+            );
+        if merged_content.trim().is_empty() {
+            continue;
         }
         let brief_title = if let Some(origin) = origin_title.as_deref().filter(|s| !s.is_empty()) {
             format!("{title}（前作《{origin}》）")
         } else {
             title.clone()
         };
-        let prio = if kind == "plot" && !carried {
+        let prio = if matches!(kind.as_str(), "plot" | "story") && !carried {
             Some(0)
         } else if matches!(kind.as_str(), "person" | "setting") && note_named(&scope, &recent) {
             Some(if carried { 4 } else { 2 })
         } else if kind == "question" && note_asked(&scope, &title, &recent) {
             Some(if carried { 4 } else { 2 })
-        } else if carried && matches!(kind.as_str(), "plot" | "timeline") {
+        } else if carried && matches!(kind.as_str(), "plot" | "story" | "timeline") {
             Some(5)
         } else {
             None
         };
         if let Some(p) = prio {
-            ranked.push((p, json!({
+            let clipped_content = clip_story_note_content(&merged_content, 2400);
+            let mut note_json = json!({
                 "title": brief_title,
                 "kind": kind,
-                "content": clip_note_content(&content, 2400),
+                "content": clipped_content,
                 "source": "story",
-            })));
+                "outlines": outlines,
+            });
+            if clipped_content == merged_content {
+                if let Some(po) = prio_order {
+                    note_json["priorityOrder"] = json!(po);
+                }
+            } else if prio_order.is_some() {
+                let clipped_lines: Vec<&str> = clipped_content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let has_notice = clipped_lines
+                    .first()
+                    .is_some_and(|l| l.starts_with("【部分札记】"));
+                let mut po: Vec<usize> = Vec::with_capacity(clipped_lines.len());
+                if has_notice {
+                    po.push(0);
+                }
+                po.extend((usize::from(has_notice)..clipped_lines.len()).rev());
+                note_json["priorityOrder"] = json!(po);
+            }
+            ranked.push((p, note_json));
         }
     }
     // 2. Bound book's canon_notes within allowed reading scope.
@@ -988,7 +1077,7 @@ fn prepare_messages(
             "search_original",
             &json!({"query": search_query}),
         )?;
-        reference=json!({"bookId":original["bookId"],"title":original["title"],"binding":plan.state["source"],"status":original["status"],"passages":original["excerpts"].as_array().cloned().unwrap_or_default()});
+        reference=json!({"bookId":original["bookId"],"title":original["title"],"binding":plan.reading_source(),"status":original["status"],"passages":original["excerpts"].as_array().cloned().unwrap_or_default()});
     }
     let saved=&plan.meta["writingContext"];
     let mut template=if saved["template"].is_object(){saved["template"].clone()}else{
@@ -1026,11 +1115,16 @@ fn prepare_messages(
     // 相关旧事 numbers passages from the opening; history holds the last 200.
     let total: i64 = store.lock()?.query_row("WITH RECURSIVE path AS (SELECT id,parent_id,kind FROM nodes WHERE id=? UNION ALL SELECT n.id,n.parent_id,n.kind FROM nodes n JOIN path p ON n.id=p.parent_id) SELECT COUNT(*) FROM path WHERE kind<>'edit'", [&plan.head_id], |r| r.get(0))?;
     let offset = (total as usize).saturating_sub(history.iter().filter(|n| n["kind"] != "edit").count());
-    let refreshed_notes = dynamic_canon_notes(store, plan, history, note_str).unwrap_or_default();
-    let canon_notes = if !refreshed_notes.is_empty() {
-        Value::Array(refreshed_notes)
-    } else {
-        saved["canonNotes"].clone()
+    let saved_pins = saved["pins"].clone();
+    let canon_notes = match dynamic_canon_notes(store, plan, history, note_str) {
+        Ok(notes) => {
+            let arr = Value::Array(notes);
+            if plan.meta["writingContext"].is_object() {
+                plan.meta["writingContext"]["canonNotes"] = arr.clone();
+            }
+            arr
+        }
+        Err(_) => plan.meta["writingContext"]["canonNotes"].clone(),
     };
     let step_depth = crate::writing_context::normalize_depth(
         plan.meta["depth"]
@@ -1038,7 +1132,7 @@ fn prepare_messages(
             .filter(|s| matches!(*s, "fast" | "standard" | "deep"))
             .or_else(|| plan.settings["depth"].as_str()),
     );
-    let input=json!({"state":plan.state,"settings":plan.settings,"depth":step_depth,"era":era,"template":template,"history":history,"historyOffset":offset,"budgetChars":cap,"reference":reference,"mode":"continue","text":"","directorNote":note_str,"pins":saved["pins"],"chapters":chapters,"canonNotes":canon_notes});
+    let input=json!({"state":plan.state,"settings":plan.settings,"depth":step_depth,"era":era,"template":template,"history":history,"historyOffset":offset,"budgetChars":cap,"reference":reference,"mode":"continue","text":"","directorNote":note_str,"pins":saved_pins,"chapters":chapters,"canonNotes":canon_notes});
     let mut input=input;
     let fact_ids = plan.state["facts"].as_array().into_iter().flatten()
         .filter(|fact| fact["origin"] == "ai").filter_map(|fact| fact["nodeId"].as_str()).collect::<Vec<_>>();
@@ -1051,6 +1145,9 @@ fn prepare_messages(
     }
     input["continuity"]=crate::continuity::project(&*store.lock()?,&plan.world_id,plan.base_id.as_deref().unwrap_or(&plan.head_id)).unwrap_or_else(|_|json!({"unavailable":true}));
     let context=crate::writing_context::build(&input)?;
+    for key in ["contextReport", "pinnedCards", "cardsUsed", "notesUsed"] {
+        plan.meta[key] = context[key].clone();
+    }
     plan.messages=context["messages"].as_array().cloned().unwrap_or_default();
     plan.reference=context.get("reference").filter(|v|v.is_object()).cloned();
     plan.meta["contextUsage"]=json!({"chars":context["chars"],"budgetChars":cap,"layers":context["layers"],"version":context["contextVersion"]});
@@ -1210,6 +1307,12 @@ mod tests {
         assert!(titles.contains(&"李白札记"), "got {titles:?}");
         assert!(!titles.contains(&"支线笔记"), "off-route note leaked: {titles:?}");
         assert!(!titles.contains(&"后期剧透"), "spoiler note leaked: {titles:?}");
+        store.lock().unwrap().execute(
+            "UPDATE story_notes SET progress_json=? WHERE id='sn-plot'",
+            [json!({"outlines":[{"batch":0,"from":2,"to":2,"text":"支线细纲","toNode":"off"}]}).to_string()],
+        ).unwrap();
+        let notes = dynamic_canon_notes(&store, &plan, &history, "").unwrap();
+        assert!(!notes.iter().any(|n| n["title"] == "本局主线"), "off-route pending outline must not enter autoplay: {notes:?}");
     }
 
     #[test]

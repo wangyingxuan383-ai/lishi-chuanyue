@@ -74,7 +74,7 @@ function SpendCard({ spend, config }: { spend: MonthSpend; config: BudgetConfig 
 
 export function MonthlyBudgetSettings() {
   const { game, toast } = useApp();
-  const [fields, setFields] = useState({ limit: "", input: "", output: "" });
+  const [fields, setFields] = useState({ limit: "", input: "", output: "", cachedInput: "" });
   const [saved, setSaved] = useState<BudgetConfig | null>(null);
   const [spend, setSpend] = useState<MonthSpend | null>(null);
   const [error, setError] = useState("");
@@ -88,11 +88,16 @@ export function MonthlyBudgetSettings() {
       if (!live) return;
       setSaved(config);
       setSpend(result);
-      setFields({ limit: text(config.limit), input: text(config.input), output: text(config.output) });
+      setFields({ limit: text(config.limit), input: text(config.input), output: text(config.output), cachedInput: text(config.cachedInput ?? null) });
     })().catch(() => { if (live) setError("没能读取本月用量，请返回后重试。"); });
     return () => { live = false; };
   }, [game]);
-  const dirty = !!saved && (fields.limit !== text(saved.limit) || fields.input !== text(saved.input) || fields.output !== text(saved.output));
+  const dirty = !!saved && (
+    fields.limit !== text(saved.limit)
+    || fields.input !== text(saved.input)
+    || fields.output !== text(saved.output)
+    || fields.cachedInput !== text(saved.cachedInput ?? null)
+  );
   const field = (key: keyof typeof fields) => ({
     value: fields[key],
     inputMode: "decimal" as const,
@@ -104,7 +109,13 @@ export function MonthlyBudgetSettings() {
       return;
     }
     const value = (v: string) => (v.trim() === "" ? null : Number(v));
-    const config: BudgetConfig = { limit: value(fields.limit), input: value(fields.input), output: value(fields.output) };
+    const cachedInput = value(fields.cachedInput);
+    const config: BudgetConfig = {
+      limit: value(fields.limit),
+      input: value(fields.input),
+      output: value(fields.output),
+      ...(cachedInput !== null ? { cachedInput } : {}),
+    };
     const limitChanged = saved !== null && config.limit !== saved.limit;
     setSaving(true);
     setError("");
@@ -137,6 +148,9 @@ export function MonthlyBudgetSettings() {
             <span className="field-line"><input aria-label="输出单价（元／百万 token）" placeholder="未知" {...field("output")} /><span className="field-suffix">元</span></span>
           </label>
         </div>
+        <label className="grow">缓存命中输入（选填，留空按输入单价四分之一折算）
+          <span className="field-line"><input aria-label="缓存输入单价（元／百万 token）" placeholder="自动折算" {...field("cachedInput")} /><span className="field-suffix">元</span></span>
+        </label>
       </div>
       {error && <p role="alert" className="notice">{error}</p>}
       <button className="primary" disabled={!saved || saving || !dirty} onClick={() => void save()}>{saving ? "正在保存…" : "保存"}</button>

@@ -32,7 +32,7 @@ try {
   await page.waitForFunction(() => !!window.__lishi?.game, null, { timeout: 180000 });
   if (!await page.evaluate(() => !!window.__lishi.game.llm)) {
     const service = page.getByRole("button", { name: /^服务商：/ });
-    const begin = page.getByRole("button", { name: /^开始穿越/ });
+    const begin = page.getByRole("button", { name: /开始(?:第一场)?穿越/ });
     await service.or(begin).first().waitFor({ timeout: 120000 });
     if (!await service.isVisible()) await begin.click();
     await connectFake(page, { port });

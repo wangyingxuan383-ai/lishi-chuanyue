@@ -247,6 +247,7 @@ export function CanonNotesSheet({
       {view.name === "note" && current && <NoteDetail key={current.id} worldId={worldId} note={current} running={game.canonNoteRunning(current.id)} position={story ? 0 : position}
         offRoute={!!route && noteOffRoute(current, route)}
         onRestart={async () => {
+          if (current.originWorldId) return;
           const next = restartOnRoute(current, lastTurn);
           await preflightNoteUpdate(game.repo, next, !!game.llm);
           await saveNote(game.repo, next, true);
@@ -298,7 +299,7 @@ export function CanonNotesSheet({
 /** 札记预备 (D178, D194) and stale 本局札记: one quiet line on the row. */
 function NoteHint({ note, position, last, offRoute, hasNextCover = false }: { note: CanonNote; position: number; last: number; offRoute: boolean; hasNextCover?: boolean }) {
   if (offRoute) return <small className="note-hint">整理的是另一条路线，写作暂不使用</small>;
-  if (note.scope.staleFrom !== undefined) return <small className="note-hint">{turnLabel(note.scope.staleFrom)}之后的正文改过，札记可能过时</small>;
+  if (!note.originWorldId && note.scope.staleFrom !== undefined) return <small className="note-hint">{turnLabel(note.scope.staleFrom)}之后的正文改过，札记可能过时</small>;
   if (last < 0) return null;
   if (!hasNextCover && noteNearEnd(note, position, last)) {
     const span = (note.scope.to ?? 0) - (note.scope.from ?? 0) + 1;
@@ -516,6 +517,7 @@ function NoteDetail({ note, running, last, position, offRoute, onRestart, onBack
   const [newTitle, setNewTitle] = useState<string | null>(null);
   const [syncTitle, setSyncTitle] = useState(true);
   const [saving, setSaving] = useState(false);
+  const busyActionRef = useRef(false);
   const [manual, setManual] = useState<{ batch: number; also: number[]; text: string } | null>(null);
   const [since, setSince] = useState<string | null>(null);
   const [usageTick, setUsageTick] = useState(0);
@@ -559,11 +561,25 @@ function NoteDetail({ note, running, last, position, offRoute, onRestart, onBack
       ? { from: covered + 1, to: Math.min(last, covered + RECOMMENDED_NOTE_SPAN) }
       : null;
   const where = (n: number) => (story ? turnLabel(n) : `第 ${n + 1} 节`);
-  const saveChange = async (save: () => Promise<void>, message: string) => {
+  const runGuardedAction = async (work: () => Promise<void>, fallbackMsg?: string) => {
+    if (busyActionRef.current) return;
+    busyActionRef.current = true;
     setSaving(true);
-    try { await save(); toast(message); }
-    catch (error) { toast(error instanceof Error ? error.message : "没能保存修改"); }
-    finally { setSaving(false); }
+    try {
+      await work();
+    } catch (error) {
+      if (fallbackMsg) toast(error instanceof Error ? error.message : fallbackMsg);
+      else throw error;
+    } finally {
+      busyActionRef.current = false;
+      setSaving(false);
+    }
+  };
+  const saveChange = async (save: () => Promise<void>, message: string) => {
+    await runGuardedAction(async () => {
+      await save();
+      toast(message);
+    }, "没能保存修改");
   };
   return (
     <div className="stack">
@@ -612,13 +628,13 @@ function NoteDetail({ note, running, last, position, offRoute, onRestart, onBack
           }}>保存并合进札记</button>
         </div>
       </div>}
-      {!offRoute && note.scope.staleFrom !== undefined && note.status === "done" && !running && <div className="stack gap-2">
+      {!carried && !offRoute && note.scope.staleFrom !== undefined && note.status === "done" && !running && <div className="stack gap-2">
         <p className="muted m-0">{turnLabel(note.scope.staleFrom)}之后的正文改过，这份札记可能还写着改之前的事。写作时会提醒 AI 以正文为准。{note.scope.auto ? "自动的主线梗概会在章节摘要更新后自己重整。" : ""}</p>
-        <button onClick={() => void onRestart().catch((e) => toast(e instanceof Error ? e.message : "没能开始整理"))}>按现在的正文重新整理</button>
+        <button disabled={saving} onClick={() => void runGuardedAction(onRestart, "没能开始整理")}>按现在的正文重新整理</button>
       </div>}
-      {offRoute && !running && <div className="stack gap-2">
+      {!carried && offRoute && !running && <div className="stack gap-2">
         <p className="muted m-0">这份札记整理的是另一条路线上的故事（你后来回到前面或换了路线），写作时暂不使用，免得把没发生的事当成前情。</p>
-        <button onClick={() => void onRestart().catch((e) => toast(e instanceof Error ? e.message : "没能开始整理"))}>按现在的路线重新整理</button>
+        <button disabled={saving} onClick={() => void runGuardedAction(onRestart, "没能开始整理")}>按现在的路线重新整理</button>
       </div>}
       {updatable && <div className="stack gap-2">
         {preferNextVolume && onCreateNextVolume && (
@@ -637,7 +653,7 @@ function NoteDetail({ note, running, last, position, offRoute, onRestart, onBack
           </div>
         )}
         {story
-          ? <button onClick={() => void onUpdate(last, syncTitle).catch((e) => toast(e instanceof Error ? e.message : "没能开始更新"))}>更新到现在（{turnLabel(last)}）</button>
+          ? <button disabled={saving} onClick={() => void runGuardedAction(() => onUpdate(last, syncTitle), "没能开始更新")}>更新到现在（{turnLabel(last)}）</button>
           : <div className="row">
             <label className="grow">续整理到第<input type="text" inputMode="numeric" pattern="[0-9]*" value={targetText}
               onChange={(e) => {
@@ -653,7 +669,7 @@ function NoteDetail({ note, running, last, position, offRoute, onRestart, onBack
                 setTarget(next);
                 setTargetText(String(next + 1));
               }} />节</label>
-            <button onClick={() => void onUpdate(target, syncTitle).catch((e) => toast(e instanceof Error ? e.message : "没能开始续整理"))}>续整理</button>
+            <button disabled={saving} onClick={() => void runGuardedAction(() => onUpdate(target, syncTitle), "没能开始续整理")}>续整理</button>
           </div>}
         <Switch
           label="同步更新札记标题"
@@ -670,9 +686,31 @@ function NoteDetail({ note, running, last, position, offRoute, onRestart, onBack
           <span className="muted grow">{text.length} 字</span>
           <button disabled={saving || text === note.content} onClick={() => void saveChange(() => onSave({ content: localNoteContent(text) }), "札记已保存")}>保存修改</button>
         </div>
+        {Boolean(note.progress.outlines?.length) && (
+          <details className="stack gap-2">
+            <summary className="muted">查看各批细纲（共 {note.progress.outlines!.length} 批）</summary>
+            <div className="stack gap-2">
+              {note.progress.outlines!.map((outline) => {
+                const rangeText = story
+                  ? outline.to > outline.from
+                    ? `${turnLabel(outline.from)}～${turnLabel(outline.to)}`
+                    : turnLabel(outline.from)
+                  : outline.to > outline.from
+                    ? `第 ${outline.from + 1}～${outline.to + 1} 节`
+                    : `第 ${outline.from + 1} 节`;
+                return (
+                  <div key={`${outline.batch}-${outline.from}-${outline.to}`} className="stack gap-1">
+                    <small className="muted">第 {outline.batch + 1} 批 · {rangeText}</small>
+                    <p className="note-text m-0">{outline.text}</p>
+                  </div>
+                );
+              })}
+            </div>
+          </details>
+        )}
       </>}
       {(Boolean(note.previousContent) || (note.status !== "done" && Boolean(note.progress.update?.base))) && !running && (
-        <button className="ghost" onClick={() => void onRestore()}>
+        <button className="ghost" disabled={saving} onClick={() => void runGuardedAction(onRestore, "没能恢复上一版")}>
           {note.status !== "done" && Boolean(note.progress.update?.base) ? "取消续整理，恢复原札记" : "恢复上一版"}
         </button>
       )}
@@ -681,7 +719,7 @@ function NoteDetail({ note, running, last, position, offRoute, onRestart, onBack
         <button className="ghost" onClick={onBack}>全部札记</button>
         <span className="grow" />
         {!running && <button className="ghost" disabled={saving} onClick={() => setNewTitle(note.title)}>改标题</button>}
-        <button className="ghost danger" disabled={saving} onClick={onDelete}>删除</button>
+        <button className="ghost danger" disabled={saving} onClick={() => void runGuardedAction(async () => { await onDelete(); }, "没能删除札记")}>删除</button>
       </div>
     </div>
   );

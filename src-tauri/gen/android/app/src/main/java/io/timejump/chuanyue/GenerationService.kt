@@ -224,6 +224,25 @@ class GenerationService : Service() {
         const val PREF_LOCKSCREEN = "lockscreen"
         const val PREF_SOUND = "sound"
 
+        @Volatile
+        private var legacyChannelsCleaned = false
+
+        private fun cleanLegacyChannelsOnce(manager: NotificationManager) {
+            if (legacyChannelsCleaned || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            legacyChannelsCleaned = true
+            for (old in LEGACY_CHANNELS) {
+                try { manager.deleteNotificationChannel(old) } catch (error: Exception) { warn("channel cleanup", error) }
+            }
+        }
+
+        data class NotificationStatusSnapshot(
+            val appEnabled: Boolean,
+            val soundWanted: Boolean,
+            val channelImportance: Int,
+            val canFloat: Boolean,
+            val audible: Boolean
+        )
+
         /** Ensures a specific channel (`story_done` / `story_failed` or quiet variant) exists and returns its id. */
         fun ensureChannel(context: Context, issue: Boolean, sound: Boolean): String {
             val id = when {
@@ -234,9 +253,7 @@ class GenerationService : Service() {
             }
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return id
             val manager = context.getSystemService(NotificationManager::class.java) ?: return id
-            for (old in LEGACY_CHANNELS) {
-                try { manager.deleteNotificationChannel(old) } catch (error: Exception) { warn("channel cleanup", error) }
-            }
+            cleanLegacyChannelsOnce(manager)
             if (manager.getNotificationChannel(id) == null) {
                 val name = if (issue) "没写完提醒" else "写好了提醒"
                 val channel = NotificationChannel(
@@ -305,41 +322,69 @@ class GenerationService : Service() {
             return builder
         }
 
-        /** Verifies IMPORTANCE_HIGH, non-empty sound URI, notifications enabled, and ringer mode not silent. */
-        fun reminderAudible(context: Context): Pair<Boolean, Boolean> {
+        /**
+         * Single-pass read-only status snapshot: inspects `areNotificationsEnabled` once and reads
+         * existing channels without creating unused noisy sound channels or repeating 24 legacy deletes (R43 H21).
+         */
+        fun statusSnapshot(context: Context): NotificationStatusSnapshot {
             val wanted = prefs(context).getBoolean(PREF_SOUND, true)
             val audio = context.getSystemService(AudioManager::class.java)
             val ringerNotSilent = audio == null || audio.ringerMode != AudioManager.RINGER_MODE_SILENT
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return wanted to (wanted && ringerNotSilent)
-            val manager = context.getSystemService(NotificationManager::class.java) ?: return wanted to (wanted && ringerNotSilent)
-            if (!manager.areNotificationsEnabled()) return wanted to false
-            if (!wanted) return false to false
-            val channelsOk = listOf(false, true).all { issue ->
-                val id = ensureChannel(context, issue = issue, sound = true)
-                val channel = manager.getNotificationChannel(id)
-                channel != null &&
-                    channel.importance >= NotificationManager.IMPORTANCE_HIGH &&
-                    channel.sound != null &&
-                    channel.sound.toString().isNotEmpty()
+            val manager = context.getSystemService(NotificationManager::class.java)
+            val appEnabled = manager?.areNotificationsEnabled() ?: true
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || manager == null) {
+                val importance = if (wanted) NotificationManager.IMPORTANCE_HIGH else NotificationManager.IMPORTANCE_LOW
+                return NotificationStatusSnapshot(
+                    appEnabled = appEnabled,
+                    soundWanted = wanted,
+                    channelImportance = importance,
+                    canFloat = appEnabled && wanted,
+                    audible = appEnabled && wanted && ringerNotSilent
+                )
             }
-            return wanted to (channelsOk && ringerNotSilent)
+            if (!wanted) {
+                val doneQuiet = manager.getNotificationChannel(DONE_QUIET_CHANNEL)
+                val issueQuiet = manager.getNotificationChannel(ISSUE_QUIET_CHANNEL)
+                val minImp = minOf(
+                    doneQuiet?.importance ?: NotificationManager.IMPORTANCE_LOW,
+                    issueQuiet?.importance ?: NotificationManager.IMPORTANCE_LOW
+                )
+                return NotificationStatusSnapshot(
+                    appEnabled = appEnabled,
+                    soundWanted = false,
+                    channelImportance = minImp,
+                    canFloat = false,
+                    audible = false
+                )
+            }
+            val doneCh = manager.getNotificationChannel(DONE_SOUND_CHANNEL)
+            val issueCh = manager.getNotificationChannel(ISSUE_SOUND_CHANNEL)
+            val doneImp = doneCh?.importance ?: NotificationManager.IMPORTANCE_HIGH
+            val issueImp = issueCh?.importance ?: NotificationManager.IMPORTANCE_HIGH
+            val minImportance = minOf(doneImp, issueImp)
+            val doneSoundOk = doneCh == null || (doneCh.sound != null && doneCh.sound.toString().isNotEmpty())
+            val issueSoundOk = issueCh == null || (issueCh.sound != null && issueCh.sound.toString().isNotEmpty())
+            val canFloat = appEnabled && minImportance >= NotificationManager.IMPORTANCE_HIGH
+            val audible = canFloat && doneSoundOk && issueSoundOk && ringerNotSilent
+            return NotificationStatusSnapshot(
+                appEnabled = appEnabled,
+                soundWanted = true,
+                channelImportance = minImportance,
+                canFloat = canFloat,
+                audible = audible
+            )
+        }
+
+        /** Verifies IMPORTANCE_HIGH, non-empty sound URI, notifications enabled, and ringer mode not silent. */
+        fun reminderAudible(context: Context): Pair<Boolean, Boolean> {
+            val snap = statusSnapshot(context)
+            return snap.soundWanted to snap.audible
         }
 
         /** Minimum importance across the active reminder channels (`story_done` and `story_failed`). */
         fun channelStatus(context: Context): Pair<Int, Boolean> {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-                return NotificationManager.IMPORTANCE_HIGH to true
-            }
-            val manager = context.getSystemService(NotificationManager::class.java)
-                ?: return NotificationManager.IMPORTANCE_HIGH to true
-            val enabled = manager.areNotificationsEnabled()
-            val importances = listOf(false, true).map { issue ->
-                val id = ensureChannel(context, issue = issue, sound = true)
-                manager.getNotificationChannel(id)?.importance ?: NotificationManager.IMPORTANCE_HIGH
-            }
-            val minImportance = importances.minOrNull() ?: NotificationManager.IMPORTANCE_HIGH
-            val canFloat = enabled && minImportance >= NotificationManager.IMPORTANCE_HIGH
-            return minImportance to canFloat
+            val snap = statusSnapshot(context)
+            return snap.channelImportance to snap.canFloat
         }
 
         /** Which reminder channel to open in settings: the degraded one when one is muted/demoted, otherwise `story_done`. */
@@ -421,9 +466,27 @@ class GenerationService : Service() {
         }
 
         /** Posts a group summary when 2+ completion/issue notifications are active so children keep their banner. */
-        private fun postSummaryIfNeeded(context: Context, manager: NotificationManager, channel: String) {
-            val activeCount = synchronized(lock) { shown.size }
-            if (activeCount < 2) return
+        private fun postSummaryIfNeeded(context: Context, manager: NotificationManager, channel: String, justPostedId: Int) {
+            val liveShadeIds = try {
+                manager.activeNotifications
+                    .filter { it.id != SUMMARY_NOTIFICATION_ID && it.notification.group == GROUP_STORIES }
+                    .map { it.id }
+                    .toSet()
+            } catch (_: Exception) {
+                null
+            }
+            val activeIds = synchronized(lock) {
+                if (liveShadeIds != null) {
+                    shown.retainAll(liveShadeIds + justPostedId)
+                }
+                shown.add(justPostedId)
+                shown.toSet()
+            }
+            if (activeIds.size < 2) {
+                manager.cancel(SUMMARY_NOTIFICATION_ID)
+                return
+            }
+            val storySlots = activeIds.map { id -> if (id >= 2000) (id - 2000) / 2 else id }.toSet().size
             val openApp = PendingIntent.getActivity(
                 context,
                 SUMMARY_NOTIFICATION_ID,
@@ -431,7 +494,7 @@ class GenerationService : Service() {
                     .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val summaryLine = "$activeCount 个故事有新进展，点开查看。"
+            val summaryLine = if (storySlots >= 2) "$storySlots 个故事有新进展，点开查看。" else "${activeIds.size} 条故事提醒，点开查看。"
             val showLockscreen = prefs(context).getBoolean(PREF_LOCKSCREEN, false)
             val summaryBuilder = NotificationCompat.Builder(context, channel)
                 .setSmallIcon(R.drawable.ic_stat_seal)
@@ -534,9 +597,15 @@ class GenerationService : Service() {
                     .addAction(R.drawable.ic_stat_seal, "接着写完", resume)
                     .setGroup(GROUP_STORIES)
                     .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
-                synchronized(lock) { shown.add(id) }
+                if (worldId.isNotBlank()) {
+                    val staleReadyId = storyNotificationId(worldId, 0)
+                    synchronized(lock) { shown.remove(staleReadyId); shown.add(id) }
+                    manager.cancel(staleReadyId)
+                } else {
+                    synchronized(lock) { shown.add(id) }
+                }
                 manager.notify(id, builder.build())
-                postSummaryIfNeeded(app, manager, channel)
+                postSummaryIfNeeded(app, manager, channel, id)
             } catch (error: Exception) {
                 warn("issue notification", error)
             }
@@ -594,9 +663,15 @@ class GenerationService : Service() {
                     .addAction(R.drawable.ic_stat_seal, "继续读", open)
                     .setGroup(GROUP_STORIES)
                     .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
-                synchronized(lock) { shown.add(id) }
+                if (worldId.isNotBlank()) {
+                    val staleIssueId = storyNotificationId(worldId, 1)
+                    synchronized(lock) { shown.remove(staleIssueId); shown.add(id) }
+                    manager.cancel(staleIssueId)
+                } else {
+                    synchronized(lock) { shown.add(id) }
+                }
                 manager.notify(id, builder.build())
-                postSummaryIfNeeded(context, manager, channel)
+                postSummaryIfNeeded(context, manager, channel, id)
             } catch (error: Exception) {
                 warn("ready notification", error)
             }

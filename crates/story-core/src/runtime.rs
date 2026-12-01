@@ -69,20 +69,83 @@ pub(crate) struct Context {
     pub(crate) cancel: CancellationToken,
     /// Where in the passage this launch is, for the failure record (D166).
     pub(crate) stage: crate::failure::Stage,
-    last_reply_step: Option<String>,
-    replayed_reply: bool,
+    pub(crate) last_reply_step: Option<String>,
+    pub(crate) replayed_reply: bool,
     /// Model requests counted before this launch, so a failure can say how
     /// many this attempt sent (zero means it replayed or was refused locally).
     pub(crate) requests_before: u32,
+    branch_parent: Option<Shared>,
+}
+fn merge_branch_draft_into(dst: &mut Value, src: &Value) {
+    for map_key in ["contextReports", "deferredStages", "chapterRefreshed"] {
+        if let Some(entries) = src[map_key].as_object() {
+            if !dst[map_key].is_object() {
+                dst[map_key] = json!({});
+            }
+            if let Some(target) = dst[map_key].as_object_mut() {
+                for (k, v) in entries {
+                    target.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    for key in ["upkeepPatch", "upkeepAttempted", "chapter", "fallbackUsed"] {
+        if !src[key].is_null() {
+            dst[key] = src[key].clone();
+        }
+    }
 }
 impl Context {
     pub(crate) fn new(plan: RunPlan, budget: RunBudget, draft: Value, cancel: CancellationToken) -> Context {
         let active_before = budget.active_ms;
         let requests_before = budget.model_requests;
-        Context { plan, budget, draft, started: Instant::now(), active_before, cancel, stage: crate::failure::Stage::Prepare, requests_before, last_reply_step: None, replayed_reply: false }
+        Context { plan, budget, draft, started: Instant::now(), active_before, cancel, stage: crate::failure::Stage::Prepare, requests_before, last_reply_step: None, replayed_reply: false, branch_parent: None }
+    }
+    pub(crate) fn fork_branch(parent: &Shared, initial_phase: &str) -> Result<Shared> {
+        let mut p = parent.lock().map_err(|_| Error::Cancelled)?;
+        let budget = p.budget();
+        let mut draft = p.draft.clone();
+        draft["phase"] = initial_phase.into();
+        Ok(Arc::new(Mutex::new(Context {
+            plan: p.plan.clone(),
+            budget,
+            draft,
+            started: p.started,
+            active_before: p.active_before,
+            cancel: p.cancel.clone(),
+            stage: crate::failure::Stage::of_purpose(initial_phase),
+            last_reply_step: None,
+            replayed_reply: false,
+            requests_before: p.requests_before,
+            branch_parent: Some(parent.clone()),
+        })))
+    }
+    pub(crate) fn join_branch(parent: &Shared, branch: &Shared, adopt_failure_state: bool) -> Result<()> {
+        let (stage, reply_step, replayed, draft, model) = {
+            let b = branch.lock().map_err(|_| Error::Cancelled)?;
+            (b.stage, b.last_reply_step.clone(), b.replayed_reply, b.draft.clone(), b.plan.model.clone())
+        };
+        let mut p = parent.lock().map_err(|_| Error::Cancelled)?;
+        let _ = p.budget();
+        merge_branch_draft_into(&mut p.draft, &draft);
+        if draft["fallbackUsed"].is_object() {
+            p.plan.model = model;
+        }
+        if adopt_failure_state {
+            p.stage = stage;
+            p.last_reply_step = reply_step;
+            p.replayed_reply = replayed;
+            if !draft["phase"].is_null() {
+                p.draft["phase"] = draft["phase"].clone();
+            }
+        }
+        Ok(())
     }
     pub(crate) fn failure(&self, error: &Error) -> Value {
         let mut failure = crate::failure::record(error, self.stage, self.budget.model_requests.saturating_sub(self.requests_before));
+        if let Some(phase) = self.draft["phase"].as_str().filter(|s| !s.is_empty()) {
+            failure["phase"] = phase.into();
+        }
         if crate::failure::kind_of(error).after_reply() && self.stage != crate::failure::Stage::Settle {
             if let Some(key) = &self.last_reply_step {
                 failure["replyStep"] = key.clone().into();
@@ -113,8 +176,28 @@ impl Context {
         }
         used
     }
-    fn charge_request(&mut self)->Result<()>{self.step_budget().request()?;self.budget.model_requests+=1;Ok(())}
-    fn charge_tool(&mut self)->Result<()>{self.step_budget().tool()?;self.budget.tool_calls+=1;Ok(())}
+    fn charge_request(&mut self)->Result<()>{
+        if let Some(parent) = self.branch_parent.clone() {
+            let mut p = parent.lock().map_err(|_| Error::Cancelled)?;
+            p.charge_request()?;
+            self.budget = p.budget.clone();
+            return Ok(());
+        }
+        self.step_budget().request()?;
+        self.budget.model_requests+=1;
+        Ok(())
+    }
+    fn charge_tool(&mut self)->Result<()>{
+        if let Some(parent) = self.branch_parent.clone() {
+            let mut p = parent.lock().map_err(|_| Error::Cancelled)?;
+            p.charge_tool()?;
+            self.budget = p.budget.clone();
+            return Ok(());
+        }
+        self.step_budget().tool()?;
+        self.budget.tool_calls+=1;
+        Ok(())
+    }
 }
 pub(crate) type Shared = Arc<Mutex<Context>>;
 
@@ -323,6 +406,36 @@ impl Engine {
             }
         }
         let execution_ticket = execution_lease::ticket(&plan)?.ok_or(Error::Stale)?;
+        // Carry over an unconsumed spectator director note saved when an earlier autoplay stopped (R43 A13).
+        if plan.kind == "autoplay" {
+            let mut db = self.store.lock()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let parent_note_key = format!("autoplayNote:{}", plan.id);
+            let unused_key = format!("autoplayUnusedNote:{}", plan.world_id);
+            let has_parent_note: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?)",
+                [&parent_note_key],
+                |r| r.get(0),
+            )?;
+            let child_has_note: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM execution_runs WHERE parent_run=? AND status<>'committed' AND COALESCE(json_extract(plan_json,'$.action.directorNote'),'')<>'')",
+                [&plan.id],
+                |r| r.get(0),
+            )?;
+            if !has_parent_note && !child_has_note {
+                if let Some(raw_unused) = tx
+                    .query_row("SELECT value FROM settings WHERE key=?", [&unused_key], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    tx.execute("DELETE FROM settings WHERE key=?", [&unused_key])?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO settings(key, value) VALUES(?1, ?2)",
+                        params![parent_note_key, raw_unused],
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
         let execution_id=execution_ticket.execution_id();
         let token = CancellationToken::new();
         let id = plan.id.clone();
@@ -465,30 +578,59 @@ impl Engine {
             [&unused_key],
             |r| r.get(0),
         )?;
+        let mut note_keys = Vec::new();
+        if c.plan.kind == "autoplay" {
+            note_keys.push(format!("autoplayNote:{}", c.plan.id));
+        }
         for child_id in &children {
-            let child_note_key = format!("autoplayNote:{child_id}");
+            note_keys.push(format!("autoplayNote:{child_id}"));
+        }
+        for note_key in note_keys {
             let raw_note: Option<String> = tx
                 .query_row(
                     "SELECT value FROM settings WHERE key=?",
-                    [&child_note_key],
+                    [&note_key],
                     |r| r.get(0),
                 )
                 .optional()?;
             if let Some(raw) = raw_note {
-                let _ = tx.execute("DELETE FROM settings WHERE key=?", [&child_note_key]);
-                if !has_unused {
-                    let parsed = serde_json::from_str::<String>(&raw)
-                        .ok()
-                        .or(Some(raw))
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty());
-                    if let Some(note) = parsed {
+                let _ = tx.execute("DELETE FROM settings WHERE key=?", [&note_key]);
+                let parsed = serde_json::from_str::<String>(&raw)
+                    .ok()
+                    .or(Some(raw))
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if let Some(note) = parsed {
+                    c.draft["unusedDirectorNote"] = json!(note);
+                    if !has_unused {
                         let _ = tx.execute(
                             "INSERT OR IGNORE INTO settings(key, value) VALUES(?1, ?2)",
                             params![unused_key, serde_json::to_string(&note)?],
                         );
                         has_unused = true;
                     }
+                }
+            }
+        }
+        if !has_unused && matches!(outcome, "cancelled" | "stale") {
+            for child_id in &children {
+                let child_note: Option<String> = tx
+                    .query_row(
+                        "SELECT json_extract(plan_json, '$.action.directorNote') FROM execution_runs WHERE id=?",
+                        [child_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if let Some(note) = child_note {
+                    c.draft["unusedDirectorNote"] = json!(note);
+                    let _ = tx.execute(
+                        "INSERT OR IGNORE INTO settings(key, value) VALUES(?1, ?2)",
+                        params![unused_key, serde_json::to_string(&note)?],
+                    );
+                    break;
                 }
             }
         }
@@ -502,6 +644,23 @@ impl Engine {
         Ok(())
     }
     pub(crate) fn checkpoint(&self, shared: &Shared) -> Result<()> {
+        let branch_sync = {
+            let mut c = shared.lock().map_err(|_| Error::Cancelled)?;
+            let _ = c.budget();
+            c.branch_parent.clone().map(|p| (p, c.draft.clone(), c.plan.model.clone()))
+        };
+        if let Some((parent, branch_draft, branch_model)) = branch_sync {
+            let (plan, budget, draft) = {
+                let mut p = parent.lock().map_err(|_| Error::Cancelled)?;
+                let budget = p.budget();
+                merge_branch_draft_into(&mut p.draft, &branch_draft);
+                if branch_draft["fallbackUsed"].is_object() {
+                    p.plan.model = branch_model;
+                }
+                (p.plan.clone(), budget, p.draft.clone())
+            };
+            return self.store.checkpoint_owned(&plan, &budget, &draft);
+        }
         let mut c = shared.lock().map_err(|_| Error::Cancelled)?;
         let budget = c.budget();
         self.store.checkpoint_owned(&c.plan, &budget, &c.draft)
@@ -890,7 +1049,10 @@ impl Engine {
             }
             self.checkpoint(shared)?;
             match result {
-                Ok(result) => {
+                Ok(mut result) => {
+                    if let Some(u) = result.usage.as_ref() {
+                        result.usage = Some(chat::normalize_usage(u));
+                    }
                     self.store.owned(&plan, |tx| {
                         tx.execute("UPDATE execution_steps SET status='done',output_json=? WHERE run_id=? AND step_key=?", params![serde_json::to_string(&result)?, plan.id,key])?;
                         Ok(())
@@ -1171,7 +1333,13 @@ impl Engine {
         let rules = if ordinary {
             match tier {
                 Tier::Fast => ORDINARY_RULES_FAST.to_owned(),
-                Tier::Standard => ORDINARY_RULES_STANDARD.to_owned(),
+                Tier::Standard => {
+                    if has_book {
+                        ORDINARY_RULES_STANDARD.to_owned()
+                    } else {
+                        ORDINARY_RULES_STANDARD_NO_BOOK.to_owned()
+                    }
+                }
                 Tier::Deep => format!("{}\n{}", crate::skills::catalog_brief(), ORDINARY_RULES),
             }
         } else if plan.kind == "correction" {
@@ -1216,6 +1384,73 @@ impl Engine {
         if plan.kind == "correction" && !support {
             return Err(Error::fail(crate::failure::FailKind::Unsupported,"这个服务与模型尚不支持所需工具调用，请更换支持工具的模型；文字润色仍可使用"));
         }
+        let has_context_meta =
+            plan.meta["writingContext"].is_object() || plan.meta["contextReport"].is_object();
+        let (std_has_notes, std_has_omitted_history, std_has_omitted_world) =
+            if support && ordinary && tier == Tier::Standard && !has_book && has_context_meta {
+                let db = self.store.lock()?;
+                let notes = !plan.world_id.is_empty()
+                    && db
+                        .query_row(
+                            "SELECT 1 FROM story_notes WHERE world_id=? AND active=1 AND status='done' AND (TRIM(content)<>'' OR (json_valid(progress_json) AND COALESCE(json_array_length(progress_json,'$.outlines'),0)>0)) LIMIT 1",
+                            params![plan.world_id],
+                            |_| Ok(true),
+                        )
+                        .optional()?
+                        .unwrap_or(false);
+                let dropped_turns = plan.meta["contextReport"]["droppedTurns"].as_u64();
+                let omitted_hist = plan.kind != "opening"
+                    && match dropped_turns {
+                        Some(n) => n > 0,
+                        None => {
+                            !plan.world_id.is_empty()
+                                && db
+                                    .query_row(
+                                        "SELECT COUNT(*) FROM nodes WHERE world_id=? AND kind='turn'",
+                                        params![plan.world_id],
+                                        |r| r.get::<_, i64>(0),
+                                    )
+                                    .unwrap_or(0)
+                                    > 8
+                        }
+                    };
+                drop(db);
+                let non_era_cards = plan.state["cards"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|c| {
+                                let kind = c["kind"].as_str().or_else(|| c["category"].as_str()).unwrap_or("");
+                                let name = c["name"].as_str().or_else(|| c["title"].as_str()).unwrap_or("").trim();
+                                let content = c["content"].as_str().unwrap_or("").trim();
+                                kind != "时代" && !name.is_empty() && !content.is_empty()
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let mut unique_used_cards: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                for src in [
+                    &plan.meta["pinnedCards"],
+                    &plan.meta["cardsUsed"],
+                    &plan.meta["contextReport"]["pinnedCards"],
+                    &plan.meta["contextReport"]["cardsUsed"],
+                ] {
+                    if let Some(arr) = src.as_array() {
+                        for v in arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            unique_used_cards.insert(v);
+                        }
+                    }
+                }
+                let used_cards = unique_used_cards.len();
+                let report_omitted = plan.meta["contextReport"]["omittedCards"].as_u64().unwrap_or(0);
+                let report_truncated = plan.meta["contextReport"]["truncatedCards"].as_u64().unwrap_or(0);
+                let has_omitted_cards =
+                    report_omitted > 0 || report_truncated > 0 || non_era_cards > used_cards;
+                let omitted_world = plan.kind != "opening" && has_omitted_cards;
+                (notes, omitted_hist, omitted_world)
+            } else {
+                (true, true, true)
+            };
         let mut active_tools = if support {
             tools
                 .into_iter()
@@ -1229,8 +1464,21 @@ impl Engine {
                         CORRECTION_TOOLS.contains(&name)
                     } else if plan.kind == "ask" {
                         ASK_TOOLS.contains(&name)
+                    } else if tier == Tier::Standard {
+                        if !STANDARD_TOOLS.contains(&name) {
+                            false
+                        } else if !has_book && ordinary {
+                            match name {
+                                "read_canon_notes" => std_has_notes,
+                                "read_history" => std_has_omitted_history,
+                                "read_world" => std_has_omitted_world,
+                                _ => false,
+                            }
+                        } else {
+                            true
+                        }
                     } else {
-                        tier != Tier::Standard || STANDARD_TOOLS.contains(&name)
+                        true
                     }
                 })
                 .collect::<Vec<_>>()
@@ -1580,10 +1828,41 @@ impl Engine {
 
     pub(crate) fn is_tool_unsupported_error(error: &Error) -> bool {
         let check_message = |msg: &str, status: Option<u16>| {
-            if matches!(status, Some(401 | 403 | 429) | Some(500..)) {
+            if matches!(status, Some(401 | 403 | 404 | 429) | Some(500..)) {
                 return false;
             }
             let lower = msg.to_lowercase();
+            // Malformed tool call/result payloads, nested tool schema validation errors, or unrelated
+            // request parameter errors must never poison the 24h `toolCapability` cache (R43 A14).
+            if [
+                "tool_result",
+                "tool_call_id",
+                "tool_use.",
+                "tool_use_id",
+                "tool_calls[",
+                "tools[",
+                "tools.",
+                "functions[",
+                "functions.",
+                "function.parameters",
+                "function.description",
+                "function.name",
+                "invalid schema",
+                "json_schema",
+                "messages[",
+                "messages.",
+                "max_tokens",
+                "max_output_tokens",
+                "context_length",
+                "unknown model",
+                "model not found",
+                "unrecognized model",
+            ]
+            .iter()
+            .any(|m| lower.contains(m))
+            {
+                return false;
+            }
             let explicit_capability = [
                 "unsupported tool",
                 "tool is not supported",
@@ -1614,49 +1893,36 @@ impl Engine {
             if explicit_capability {
                 return true;
             }
-            if status == Some(404) {
-                return false;
-            }
-            // Malformed tool call/result payloads or unrelated request parameter errors
-            // (e.g. Anthropic `invalid_request_error` on `max_tokens` or `tool_use` blocks)
-            // must not poison the 24h `toolCapability` cache.
-            if [
-                "tool_result",
-                "tool_call_id",
-                "tool_use.",
-                "tool_use_id",
-                "tool_calls[",
-                "max_tokens",
-                "max_output_tokens",
-                "context_length",
-                "unknown model",
-                "model not found",
-                "unrecognized model",
+            // Only explicit top-level parameter unrecognized/unsupported rejections count as lack of
+            // capability; generic `invalid parameter` + `tools` is a schema/argument validation error.
+            let top_level_unrecognized = [
+                "unrecognized request argument supplied: tools",
+                "unrecognized request argument supplied: tool_choice",
+                "unrecognized request argument supplied: functions",
+                "unknown parameter: 'tools'",
+                "unknown parameter: \"tools\"",
+                "unknown parameter: tools",
+                "unknown parameter: 'tool_choice'",
+                "unknown parameter: \"tool_choice\"",
+                "unknown parameter: tool_choice",
+                "unknown field `tools`",
+                "unknown field \"tools\"",
+                "unsupported parameter: 'tools'",
+                "unsupported parameter: \"tools\"",
+                "unsupported parameter: tools",
+                "unsupported parameter: 'tool_choice'",
+                "unsupported parameter: \"tool_choice\"",
+                "unsupported parameter: tool_choice",
+                "unsupported field: tools",
+                "unsupported argument: tools",
             ]
             .iter()
-            .any(|m| lower.contains(m))
-            {
-                return false;
-            }
-            let mentions_tool_param = ["tools", "tool_choice", "functions"]
-                .iter()
-                .any(|m| lower.contains(m));
-            let unknown_param = mentions_tool_param
-                && ["unrecognized", "unknown", "extra inputs are not permitted"]
+            .any(|m| lower.contains(m));
+            let extra_inputs = lower.contains("extra inputs are not permitted")
+                && ["\"tools\"", "'tools'", " tools", "\"tool_choice\"", "'tool_choice'"]
                     .iter()
                     .any(|m| lower.contains(m));
-            let invalid_param = mentions_tool_param
-                && [
-                    "invalid parameter",
-                    "invalid argument",
-                    "invalid field",
-                    "unsupported parameter",
-                    "unsupported argument",
-                    "unsupported field",
-                ]
-                .iter()
-                .any(|m| lower.contains(m));
-            unknown_param || invalid_param
+            top_level_unrecognized || extra_inputs
         };
         match error {
             Error::Provider { partial: true, .. } => false,
@@ -2188,7 +2454,168 @@ impl Engine {
                 crate::skills::read_writing_resource(id,args["path"].as_str().unwrap_or(""),version,args["offset"].as_u64().unwrap_or(0).min(usize::MAX as u64) as usize,args["limit"].as_u64().unwrap_or(2000).min(6000) as usize)
             }
             "read_world" => {
-                Ok(json!({"summary":crate::writing_context::project_state(&plan.state,&json!({"currency":plan.options["currency"],"clock":plan.options["clock"]}),plan.action["text"].as_str().unwrap_or("")),"settings":plan.settings,"referenceBinding":plan.reading_source(),"partial":true,"available":{"people":plan.state["people"].as_array().map(Vec::len).unwrap_or(0),"places":plan.state["places"].as_array().map(Vec::len).unwrap_or(0),"cards":plan.state["cards"].as_array().map(Vec::len).unwrap_or(0)},"next":"人物按read_characters(query,offset,limit)读取，历史按read_history(query)搜索；完整状态保留本机，不代表其他资料为空。"}))
+                let summary = crate::writing_context::project_state(
+                    &plan.state,
+                    &json!({"currency": plan.options["currency"], "clock": plan.options["clock"]}),
+                    plan.action["text"].as_str().unwrap_or(""),
+                );
+                let places: Vec<Value> = plan.state["places"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|p| {
+                        json!({
+                            "id": p["id"],
+                            "name": p["name"],
+                            "description": p["description"],
+                            "firstTurn": p["firstTurn"],
+                        })
+                    })
+                    .collect();
+                let query = args["query"].as_str().unwrap_or("").trim();
+                let q_lower = query.to_lowercase();
+                let mut used_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                for src in [
+                    &plan.meta["cardsUsed"],
+                    &plan.meta["pinnedCards"],
+                    &plan.meta["contextReport"]["cardsUsed"],
+                    &plan.meta["contextReport"]["pinnedCards"],
+                ] {
+                    if let Some(arr) = src.as_array() {
+                        for v in arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            used_names.insert(v);
+                        }
+                    }
+                }
+                let mut truncated_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                if let Some(arr) = plan.meta["contextReport"]["truncatedCardNames"].as_array() {
+                    for v in arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        truncated_names.insert(v);
+                    }
+                }
+                let has_card_tracking = !used_names.is_empty()
+                    || plan.meta["contextReport"].is_object()
+                    || plan.meta["cardsUsed"].is_array()
+                    || plan.meta["pinnedCards"].is_array();
+                let msg_blob: String = plan
+                    .messages
+                    .iter()
+                    .filter_map(|m| m["content"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                fn card_kind_of(c: &Value) -> &str {
+                    c["kind"].as_str().or_else(|| c["category"].as_str()).unwrap_or("")
+                }
+                fn card_name_of(c: &Value) -> &str {
+                    c["name"].as_str().or_else(|| c["title"].as_str()).unwrap_or("").trim()
+                }
+                let non_era_all: Vec<&Value> = plan.state["cards"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| card_kind_of(c) != "时代")
+                    .collect();
+                let non_era_total = non_era_all.len();
+                let candidates: Vec<&Value> = if !q_lower.is_empty() {
+                    non_era_all
+                        .into_iter()
+                        .filter(|c| {
+                            let cname = card_name_of(c).to_lowercase();
+                            let ckind = card_kind_of(c).to_lowercase();
+                            let ccontent = c["content"].as_str().unwrap_or("").to_lowercase();
+                            let key_hit = c["keys"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .chain(c["aliases"].as_array().into_iter().flatten())
+                                .filter_map(Value::as_str)
+                                .any(|k| k.to_lowercase().contains(&q_lower));
+                            cname.contains(&q_lower)
+                                || ckind.contains(&q_lower)
+                                || ccontent.contains(&q_lower)
+                                || key_hit
+                        })
+                        .collect()
+                } else {
+                    let is_fully_shown = |c: &&Value| -> bool {
+                        let cname = card_name_of(c);
+                        let ccontent = c["content"].as_str().unwrap_or("").trim();
+                        if cname.is_empty() || ccontent.is_empty() {
+                            return false;
+                        }
+                        if truncated_names.contains(cname) {
+                            return false;
+                        }
+                        let header_marker = format!("】{cname}：");
+                        if msg_blob.contains(&header_marker) && !msg_blob.contains(ccontent) {
+                            return false;
+                        }
+                        if has_card_tracking {
+                            used_names.contains(cname)
+                        } else {
+                            msg_blob.contains(ccontent)
+                        }
+                    };
+                    let (mut not_shown, shown): (Vec<&Value>, Vec<&Value>) =
+                        non_era_all.into_iter().partition(|c| !is_fully_shown(c));
+                    not_shown.extend(shown);
+                    not_shown
+                };
+                const CARD_CHAR_BUDGET: usize = 6000;
+                let mut cards_out: Vec<Value> = Vec::new();
+                let mut used_chars = 0usize;
+                let mut has_more = false;
+                for (idx, c) in candidates.iter().enumerate() {
+                    let cname = card_name_of(c);
+                    let ckind = card_kind_of(c);
+                    let ccontent = c["content"].as_str().unwrap_or("");
+                    let cost = cname.chars().count() + ckind.chars().count() + ccontent.chars().count() + 16;
+                    if cards_out.is_empty() && cost > CARD_CHAR_BUDGET {
+                        let max_content = CARD_CHAR_BUDGET
+                            .saturating_sub(cname.chars().count() + ckind.chars().count() + 32)
+                            .max(120);
+                        let clipped: String = ccontent.chars().take(max_content).collect();
+                        let mut partial_card = (*c).clone();
+                        partial_card["content"] = format!("{clipped}…").into();
+                        cards_out.push(partial_card);
+                        has_more = true;
+                        break;
+                    }
+                    if !cards_out.is_empty() && used_chars + cost > CARD_CHAR_BUDGET {
+                        has_more = true;
+                        break;
+                    }
+                    cards_out.push((*c).clone());
+                    used_chars += cost;
+                    if idx + 1 < candidates.len() && used_chars >= CARD_CHAR_BUDGET {
+                        has_more = true;
+                        break;
+                    }
+                }
+                let ordinary = matches!(
+                    plan.kind.as_str(),
+                    "turn" | "variant" | "continue" | "opening" | "autoplay"
+                );
+                let tier = Tier::of(&plan);
+                let has_read_characters = !ordinary || !matches!(tier, Tier::Fast | Tier::Standard);
+                let mut res = json!({
+                    "summary": summary,
+                    "settings": plan.settings,
+                    "referenceBinding": plan.reading_source(),
+                    "places": places,
+                    "cards": cards_out,
+                    "hasMore": has_more,
+                    "partial": true,
+                    "available": {
+                        "people": plan.state["people"].as_array().map(Vec::len).unwrap_or(0),
+                        "places": places.len(),
+                        "cards": non_era_total,
+                    },
+                });
+                if has_read_characters {
+                    res["hint"] = "人物详情用 read_characters({names}) 按名查。".into();
+                }
+                Ok(res)
             }
             "read_story_resources" | "read_continuity" => crate::ordinary_resources::read(&*self.store.lock()?, &plan, &name, &args),
             "read_characters" => {
@@ -2654,6 +3081,13 @@ pub(crate) fn write_usage(
             .unwrap_or_default();
         let prompt = output["usage"]["prompt_tokens"].as_i64();
         let completion = output["usage"]["completion_tokens"].as_i64();
+        let cached = chat::normalize_usage(&output["usage"])["cached_tokens"]
+            .as_i64()
+            .or_else(|| output["usage"]["cachedTokens"].as_i64())
+            .map(|c| match prompt {
+                Some(p) => c.clamp(0, p.max(0)),
+                None => c.max(0),
+            });
         let request_outcome = match status.as_str() {
             "done" => outcome,
             "stale" => "no_record",
@@ -2673,18 +3107,11 @@ pub(crate) fn write_usage(
         };
         let usage_id = format!("{run}:{key}");
         let existed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM usage WHERE id=?)", [&usage_id], |r| r.get(0))?;
-        tx.execute("INSERT INTO usage(id,world_id,node_id,purpose,model,prompt_tokens,completion_tokens,estimated,first_token_ms,total_ms,outcome,at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET node_id=COALESCE(excluded.node_id,usage.node_id),total_ms=COALESCE(excluded.total_ms,usage.total_ms),outcome=CASE WHEN excluded.outcome IN ('ok','no_record') THEN excluded.outcome ELSE usage.outcome END",params![usage_id,world,node,stored_purpose,input["model"].as_str().unwrap_or(""),prompt,completion,prompt.is_none()||completion.is_none(),output["firstTokenMs"].as_i64(),output["totalMs"].as_i64(),request_outcome,Utc::now().to_rfc3339()])?;
+        tx.execute("INSERT INTO usage(id,world_id,node_id,purpose,model,prompt_tokens,completion_tokens,cached_tokens,estimated,first_token_ms,total_ms,outcome,at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET node_id=COALESCE(excluded.node_id,usage.node_id),cached_tokens=COALESCE(excluded.cached_tokens,usage.cached_tokens),total_ms=COALESCE(excluded.total_ms,usage.total_ms),outcome=CASE WHEN excluded.outcome IN ('ok','no_record') THEN excluded.outcome ELSE usage.outcome END",params![usage_id,world,node,stored_purpose,input["model"].as_str().unwrap_or(""),prompt,completion,cached,prompt.is_none()||completion.is_none(),output["firstTokenMs"].as_i64(),output["totalMs"].as_i64(),request_outcome,Utc::now().to_rfc3339()])?;
         if !existed && status == "done" {
             if let Some(prompt_tokens) = prompt.filter(|&p| p > 200) {
                 let model_name = input["model"].as_str().unwrap_or("");
-                let req_chars: usize = input["request"]["messages"]
-                    .as_array()
-                    .map(|msgs| {
-                        msgs.iter()
-                            .map(|m| m["content"].as_str().map(|s| s.chars().count()).unwrap_or(0))
-                            .sum()
-                    })
-                    .unwrap_or(0);
+                let req_chars = request_calibration_chars(&input["request"]);
                 if !model_name.is_empty() && req_chars >= 200 {
                     update_token_ratio(tx, model_name, prompt_tokens as f64, req_chars as f64)?;
                 }
@@ -2692,6 +3119,73 @@ pub(crate) fn write_usage(
         }
     }
     Ok(())
+}
+
+/// Counts all characters sent to the model in `request` (`messages` content/blocks/tool_calls +
+/// `tools` schema definitions) so `prompt_tokens / req_chars` reflects true tokens-per-char (R43 A11).
+pub(crate) fn request_calibration_chars(request: &Value) -> usize {
+    let msg_chars: usize = request["messages"]
+        .as_array()
+        .map(|msgs| {
+            msgs.iter()
+                .map(|m| {
+                    let content_chars = if let Some(s) = m["content"].as_str() {
+                        s.chars().count()
+                    } else if let Some(blocks) = m["content"].as_array() {
+                        blocks
+                            .iter()
+                            .map(|b| {
+                                b.as_str()
+                                    .or_else(|| b["text"].as_str())
+                                    .map(|s| s.chars().count())
+                                    .unwrap_or_else(|| b.to_string().chars().count())
+                            })
+                            .sum()
+                    } else {
+                        0
+                    };
+                    let tool_call_chars: usize = m["tool_calls"]
+                        .as_array()
+                        .map(|calls| {
+                            calls
+                                .iter()
+                                .map(|c| {
+                                    let id = c["id"].as_str().map(|s| s.chars().count()).unwrap_or(0);
+                                    let name = c["function"]["name"]
+                                        .as_str()
+                                        .map(|s| s.chars().count())
+                                        .unwrap_or(0);
+                                    let args = c["function"]["arguments"]
+                                        .as_str()
+                                        .map(|s| s.chars().count())
+                                        .unwrap_or_else(|| {
+                                            if c["function"]["arguments"].is_null() {
+                                                0
+                                            } else {
+                                                c["function"]["arguments"].to_string().chars().count()
+                                            }
+                                        });
+                                    id + name + args
+                                })
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    let reasoning_chars: usize = ["reasoning_content", "reasoning"]
+                        .iter()
+                        .filter_map(|k| m[*k].as_str().map(|s| s.chars().count()))
+                        .sum();
+                    content_chars + tool_call_chars + reasoning_chars
+                })
+                .sum()
+        })
+        .unwrap_or(0);
+    let tools_chars: usize = request["tools"]
+        .as_array()
+        .filter(|t| !t.is_empty())
+        .and_then(|t| serde_json::to_string(t).ok())
+        .map(|s| s.chars().count())
+        .unwrap_or(0);
+    msg_chars + tools_chars
 }
 
 /// Calibrate per-model tokens-per-character EMA (0.45..=1.5) from reported prompt_tokens.
@@ -2811,8 +3305,8 @@ impl Tier {
 }
 /// Lookup rounds for 按原著纠错 and 查一查 before they must answer; each round may read several things.
 const LOOKUP_ROUNDS: u64 = 6;
-/// The standard tier's lookups: catalog, notes, search/read original, and the story so far.
-const STANDARD_TOOLS: [&str; 5] = ["list_sections", "read_canon_notes", "search_original", "read_original", "read_history"];
+/// The standard tier's lookups: catalog, notes, search/read original, the story so far, and world setting cards (R44 G5).
+const STANDARD_TOOLS: [&str; 6] = ["list_sections", "read_canon_notes", "search_original", "read_original", "read_history", "read_world"];
 /// Focused read tools for 按原著纠错: omits unused world/skill/resource schemas to save ~2.5k chars per round.
 const CORRECTION_TOOLS: [&str; 9] = [
     "list_sections",
@@ -2840,7 +3334,8 @@ const ASK_TOOLS: [&str; 9] = [
 ];
 const ASK_RULES: &str = "查一查模式：只回答玩家问题，不推进剧情，不输出 <record> 块，不调用写入工具。先看上下文里已给的本局资料、札记和原文片段；不够时可调用只读工具补查本局旧事、人物、设定、知情线索或绑定原著原文，查清后简明作答，资料不足就直说。";
 const ORDINARY_RULES_FAST:&str="普通回合：本回合所需的世界、规则、人物、旧事和原著资料都已在上下文中，直接写本回合正文及<record>。\n- 禁破第四面墙：严禁跳出小说叙事直接向玩家写【说明】、设定分析、原著对比报告或“当前剧情停留在……你可以决定……”等场外提示；即使【玩家行动】带有疑问或推演口吻，也必须化为主角在当下场景中的内心思忖、观察或与在场人物的交谈，留在故事里自然推进。\n- 纯文本小说格式：<record> 之前的正文必须是纯文本小说段落，严禁使用任何 Markdown 标记（禁止 **加粗**、*斜体*、# 标题、- 或 1. 列表、--- 分隔线、代码块）。";
-const ORDINARY_RULES_STANDARD:&str="普通回合：本回合所需的世界、规则、人物、旧事和原著资料已在上下文中，信息够用就直接写本回合正文及<record>。若涉及原著具体规则、考核方式、人物身份、招式能力、地点细节而上下文里的原文没有覆盖，先用 list_sections / search_original / read_original 查清再写，不要凭印象编造；需要查的几项在同一批里一起查，查完就写；不要调用写入工具。\n- 禁破第四面墙：严禁跳出小说叙事直接向玩家写【说明】、设定分析、原著对比报告或“当前剧情停留在……你可以决定……”等场外提示；即使【玩家行动】带有疑问或推演口吻，也必须化为主角在当下场景中的内心思忖、观察或与在场人物的交谈，留在故事里自然推进。\n- 纯文本小说格式：<record> 之前的正文必须是纯文本小说段落，严禁使用任何 Markdown 标记（禁止 **加粗**、*斜体*、# 标题、- 或 1. 列表、--- 分隔线、代码块）。";
+const ORDINARY_RULES_STANDARD:&str="普通回合：本回合所需的世界、规则、人物、旧事和原著资料已在上下文中，信息够用就直接写本回合正文及<record>。若涉及原著具体规则、考核方式、人物身份、招式能力、地点细节而上下文里的原文没有覆盖，先在同一批里用 list_sections / search_original / read_original（或 read_world）查清再写，不要凭印象编造；查完一次就写；不要调用写入工具。\n- 禁破第四面墙：严禁跳出小说叙事直接向玩家写【说明】、设定分析、原著对比报告或“当前剧情停留在……你可以决定……”等场外提示；即使【玩家行动】带有疑问或推演口吻，也必须化为主角在当下场景中的内心思忖、观察或与在场人物的交谈，留在故事里自然推进。\n- 纯文本小说格式：<record> 之前的正文必须是纯文本小说段落，严禁使用任何 Markdown 标记（禁止 **加粗**、*斜体*、# 标题、- 或 1. 列表、--- 分隔线、代码块）。";
+const ORDINARY_RULES_STANDARD_NO_BOOK:&str="普通回合：本回合所需的世界、规则、人物和旧事已在上下文中，信息够用就直接写本回合正文及<record>。只有在极少数需要核对上下文未收录的早期旧事或额外设定卡、且本次提供了相应只读工具时才调用一次，不要例行查阅，也不要调用写入工具。\n- 禁破第四面墙：严禁跳出小说叙事直接向玩家写【说明】、设定分析、原著对比报告或“当前剧情停留在……你可以决定……”等场外提示；即使【玩家行动】带有疑问或推演口吻，也必须化为主角在当下场景中的内心思忖、观察或与在场人物的交谈，留在故事里自然推进。\n- 纯文本小说格式：<record> 之前的正文必须是纯文本小说段落，严禁使用任何 Markdown 标记（禁止 **加粗**、*斜体*、# 标题、- 或 1. 列表、--- 分隔线、代码块）。";
 const ORDINARY_RULES:&str="普通回合：本回合所需的世界、规则、人物和旧事已在上下文中，直接写本回合正文及<record>。只有在需要核实上下文里没有的具体人物、设定或原著细节时才调用只读工具，不要为了例行检查读取技能或世界资料；不要调用写入工具。\n- 禁破第四面墙：严禁跳出小说叙事直接向玩家写【说明】、设定分析、原著对比报告或“当前剧情停留在……你可以决定……”等场外提示；即使【玩家行动】带有疑问或推演口吻，也必须化为主角在当下场景中的内心思忖、观察或与在场人物的交谈，留在故事里自然推进。\n- 纯文本小说格式：<record> 之前的正文必须是纯文本小说段落，严禁使用任何 Markdown 标记（禁止 **加粗**、*斜体*、# 标题、- 或 1. 列表、--- 分隔线、代码块）。";
 const CLASSIC_RULES:&str="经典模式：生成和整理顺序由程序安排。你可以读取技能并调用只读工具核实资料。绑定参考书且任务需要原著细节时，按遵循原著技能读取原文，不用模型记忆补齐事实。最后返回本回合纯文本小说正文及<record>（正文严禁跳出叙事向玩家写场外说明，严禁使用任何 Markdown 标记）；不要调用写入工具。";
 
@@ -2926,6 +3421,48 @@ mod correction_notes_tests {
         let clamped: f64 = tx.query_row("SELECT value FROM settings WHERE key='tokenRatio:extreme-model'", [], |r| r.get::<_, String>(0)).unwrap().parse().unwrap();
         assert!((clamped - 0.45).abs() < 1e-4, "{clamped}");
         tx.commit().unwrap();
+
+        // R43 A11: write_usage includes tools schema, tool_calls arguments, and array content blocks in req_chars
+        let mut full_db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migration::migrate(&mut full_db, None).unwrap();
+        full_db.execute_batch(include_str!("schema.sql")).unwrap();
+        let tools_schema = json!((0..5).map(|i| json!({
+            "type": "function",
+            "function": {
+                "name": format!("read_tool_{i}"),
+                "description": "只读查阅原著与本局设定资料的详细函数说明，包含检索参数与范围约束。".repeat(8),
+                "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "查询词".repeat(20)}}}
+            }
+        })).collect::<Vec<_>>());
+        let req_body = json!({
+            "messages": [
+                {"role": "system", "content": "叙事规则与系统提示。".repeat(40)},
+                {"role": "assistant", "content": null, "reasoning_content": "先核查设定。".repeat(15), "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_tool_0", "arguments": "{\"query\":\"玄铁令与朱雀街暗桩\"}"}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "查到玄铁令出自北衙禁军。".repeat(20)}]},
+                {"role": "user", "content": "继续写下一段。".repeat(20)}
+            ],
+            "tools": tools_schema,
+        });
+        let total_chars = request_calibration_chars(&req_body);
+        let msg_only_chars: usize = req_body["messages"].as_array().unwrap().iter().map(|m| m["content"].as_str().map(|s| s.chars().count()).unwrap_or(0)).sum();
+        assert!(total_chars > msg_only_chars + 1500, "tools + tool_calls + block content must be counted: total={total_chars}, msg_only={msg_only_chars}");
+        let prompt_tokens = ((total_chars as f64) * 0.65).round() as i64;
+        let tx2 = full_db.transaction().unwrap();
+        tx2.execute(
+            "INSERT INTO execution_runs(id,world_id,line_id,base_head_id,status,plan_json,budget_json,draft_json,created_at,updated_at) VALUES('r-a11','w','l','h','running','{\"kind\":\"turn\"}','{}','{}','t','t')",
+            [],
+        ).unwrap();
+        tx2.execute(
+            "INSERT INTO execution_steps(run_id,step_key,kind,status,input_json,output_json) VALUES('r-a11','model:1','writing:0','done',?1,?2)",
+            params![
+                json!({"model": "a11-model", "purpose": "writing:0", "request": req_body}).to_string(),
+                json!({"usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 120}, "firstTokenMs": 500, "totalMs": 1200}).to_string(),
+            ],
+        ).unwrap();
+        write_usage(&tx2, "r-a11", "w", Some("n-a11"), "ok").unwrap();
+        let learned: f64 = tx2.query_row("SELECT value FROM settings WHERE key='tokenRatio:a11-model'", [], |r| r.get::<_, String>(0)).unwrap().parse().unwrap();
+        assert!((learned - 0.65).abs() < 0.02, "expected ~0.65 tokens/char with tools counted, got {learned}");
+        tx2.commit().unwrap();
     }
 
     #[test]
@@ -2935,7 +3472,7 @@ mod correction_notes_tests {
             "This endpoint does not support function definitions",
             "Unrecognized request argument supplied: tools",
             "Unknown parameter: 'tools'",
-            "Invalid parameter: tool_choice",
+            "Unsupported parameter: 'tool_choice'",
             "当前模型不支持工具调用",
         ] {
             let err = Error::Provider {
@@ -2977,6 +3514,18 @@ mod correction_notes_tests {
                 kind: "http".into(),
                 status: Some(400),
                 message: r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 16384 > 8192 (request included tools)"}}"#.into(),
+                partial: false,
+            },
+            Error::Provider {
+                kind: "http".into(),
+                status: Some(400),
+                message: r#"{"error":{"code":"InvalidParameter","message":"Invalid parameter: tools[0].function.parameters.properties.limit must be integer"}}"#.into(),
+                partial: false,
+            },
+            Error::Provider {
+                kind: "http".into(),
+                status: Some(400),
+                message: r#"{"error":{"code":"InvalidParameter","message":"Invalid parameter 'temperature' when tools are provided"}}"#.into(),
                 partial: false,
             },
             Error::Provider {
@@ -3258,6 +3807,55 @@ mod correction_notes_tests {
                 )
                 .unwrap();
             assert_eq!(poisoned, 0, "{model_id} must not poison toolCapability cache");
+        }
+
+        // 6. R44 G2 + G5: STANDARD_TOOLS includes `read_world`; non-book Standard turn omits all tool schemas when all cards/turns fit in context, and offers `read_world` when extra cards were omitted:
+        assert!(STANDARD_TOOLS.contains(&"read_world"));
+        let mut no_book_state = base_state.clone();
+        no_book_state.as_object_mut().unwrap().remove("source");
+        no_book_state["cards"] = json!([{"id": "c-era", "kind": "时代", "name": "盛唐", "keys": [], "content": "时代背景"}]);
+        store.lock().unwrap().execute("UPDATE states SET state_json=? WHERE node_id=?", [no_book_state.to_string(), new_head.clone()]).unwrap();
+        mock.replies.lock().unwrap().push_back(MockReply::OkText("无参考书标准档一段直出。<record>{\"time\":5,\"choices\":[]}</record>"));
+        let mut std_clean = make_plan("run-std-clean", "turn", "std-v1", json!({"depth": "standard", "contextReport": {"droppedTurns": 0}}));
+        std_clean.head_id = new_head.clone();
+        std_clean.base_id = Some(new_head.clone());
+        std_clean.state = no_book_state.clone();
+        std_clean.reference = None;
+        engine.start(std_clean).unwrap();
+        let std_clean_snap = wait_run("run-std-clean").await;
+        assert_eq!(std_clean_snap.status, "committed", "{:?}", std_clean_snap.error);
+        let head_after_clean = std_clean_snap.result.as_ref().unwrap()["nodeId"].as_str().unwrap().to_owned();
+        {
+            let bodies = mock.seen_bodies.lock().unwrap();
+            let last_body = bodies.last().unwrap();
+            assert!(last_body.get("tools").is_none(), "non-book Standard turn with no omitted data must send 0 tools: {last_body}");
+        }
+
+        let mut omitted_card_state = no_book_state.clone();
+        omitted_card_state["cards"] = json!([
+            {"id": "c-era", "kind": "时代", "name": "盛唐", "keys": [], "content": "时代背景"},
+            {"id": "c-rule", "kind": "规则", "name": "宵禁鼓制", "keys": ["暮鼓"], "content": "日暮坊门下钥"}
+        ]);
+        store.lock().unwrap().execute("UPDATE states SET state_json=? WHERE node_id=?", [omitted_card_state.to_string(), head_after_clean.clone()]).unwrap();
+        mock.replies.lock().unwrap().push_back(MockReply::OkText("带未展开设定卡的标准档直出。<record>{\"time\":5,\"choices\":[]}</record>"));
+        let mut std_world = make_plan("run-std-world", "turn", "std-v1", json!({"depth": "standard", "contextReport": {"droppedTurns": 0}, "cardsUsed": [], "pinnedCards": []}));
+        std_world.head_id = head_after_clean.clone();
+        std_world.base_id = Some(head_after_clean);
+        std_world.state = omitted_card_state;
+        std_world.reference = None;
+        engine.start(std_world).unwrap();
+        let std_world_snap = wait_run("run-std-world").await;
+        assert_eq!(std_world_snap.status, "committed", "{:?}", std_world_snap.error);
+        {
+            let bodies = mock.seen_bodies.lock().unwrap();
+            let last_body = bodies.last().unwrap();
+            let tool_names: Vec<&str> = last_body["tools"]
+                .as_array()
+                .expect("expected read_world tool")
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect();
+            assert_eq!(tool_names, vec!["read_world"]);
         }
     }
 }

@@ -1,5 +1,7 @@
 // 字号与主题: the reading settings used most, one tap from the story or built-in reader.
 // Shares the same Reading state as 设置 → 阅读与外观; changes apply live behind the sheet.
+// R44 A4: Optional `depthLabel` + `onOpenDepth` places "生成档位：标准 ›" right at the top.
+// R44 B2 / D1 / B6: Includes toggles for chapter-end cards, inline noun lookup, and choice tap behavior.
 import { FONT_FAMILIES, PAGE_TURN_ANIMS, useApp, type Reading } from "../../app/context";
 import { Sheet } from "../../components/Sheet";
 import { Switch } from "../../components/Switch";
@@ -14,13 +16,37 @@ import {
   resolveLetterSpacingBucket,
 } from "../Settings";
 
-export function ReadingQuickSheet({ onClose }: { onClose: () => void }) {
+export function ReadingQuickSheet({
+  depthLabel,
+  onOpenDepth,
+  onClose,
+}: {
+  depthLabel?: string;
+  onOpenDepth?: () => void;
+  onClose: () => void;
+}) {
   const { reading, setReading } = useApp();
   const set = (patch: Partial<Reading>) => setReading({ ...reading, ...patch });
 
   return (
     <Sheet title="排版与护眼" onClose={onClose}>
       <div className="stack gap-2 reading-quick-stack">
+        {depthLabel && onOpenDepth && (
+          <button
+            type="button"
+            className="reading-depth-entry"
+            onClick={() => {
+              onClose();
+              onOpenDepth();
+            }}
+          >
+            <b>生成档位</b>
+            <span className="reading-depth-val">
+              {depthLabel} ›
+            </span>
+          </button>
+        )}
+
         <PaperTonePicker value={reading.paperTone} onChange={(paperTone) => set({ paperTone })} />
         <NightDimControl value={reading.nightDim} onChange={(nightDim) => set({ nightDim })} />
         <FontSizeControl size={reading.size} onChange={(size) => set({ size })} />
@@ -125,6 +151,30 @@ export function ReadingQuickSheet({ onClose }: { onClose: () => void }) {
           value={resolveLetterSpacingBucket(reading.letterSpacing)}
           options={LETTER_SPACING_OPTIONS}
           onChange={(letterSpacing) => set({ letterSpacing })}
+        />
+
+        <Switch
+          label="章末回末小结"
+          note="每回结束时展示本回要事与得失小结"
+          checked={reading.chapterEndCard}
+          onChange={(chapterEndCard) => set({ chapterEndCard })}
+        />
+
+        <Switch
+          label="正文名词点查"
+          note="已完成段落里的人物与设定词加淡虚线，点一下查看"
+          checked={reading.inlineLookup}
+          onChange={(inlineLookup) => set({ inlineLookup })}
+        />
+
+        <Choice
+          label="点建议选项"
+          value={reading.choiceTap}
+          options={[
+            ["send", "直接发送"],
+            ["fill", "先放进输入框"],
+          ]}
+          onChange={(choiceTap) => set({ choiceTap })}
         />
 
         <Switch

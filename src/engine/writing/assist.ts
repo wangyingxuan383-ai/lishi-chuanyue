@@ -284,6 +284,7 @@ export function startWriting(game: Game, request: WritingRequest, onText: (text:
             worldId: request.anchor.worldId, nodeId: request.anchor.nodeId,
             purpose: request.kind === "rewrite" ? "段落改写" : "行动润色", model,
             promptTokens: result?.usage?.promptTokens ?? null, completionTokens: result?.usage?.completionTokens ?? null,
+            cachedTokens: result?.usage?.cachedTokens ?? null,
             estimated: result?.usage?.promptTokens == null || result.usage.completionTokens == null, firstTokenMs: result?.firstTokenMs ?? null,
             totalMs: result?.totalMs ?? performance.now() - began, outcome,
           })]);
@@ -349,9 +350,11 @@ export function writingError(error: unknown): string {
   if (error instanceof ChatError) {
     if (isContextWindowError(error)) return CONTEXT_WINDOW_MESSAGE;
     if (error.kind === "cancelled") return "已取消，原文没有改动。";
+    if (error.kind === "refused") return "这段被服务拒绝了。可以换个说法、调整内容尺度，或换一个模型。";
+    if (error.kind === "quota" || error.status === 402) return "服务额度不足或请求太频繁，稍后再试，或检查账户余额。";
     if (error.kind === "empty") return "AI 没有返回文字，请再试一次。";
     if (error.kind.startsWith("timeout")) return "等得有些久了，请稍后再试。";
-    if (error.kind === "no_secret" || error.kind === "url_not_bound" || error.status === 401 || error.status === 403) return "服务暂时不可用，请检查 AI 服务设置。";
+    if (error.kind === "auth" || error.kind === "no_secret" || error.kind === "url_not_bound" || error.status === 401 || error.status === 403) return "服务暂时不可用，请检查 AI 服务设置。";
   }
   return "这次没有完成，请稍后再试。";
 }
@@ -579,7 +582,9 @@ export function parsePlayerRevision(text: string, request: PlayerRevisionRequest
   const value = completeJson(text) as Record<string, unknown> | null;
   if (!value || typeof value.replacement !== "string") return null;
   const replacement = value.replacement.trim();
-  const canDelete = paragraphs(request.anchor.original).length > 1
+  const askedToDelete = /(?:删掉|删除|删去|去掉|抹掉|抹去|移除|裁掉|省去|不要这(?:一)?[段句行处节])/.test(request.hint);
+  const canDelete = askedToDelete
+    && paragraphs(request.anchor.original).length > 1
     && (request.range.start > 0 || request.range.end < request.anchor.original.length);
   if (!replacement && !canDelete) return null;
   let narrative: string;

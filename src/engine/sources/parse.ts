@@ -297,10 +297,33 @@ export async function textSections(text: string, signal?: AbortSignal): Promise<
   return sections;
 }
 
-function hasPdfMagic(bytes: Uint8Array): boolean {
-  const limit = Math.min(bytes.length, 8192);
-  for (let i = 0; i + 5 <= limit; i++) {
-    if (bytes[i] === 0x25 && bytes[i + 1] === 0x50 && bytes[i + 2] === 0x44 && bytes[i + 3] === 0x46 && bytes[i + 4] === 0x2d) return true;
+export function hasPdfMagic(bytes: Uint8Array, fileName = ""): boolean {
+  let start = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    start = 3;
+  }
+  const wsLimit = Math.min(bytes.length, start + 8192);
+  let i = start;
+  while (i < wsLimit && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d || bytes[i] === 0x00)) {
+    i++;
+  }
+  if (
+    i + 5 <= bytes.length &&
+    bytes[i] === 0x25 &&
+    bytes[i + 1] === 0x50 &&
+    bytes[i + 2] === 0x44 &&
+    bytes[i + 3] === 0x46 &&
+    bytes[i + 4] === 0x2d
+  ) {
+    return true;
+  }
+  if (/\.pdf$/i.test(fileName.trim())) {
+    const pdfLimit = Math.min(bytes.length, 8192);
+    for (let j = 0; j + 5 <= pdfLimit; j++) {
+      if (bytes[j] === 0x25 && bytes[j + 1] === 0x50 && bytes[j + 2] === 0x44 && bytes[j + 3] === 0x46 && bytes[j + 4] === 0x2d) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -313,7 +336,7 @@ async function readBook(file: { name: string; bytes: Uint8Array }, platform: Pla
   let format: BookFormat = "txt", title = name.replace(/\.[^.]+$/, "") || "参考书籍", sections: BookSection[] = [];
   progress("正在读取正文…"); await tick();
   checkCancelled(signal);
-  if (hasPdfMagic(bytes)) {
+  if (hasPdfMagic(bytes, name)) {
     format = "pdf";
     const { pages, headings } = await platform.files.extractPdf(bytes, signal);
     const byPage = new Map<number, string[]>();

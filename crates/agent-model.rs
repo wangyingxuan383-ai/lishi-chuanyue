@@ -104,20 +104,85 @@ fn copy_fields(source: &Value, target: &mut Value, keys: &[&str]) {
         }
     }
 }
+fn is_plain_user_message(msg: &Value) -> bool {
+    text(&msg["role"]) == "user"
+        && msg
+            .get("tool_calls")
+            .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))
+        && msg.get("tool_call_id").is_none_or(Value::is_null)
+}
+fn same_or_unset_name(a: &Value, b: &Value) -> bool {
+    match (a["name"].as_str(), b["name"].as_str()) {
+        (Some(na), Some(nb)) => na == nb,
+        (None, None) => true,
+        _ => false,
+    }
+}
+fn content_to_blocks(content: &Value) -> Vec<Value> {
+    if let Some(arr) = content.as_array() {
+        arr.iter()
+            .filter(|b| b["type"] != "text" || !text(&b["text"]).is_empty())
+            .cloned()
+            .collect()
+    } else {
+        let s = text(content);
+        if s.is_empty() {
+            vec![]
+        } else {
+            vec![json!({"type": "text", "text": s})]
+        }
+    }
+}
+fn merge_user_content(prev: &mut Value, next: &Value) {
+    if !prev["content"].is_array() && !next["content"].is_array() {
+        let a = text(&prev["content"]);
+        let b = text(&next["content"]);
+        prev["content"] = match (a.is_empty(), b.is_empty()) {
+            (true, _) => b.into(),
+            (_, true) => a.into(),
+            _ => format!("{a}\n\n{b}").into(),
+        };
+    } else {
+        let mut blocks = content_to_blocks(&prev["content"]);
+        blocks.extend(content_to_blocks(&next["content"]));
+        prev["content"] = Value::Array(blocks);
+    }
+}
+fn flatten_text_content(content: &Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_owned();
+    }
+    if let Some(arr) = content.as_array() {
+        return arr
+            .iter()
+            .filter_map(|b| b["text"].as_str().filter(|s| !s.is_empty()))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
+    String::new()
+}
 fn demote_non_leading_system(messages: Vec<Value>) -> Vec<Value> {
     let mut saw_non_system = false;
-    messages
-        .into_iter()
-        .map(|mut msg| {
-            let role = text(&msg["role"]);
-            if matches!(role, "user" | "assistant" | "tool") {
-                saw_non_system = true;
-            } else if saw_non_system && role == "system" {
-                msg["role"] = "user".into();
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    for mut msg in messages {
+        let role = text(&msg["role"]);
+        if matches!(role, "user" | "assistant" | "tool") {
+            saw_non_system = true;
+        } else if saw_non_system && role == "system" {
+            msg["role"] = "user".into();
+        }
+        if is_plain_user_message(&msg) {
+            if let Some(prev) = out
+                .last_mut()
+                .filter(|p| is_plain_user_message(p) && same_or_unset_name(p, &msg))
+            {
+                merge_user_content(prev, &msg);
+                continue;
             }
-            msg
-        })
-        .collect()
+        }
+        out.push(msg);
+    }
+    out
 }
 fn is_openai_o_series(url: &str, model: &str) -> bool {
     let on_openai = Url::parse(url)
@@ -242,6 +307,8 @@ fn prepare(config: &ModelConfig, body: &Value, p: Protocol) -> Result<Value> {
                             input.push(json!({"type":"function_call","call_id":call["id"],"name":call["function"]["name"],"arguments":call["function"]["arguments"]}));
                         }
                     }
+                } else if message["content"].is_array() {
+                    input.push(json!({"role":role,"content":flatten_text_content(&message["content"])}));
                 } else {
                     input.push(json!({"role":role,"content":text(&message["content"])}));
                 }
@@ -302,9 +369,24 @@ fn prepare(config: &ModelConfig, body: &Value, p: Protocol) -> Result<Value> {
                     }
                     "assistant"
                 } else {
-                    let body_text = text(&message["content"]);
-                    if !body_text.is_empty() {
-                        blocks.push(json!({"type":"text","text":body_text}));
+                    if let Some(arr) = message["content"].as_array() {
+                        for item in arr {
+                            if item["type"] == "text"
+                                || (item.get("type").is_none() && item["text"].is_string())
+                            {
+                                let t = text(&item["text"]);
+                                if !t.is_empty() {
+                                    blocks.push(json!({"type":"text","text":t}));
+                                }
+                            } else {
+                                blocks.push(item.clone());
+                            }
+                        }
+                    } else {
+                        let body_text = text(&message["content"]);
+                        if !body_text.is_empty() {
+                            blocks.push(json!({"type":"text","text":body_text}));
+                        }
                     }
                     "user"
                 };
@@ -413,7 +495,22 @@ fn prepare(config: &ModelConfig, body: &Value, p: Protocol) -> Result<Value> {
                     }
                     "model"
                 } else {
-                    parts.push(json!({"text":text(&message["content"])}));
+                    if let Some(arr) = message["content"].as_array() {
+                        for item in arr {
+                            if let Some(t) = item["text"].as_str() {
+                                if !t.is_empty() {
+                                    parts.push(json!({"text":t}));
+                                }
+                            } else {
+                                parts.push(item.clone());
+                            }
+                        }
+                        if parts.is_empty() {
+                            parts.push(json!({"text":""}));
+                        }
+                    } else {
+                        parts.push(json!({"text":text(&message["content"])}));
+                    }
                     "user"
                 };
                 if let Some(last) = contents
@@ -772,8 +869,11 @@ impl Parser {
                                 _ => "signature",
                             };
                             let part = text(&delta[key]);
-                            let old = text(&block.value[key]);
-                            block.value[key] = format!("{old}{part}").into();
+                            if let Some(Value::String(existing)) = block.value.get_mut(key) {
+                                existing.push_str(part);
+                            } else {
+                                block.value[key] = Value::String(part.to_owned());
+                            }
                             if key == "text" {
                                 self.result.text.push_str(part);
                             } else if key == "thinking" && !part.is_empty() {
@@ -1016,6 +1116,7 @@ pub async fn complete(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream")));
+    const STREAM_EMIT_INTERVAL: Duration = Duration::from_millis(40);
     let mut parser = Parser::new(p);
     let mut buffer = vec![];
     let mut data = String::new();
@@ -1023,6 +1124,8 @@ pub async fn complete(
     let mut first = None;
     let mut streamed_text_len = 0;
     let mut streamed_thinking_len = 0;
+    let mut last_text_emit: Option<Instant> = None;
+    let mut last_thinking_emit: Option<Instant> = None;
     let mut thinking_notified = false;
     'read: loop {
         let chunk = tokio::select! {_ = cancel.cancelled()=>return Err(Error::Cancelled),r=tokio::time::timeout(Duration::from_millis(if first.is_none() {story_core::chat::FIRST_BYTE_MS} else {story_core::chat::IDLE_MS}),response.chunk())=>r.map_err(|_|provider(if first.is_none() {"timeout_first"} else {"timeout_idle"},None,"等待模型内容超时",first.is_some()))?.map_err(|e|provider("network",None,story_core::failure::connection_reason(&e),first.is_some()))?};
@@ -1061,18 +1164,35 @@ pub async fn complete(
                     return Err(invalid("模型意外返回认证信息，已停止并隐藏"));
                 }
                 let done = parser.push(payload)?;
+                let cur_thinking_len = parser.current_thinking().len();
+                let cur_text_len = parser.current_text().len();
                 if !thinking_notified && streamed_text_len == 0 && parser.has_thinking() {
                     thinking_notified = true;
                     sink("\0phase:thinking".into());
                 }
-                if parser.current_thinking().len() > streamed_thinking_len {
-                    streamed_thinking_len = parser.current_thinking().len();
-                    sink(format!("\0thinking:{}", parser.current_thinking()));
+                if cur_thinking_len > streamed_thinking_len {
+                    let should_emit_thinking = done
+                        || last_thinking_emit.is_none()
+                        || (cur_text_len > 0 && streamed_text_len == 0)
+                        || last_thinking_emit.is_some_and(|t| t.elapsed() >= STREAM_EMIT_INTERVAL);
+                    if should_emit_thinking {
+                        streamed_thinking_len = cur_thinking_len;
+                        last_thinking_emit = Some(Instant::now());
+                        sink(format!("\0thinking:{}", parser.current_thinking()));
+                    }
                 }
-                if parser.current_text().len() > streamed_text_len {
-                    streamed_text_len = parser.current_text().len();
+                if cur_text_len > 0 {
                     first.get_or_insert(started.elapsed().as_millis() as u64);
-                    sink(parser.current_text().into());
+                }
+                if cur_text_len > streamed_text_len {
+                    let should_emit_text = done
+                        || last_text_emit.is_none()
+                        || last_text_emit.is_some_and(|t| t.elapsed() >= STREAM_EMIT_INTERVAL);
+                    if should_emit_text {
+                        streamed_text_len = cur_text_len;
+                        last_text_emit = Some(Instant::now());
+                        sink(parser.current_text().into());
+                    }
                 }
                 data.clear();
                 if done {
@@ -1102,10 +1222,18 @@ pub async fn complete(
         }
         parser.push(raw)?;
     }
+    if !thinking_notified && streamed_text_len == 0 && parser.has_thinking() {
+        sink("\0phase:thinking".into());
+    }
+    if parser.current_thinking().len() > streamed_thinking_len {
+        sink(format!("\0thinking:{}", parser.current_thinking()));
+    }
     let mut result = parser.finish_with_tools(sse,&tools)?;
     if !result.text.is_empty() {
         first.get_or_insert(started.elapsed().as_millis() as u64);
-        sink(result.text.clone());
+        if result.text.len() != streamed_text_len || last_text_emit.is_none() {
+            sink(result.text.clone());
+        }
     }
     result.first_token_ms = first;
     result.total_ms = started.elapsed().as_millis() as u64;
@@ -1541,9 +1669,10 @@ mod tests {
         let o3_wire = prepare(&o3_cfg, &chat::request(&o3_cfg, &msgs, &[], false), Protocol::Chat).unwrap();
         assert!(o3_wire.get("max_tokens").is_none());
         assert_eq!(o3_wire["max_completion_tokens"], 500);
+        assert_eq!(o3_wire["messages"].as_array().unwrap().len(), 2);
         assert_eq!(o3_wire["messages"][0]["role"], "system");
         assert_eq!(o3_wire["messages"][1]["role"], "user");
-        assert_eq!(o3_wire["messages"][2]["role"], "user");
+        assert_eq!(o3_wire["messages"][1]["content"], "开始\n\n【查阅到此为止】直接写正文");
 
         // 2. Anthropic: thinking enabled with budget_tokens bumps max_tokens >= budget + 2048,
         //    omits temperature != 1.0 and top_k, and keeps trailing system out of top-level system.
@@ -1557,7 +1686,11 @@ mod tests {
         assert!(anth_wire.get("temperature").is_none());
         assert!(anth_wire.get("top_k").is_none());
         assert_eq!(anth_wire["system"].as_array().unwrap().len(), 1);
-        assert_eq!(anth_wire["messages"][0]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(anth_wire["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            anth_wire["messages"][0]["content"][0]["text"],
+            "开始\n\n【查阅到此为止】直接写正文"
+        );
 
         // 3. Gemini: rewrites /models/{old}:... for aux_model and expands bare /v1beta URLs.
         let bare = Url::parse("https://generativelanguage.googleapis.com/v1beta").unwrap();
@@ -1573,6 +1706,143 @@ mod tests {
         let gemini_cfg = config("gemini");
         let gem_wire = prepare(&gemini_cfg, &chat::request(&gemini_cfg, &msgs, &[], false), Protocol::Gemini).unwrap();
         assert_eq!(gem_wire["systemInstruction"]["parts"].as_array().unwrap().len(), 1);
-        assert_eq!(gem_wire["contents"][0]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(gem_wire["contents"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            gem_wire["contents"][0]["parts"][0]["text"],
+            "开始\n\n【查阅到此为止】直接写正文"
+        );
+    }
+
+    #[test]
+    fn demoted_non_leading_system_merges_with_adjacent_plain_user_strings_and_blocks() {
+        // 1. Demoted system BEFORE plain user and AFTER plain user merge into single alternating user turns:
+        let chat_cfg = config("chat-completions");
+        let msgs = vec![
+            json!({"role":"system","content":"首条系统规则"}),
+            json!({"role":"user","content":"第一问"}),
+            json!({"role":"assistant","content":"第一答"}),
+            json!({"role":"system","content":"【前情备忘】"}),
+            json!({"role":"user","content":"第二问"}),
+            json!({"role":"system","content":"【收尾约束】"}),
+        ];
+        let wired = prepare(&chat_cfg, &chat::request(&chat_cfg, &msgs, &[], false), Protocol::Chat).unwrap();
+        let out = wired["messages"].as_array().unwrap();
+        assert_eq!(out.len(), 4, "never leaves consecutive user messages: {out:?}");
+        assert_eq!(out[0]["role"], "system");
+        assert_eq!(out[1]["role"], "user");
+        assert_eq!(out[2]["role"], "assistant");
+        assert_eq!(out[3]["role"], "user");
+        assert_eq!(out[3]["content"], "【前情备忘】\n\n第二问\n\n【收尾约束】");
+
+        // 2. Content-block array + demoted system string + content-block array merge cleanly across Chat & Anthropic:
+        let block_msgs = vec![
+            json!({"role":"system","content":"规则"}),
+            json!({"role":"user","content":[{"type":"text","text":"段落甲"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}),
+            json!({"role":"system","content":"系统补充"}),
+            json!({"role":"user","content":[{"type":"text","text":"段落乙"}]}),
+        ];
+        let chat_blocks = prepare(&chat_cfg, &chat::request(&chat_cfg, &block_msgs, &[], false), Protocol::Chat).unwrap();
+        let merged_arr = chat_blocks["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(chat_blocks["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(merged_arr.len(), 4);
+        assert_eq!(merged_arr[0]["text"], "段落甲");
+        assert_eq!(merged_arr[1]["type"], "image_url");
+        assert_eq!(merged_arr[2], json!({"type":"text","text":"系统补充"}));
+        assert_eq!(merged_arr[3]["text"], "段落乙");
+
+        let anth_cfg = config("anthropic");
+        let anth_blocks = prepare(&anth_cfg, &chat::request(&anth_cfg, &block_msgs, &[], false), Protocol::Anthropic).unwrap();
+        assert_eq!(anth_blocks["messages"].as_array().unwrap().len(), 1);
+        let anth_content = anth_blocks["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(anth_content.len(), 4);
+        assert_eq!(anth_content[0]["text"], "段落甲");
+        assert_eq!(anth_content[2]["text"], "系统补充");
+        assert_eq!(anth_content[3]["text"], "段落乙");
+
+        // 3. Tool replies (`role == "tool"`) are never misclassified as plain user turns:
+        let tool_msgs = vec![
+            json!({"role":"system","content":"规则"}),
+            json!({"role":"user","content":"查时间"}),
+            json!({"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_clock","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"c1","content":"{\"ok\":true}"}),
+            json!({"role":"system","content":"【停止调用工具】"}),
+        ];
+        let tool_wired = prepare(&chat_cfg, &chat::request(&chat_cfg, &tool_msgs, &[], false), Protocol::Chat).unwrap();
+        let tool_out = tool_wired["messages"].as_array().unwrap();
+        assert_eq!(tool_out.len(), 5);
+        assert_eq!(tool_out[3]["role"], "tool");
+        assert_eq!(tool_out[4]["role"], "user");
+        assert_eq!(tool_out[4]["content"], "【停止调用工具】");
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_thinking_and_text_streaming_throttles_without_losing_final_content() {
+        let mut events_wire = vec![json!({"type":"message_start","message":{"usage":{"input_tokens":8,"output_tokens":0}}})];
+        events_wire.push(json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}));
+        let expected_thinking: String = (0..120).map(|i| format!("思{i};")).collect();
+        for i in 0..120 {
+            events_wire.push(json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":format!("思{i};")}}));
+        }
+        events_wire.push(json!({"type":"content_block_stop","index":0}));
+        events_wire.push(json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}));
+        let expected_text: String = (0..120).map(|i| format!("文{i};")).collect();
+        for i in 0..120 {
+            events_wire.push(json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":format!("文{i};")}}));
+        }
+        events_wire.push(json!({"type":"content_block_stop","index":1}));
+        events_wire.push(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":60}}));
+        events_wire.push(json!({"type":"message_stop"}));
+        let wire: String = events_wire.into_iter().map(event).collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf);
+            let output = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}", wire.len());
+            socket.write_all(output.as_bytes()).unwrap();
+        });
+        let mut cfg = config("anthropic");
+        cfg.url = format!("http://{address}/v1/messages");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_sink = seen.clone();
+        let result = complete(
+            client,
+            cfg.clone(),
+            body(&cfg),
+            "fixture-key".into(),
+            CancellationToken::new(),
+            Arc::new(move |s| seen_sink.lock().unwrap().push(s)),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(result.text, expected_text);
+        let frames = seen.lock().unwrap();
+        let thinking_frames: Vec<&str> = frames
+            .iter()
+            .filter_map(|f| f.strip_prefix("\0thinking:"))
+            .collect();
+        let text_frames: Vec<&str> = frames
+            .iter()
+            .filter(|f| !f.starts_with('\0'))
+            .map(String::as_str)
+            .collect();
+        assert!(!thinking_frames.is_empty());
+        assert!(
+            thinking_frames.len() < 40,
+            "120 rapid thinking deltas must be throttled against O(N^2) copies, got {}",
+            thinking_frames.len()
+        );
+        assert_eq!(*thinking_frames.last().unwrap(), expected_thinking);
+        assert!(!text_frames.is_empty());
+        assert!(
+            text_frames.len() < 40,
+            "120 rapid text deltas must be throttled against O(N^2) copies, got {}",
+            text_frames.len()
+        );
+        assert_eq!(*text_frames.last().unwrap(), expected_text);
     }
 }

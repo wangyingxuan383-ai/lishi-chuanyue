@@ -11,6 +11,8 @@ export interface WorldCard {
   turns: number;
   /** The dynasty for the cover's seal; none for a free world or an unknown era. */
   seal?: string;
+  /** Whether `world.settings.epilogue` matches the current route and head position (`R45-T006 F4`). */
+  epilogueActive?: boolean;
 }
 
 export interface HomeViewProps {

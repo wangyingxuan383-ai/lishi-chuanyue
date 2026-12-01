@@ -1,0 +1,681 @@
+/* R44 Play screen styles: compact topbar time (E1), layout/tools previews (A2/A3/A4/E2),
+   in-stream chapters & end cards (B1/B2), inline noun lookup (D1), quick phrases & quote tool (D2/D3),
+   turn reference transparency (F3), and world epilogue sheet (D4).
+   Uses design tokens exclusively so all 4 themes/styles and motion levels stay consistent. */
+
+/* ---------- E1: Compact Topbar Time (date truncates first, shichen always visible) ---------- */
+.play .topbar .subtitle.topbar-time {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: clip;
+}
+
+.play .topbar .topbar-date {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.play .topbar .topbar-shichen {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+@media (max-width: 395px) {
+  .play .topbar {
+    gap: 2px;
+    padding-inline: max(4px, env(safe-area-inset-left)) max(4px, env(safe-area-inset-right));
+  }
+  .play .topbar .icon-btn {
+    min-width: 38px;
+    padding: 0 6px;
+  }
+}
+
+/* ---------- A2: MoreMenu Top 4 Grid & Compact Groups (fits 390x844 without scrolling) ---------- */
+.more-sheet-compact {
+  display: grid;
+  gap: var(--s2);
+}
+
+.more-top-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--s2);
+  margin-bottom: 2px;
+}
+
+.more-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 62px;
+  padding: var(--s2) var(--s1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--raised);
+  color: var(--fg);
+  font-family: var(--serif);
+  font-size: var(--text-sm);
+  line-height: 1.2;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.more-tile .icon {
+  color: var(--accent-text);
+}
+
+.more-tile span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.more-tile:active:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent-text);
+}
+
+.more-compact-group {
+  display: grid;
+  gap: 4px;
+}
+
+.more-compact-group > h3.settings-sub {
+  margin: 2px 0 0;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.more-group-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.more-group-grid > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  min-height: 38px;
+  padding: 4px 10px;
+  border: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-sm);
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.more-group-grid > button .icon {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.more-group-grid > button span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.more-group-grid > button:active:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+/* ---------- A3: Compact Anchored Mode Popover above .mode-btn (<= 200ms) ---------- */
+.mode-popover-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-backdrop);
+  background: transparent;
+}
+
+.mode-popover {
+  position: absolute;
+  left: max(10px, env(safe-area-inset-left), calc((100% - 660px) / 2));
+  bottom: calc(100% + 6px);
+  z-index: var(--z-sheet);
+  width: min(284px, calc(100vw - 20px));
+  padding: var(--s2);
+  display: grid;
+  gap: 2px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-dialog);
+  background: var(--raised);
+  box-shadow: var(--elev-2);
+  transform-origin: bottom left;
+  animation: r44-pop-in var(--dur-fast) var(--ease-out) both;
+}
+
+@keyframes r44-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.mode-popover .mode-option {
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  min-height: 42px;
+  border: none;
+  border-radius: var(--radius);
+  background: transparent;
+}
+
+.mode-popover .mode-option[aria-pressed="true"] {
+  background: var(--accent-soft);
+}
+
+.mode-popover .mode-popover-divider {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--line);
+}
+
+/* ---------- A4: Generation Tier Entry at Top of ReadingQuick (Aa) ---------- */
+.reading-depth-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  width: 100%;
+  min-height: var(--tap);
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--raised);
+  text-align: left;
+  font-size: var(--text-ui);
+}
+
+.reading-depth-entry b {
+  font-family: var(--serif);
+  font-size: var(--text-md);
+  color: var(--fg);
+}
+
+.reading-depth-entry .reading-depth-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+/* ---------- E2: Turn Tools Variants (甲 lighter text, 乙 subtle corner trigger) ---------- */
+.turn-tools.turn-tools-a {
+  gap: 0;
+  margin-top: 8px;
+  margin-bottom: 6px;
+}
+
+.turn-tools.turn-tools-a .tool-btn {
+  min-height: 32px;
+  padding: 2px 8px;
+  font-size: var(--text-xs);
+  color: var(--muted);
+  opacity: 0.84;
+}
+
+.play[data-r44-tools="a"] .next-choices {
+  margin-top: 26px;
+}
+
+.turn-tools.turn-tools-b {
+  margin-top: 6px;
+}
+
+.turn-tools-corner {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 2px 10px;
+  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.play[data-r44-tools="b"] .next-choices {
+  margin-top: 20px;
+}
+
+/* ---------- B1 & B2: In-Stream Chapter Headings & Chapter-End Summary Cards ---------- */
+.chapter-heading {
+  margin: var(--s5) 0 var(--s3);
+  break-before: column;
+  break-inside: avoid;
+}
+
+.story-inner > .chapter-heading:first-child {
+  margin-top: var(--s2);
+}
+
+.chapter-heading-btn {
+  display: grid;
+  gap: 4px;
+  justify-items: center;
+  width: 100%;
+  padding: var(--s2) var(--s3);
+  border: none;
+  border-radius: var(--radius-card);
+  background: transparent;
+  text-align: center;
+  color: var(--fg);
+}
+
+.chapter-heading-btn:active:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+.chapter-heading-title {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 2px 0 0;
+  font-family: var(--serif);
+  font-size: calc(var(--story-size) * 1.06);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--accent-text);
+}
+
+.chapter-stale-tag {
+  font-family: var(--sans);
+  font-size: var(--text-2xs);
+  font-weight: 400;
+  letter-spacing: 0;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
+}
+
+.chapter-heading-gist {
+  margin: 0;
+  max-width: 100%;
+  font-family: var(--serif);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Suppress duplicate turn-to-turn ornament right after a chapter heading or end card */
+.chapter-heading + .turn::before,
+.chapter-end-card + .turn::before {
+  display: none;
+}
+
+.chapter-end-card {
+  margin: var(--s3) 0 var(--s4);
+  padding: var(--s3) var(--s4);
+  border: 1px solid var(--line);
+  border-top: 3px double var(--line);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  font-family: var(--serif);
+  break-inside: avoid;
+}
+
+.chapter-end-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+
+.chapter-end-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2);
+  font-family: var(--serif);
+  font-size: var(--text-md);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--accent-text);
+}
+
+.chapter-end-toggle {
+  min-height: 32px;
+  padding: 2px 8px;
+  font-family: var(--sans);
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.chapter-end-body {
+  display: grid;
+  gap: var(--s2);
+  margin-top: var(--s2);
+  padding-top: var(--s2);
+  border-top: 1px dashed var(--line);
+}
+
+.chapter-end-points {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: var(--text-ui);
+  line-height: 1.65;
+  color: var(--fg);
+}
+
+.chapter-end-gains {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.chapter-end-gains-label {
+  font-family: var(--sans);
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.chapter-end-pill {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--raised);
+  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  color: var(--chip);
+}
+
+.chapter-end-pill.gain {
+  color: var(--gain);
+}
+
+.chapter-end-pill.loss {
+  color: var(--loss);
+}
+
+.chapter-end-pill.warn {
+  color: var(--warn);
+}
+
+/* ---------- D1: Inline Tap-to-Inspect Nouns in Completed Passages ---------- */
+.story-text .entity-term {
+  text-indent: 0;
+  border-bottom: 1px dashed color-mix(in srgb, var(--accent-text) 46%, var(--line));
+  padding-bottom: 1px;
+  cursor: pointer;
+  border-radius: var(--radius-2xs);
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.story-text .entity-term:active,
+.story-text .entity-term:focus-visible {
+  background: var(--accent-soft);
+  border-bottom-color: var(--accent-text);
+  outline: none;
+}
+
+.entity-sheet {
+  display: grid;
+  gap: var(--s3);
+}
+
+.entity-sheet-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.entity-sheet-prose {
+  margin: 0;
+  padding: var(--s3);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-card);
+  background: var(--raised);
+  font-family: var(--serif);
+  font-size: var(--text-md);
+  line-height: 1.75;
+  white-space: pre-wrap;
+}
+
+/* ---------- D2 & D3: Quick Phrases Bar & Quote Insertion Button ---------- */
+.quick-phrases-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.quick-phrases-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.quick-phrases-label {
+  flex: 0 0 auto;
+  font-size: var(--text-xs);
+  color: var(--muted);
+  padding-right: 2px;
+}
+
+.quick-phrase-chip {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  background: var(--raised);
+  color: var(--fg);
+  font-family: var(--serif);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.quick-phrase-chip:active:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent-text);
+  color: var(--accent-text);
+}
+
+.quick-phrase-chip.quick-phrase-save {
+  border-style: dashed;
+  color: var(--accent-text);
+  background: transparent;
+  font-family: var(--sans);
+}
+
+.quick-phrase-chip.quick-phrase-manage {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--sans);
+  padding-inline: 6px;
+}
+
+.composer-tools .quote-btn {
+  font-family: var(--serif);
+  font-size: var(--text-md);
+  font-weight: 600;
+  letter-spacing: -0.04em;
+}
+
+.quick-phrase-manage-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.quick-phrase-manage-row .grow {
+  min-width: 0;
+  font-family: var(--serif);
+  font-size: var(--text-ui);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-phrase-manage-row .icon-btn {
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0 4px;
+}
+
+/* ---------- F3: Turn Reference Transparency ("参考了 N 项") ---------- */
+.turn-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 8px 0 2px;
+}
+
+.turn-meta-bar > button.turn-changes {
+  width: auto;
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+}
+
+button.turn-refs-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1px dashed color-mix(in srgb, var(--line) 90%, transparent);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--sans);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+button.turn-refs-btn:active:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.turn-refs-group {
+  display: grid;
+  gap: 6px;
+}
+
+.turn-refs-group h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.turn-refs-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.turn-ref-pill {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: var(--raised);
+  font-family: var(--serif);
+  font-size: var(--text-sm);
+  color: var(--fg);
+}
+
+/* ---------- D4: World Epilogue Sheet ("写完这一局") ---------- */
+.epilogue-card {
+  padding: var(--s4);
+  border: 1px solid var(--line);
+  border-top: 3px double var(--line);
+  border-bottom: 3px double var(--line);
+  border-radius: var(--radius-card);
+  background: var(--raised);
+  display: grid;
+  gap: var(--s3);
+}
+
+.epilogue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  padding-bottom: var(--s2);
+  border-bottom: 1px dashed var(--line);
+}
+
+.epilogue-head h3 {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: var(--text-xl);
+  letter-spacing: 0.08em;
+  color: var(--fg);
+}
+
+.epilogue-prose .story-text {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+@media (hover: hover) {
+  .more-tile:hover:not(:disabled),
+  .more-group-grid > button:hover:not(:disabled),
+  .quick-phrase-chip:hover:not(:disabled),
+  button.turn-refs-btn:hover:not(:disabled),
+  .turn-tools-corner:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent-soft) 50%, transparent);
+    color: var(--accent-text);
+  }
+  .story-text .entity-term:hover {
+    background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+    border-bottom-color: var(--accent-text);
+  }
+}
+
+:root[data-motion="off"] .mode-popover {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mode-popover {
+    animation: none !important;
+  }
+}

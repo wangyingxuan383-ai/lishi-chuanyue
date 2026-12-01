@@ -1,0 +1,353 @@
+/* R44 Screen Enhancements (Setup A6, NewGame A5/B7, Home D4).
+   Uses design tokens exclusively; animations touch only transform/opacity and obey motion=off. */
+
+/* ---------- Setup A6: HTTP confirmation sits stably below API Key ---------- */
+.setup .setup-http-warn {
+  margin: 0;
+  padding: var(--s2) var(--s3);
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+  align-items: flex-start;
+  line-height: 1.5;
+}
+
+/* ---------- NewGame A5: 30-second streamlined onboarding ---------- */
+.newgame .starter-row {
+  gap: var(--s2);
+}
+
+.newgame .starter {
+  min-height: 80px;
+  padding: 10px var(--s2);
+}
+
+.newgame .idea-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(154px, 1fr));
+  gap: var(--s2);
+}
+
+.newgame .idea-actions > button {
+  width: 100%;
+  min-height: var(--tap);
+  padding: var(--s2) 10px;
+  white-space: normal;
+  line-height: 1.32;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px var(--s1);
+  text-align: center;
+}
+
+.newgame .assist-start-btn {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
+  background: color-mix(in srgb, var(--accent-soft) 58%, var(--surface));
+  color: var(--accent-text);
+  font-family: var(--serif);
+  font-weight: 600;
+}
+
+.newgame .assist-start-btn small {
+  font-family: var(--sans);
+  font-size: var(--text-xs);
+  font-weight: 400;
+  color: var(--muted);
+}
+
+:root[data-style="ink"] .newgame .assist-start-btn {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
+  border-radius: var(--radius);
+}
+
+/* Collapsible secondary settings container ("更多设定（可选）") */
+.more-settings {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+}
+
+:root[data-style="ink"] .more-settings {
+  border-color: transparent;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--elev-1);
+}
+
+.more-settings-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  width: 100%;
+  min-height: 54px;
+  padding: 10px 14px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  white-space: normal;
+}
+
+.more-settings-toggle-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.more-settings-toggle-text b {
+  font-family: var(--serif);
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.more-settings-toggle-text small {
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.more-settings-toggle-action {
+  flex-shrink: 0;
+  font-size: var(--text-sm);
+  color: var(--accent-text);
+  white-space: nowrap;
+}
+
+.more-settings.open .more-settings-toggle {
+  border-bottom: 1px dashed color-mix(in srgb, var(--line) 78%, transparent);
+}
+
+.more-settings-body {
+  padding: var(--s3) 14px 14px;
+  animation: r44-fade-in var(--dur) var(--ease-out) both;
+}
+
+.more-settings-body > details {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--raised) 82%, transparent);
+  padding: 0 14px;
+}
+
+.more-settings-body > details > summary {
+  font-family: var(--serif);
+  font-size: var(--text-ui);
+  color: var(--fg);
+  gap: var(--s1);
+}
+
+.more-settings-body > details[open] {
+  padding-bottom: var(--s3);
+  background: var(--raised);
+}
+
+.more-settings-body > details[open] > summary {
+  border-bottom: 1px dashed color-mix(in srgb, var(--line) 75%, transparent);
+  margin-bottom: 10px;
+}
+
+/* Sticky start bar stays pinned when tapping starter buttons on touch screens;
+   yields to static layout only when a text input or textarea actually takes focus. */
+@media (pointer: coarse) {
+  .newgame:focus-within:not(:has(input:focus, textarea:focus, [contenteditable="true"]:focus)) .sticky-bar {
+    position: fixed;
+    padding-inline: max(var(--s4), env(safe-area-inset-left), calc((100% - 608px) / 2)) max(var(--s4), env(safe-area-inset-right), calc((100% - 608px) / 2));
+    box-shadow: 0 -8px 20px -8px var(--shadow);
+  }
+  .newgame:focus-within:not(:has(input:focus, textarea:focus, [contenteditable="true"]:focus)) .setup-form {
+    padding-bottom: calc(88px + env(safe-area-inset-bottom));
+  }
+}
+
+/* Highlighted sticky-bar CTA right after tapping "随便穿" */
+.sticky-bar button.primary.ready-start {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s2);
+  font-family: var(--serif);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  box-shadow: var(--elev-2);
+}
+
+:root[data-motion="rich"] .sticky-bar button.primary.ready-start {
+  animation: r44-ready-pop var(--dur-slow) var(--ease-out) both;
+}
+
+.ready-start-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--on-accent) 20%, transparent);
+  color: var(--on-accent);
+  font-family: var(--sans);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+/* ---------- NewGame B7: Opening Wait Setup Summary Card ---------- */
+.opening-setup-card {
+  margin: var(--s3) auto 0;
+  max-width: 440px;
+  padding: var(--s3) var(--s4);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--elev-1);
+  display: grid;
+  gap: 6px;
+  text-align: left;
+  animation: r44-fade-in var(--dur) var(--ease-out) both;
+}
+
+:root[data-style="ink"] .opening-setup-card {
+  border-color: transparent;
+  border-left: 3px solid var(--accent);
+}
+
+.opening-setup-card.leaving {
+  pointer-events: none;
+  animation: r44-fade-out var(--dur-fast) var(--ease-in) forwards;
+}
+
+.opening-setup-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.opening-setup-mode {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--s2);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-family: var(--serif);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.opening-setup-hero {
+  font-family: var(--serif);
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.opening-setup-identity {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.opening-setup-premise {
+  margin: 0;
+  padding-top: var(--s1);
+  border-top: 1px dashed color-mix(in srgb, var(--line) 72%, transparent);
+  font-family: var(--serif);
+  font-size: var(--text-ui);
+  line-height: 1.65;
+  color: var(--fg);
+}
+
+/* ---------- Home D4: Epilogue "完" Cinnabar Seal on World Cards ---------- */
+.home-worlds-host {
+  display: contents;
+}
+
+.scene-book,
+.strip-cover-wrap {
+  position: relative;
+}
+
+.home-epilogue-seal-wrap {
+  position: absolute;
+  pointer-events: none;
+  z-index: var(--z-lift);
+  display: inline-grid;
+  place-items: center;
+  filter: drop-shadow(0 2px 5px var(--shadow));
+}
+
+.scene-book .home-epilogue-seal-wrap {
+  right: -6px;
+  bottom: -6px;
+}
+
+.strip-cover-wrap .home-epilogue-seal-wrap {
+  right: -5px;
+  bottom: -5px;
+}
+
+.shelf-book:not(.featured) .home-epilogue-seal-wrap {
+  left: 50%;
+  bottom: 26px;
+  transform: translateX(-50%);
+}
+
+.shelf-book.featured .home-epilogue-seal-wrap {
+  right: 4px;
+  bottom: 6px;
+}
+
+@keyframes r44-fade-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes r44-fade-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0);
+  }
+}
+
+@keyframes r44-ready-pop {
+  0% {
+    transform: scale(0.97);
+  }
+  60% {
+    transform: scale(1.02);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .more-settings-body,
+  .opening-setup-card,
+  .opening-setup-card.leaving,
+  .sticky-bar button.primary.ready-start {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+:root[data-motion="off"] .more-settings-body,
+:root[data-motion="off"] .opening-setup-card,
+:root[data-motion="off"] .opening-setup-card.leaving,
+:root[data-motion="off"] .sticky-bar button.primary.ready-start {
+  animation: none !important;
+  transition: none !important;
+}

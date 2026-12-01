@@ -36,7 +36,7 @@ function editable(target: EventTarget | null): boolean {
   return !!el.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])");
 }
 
-const OVERLAY = ".sheet, .dialog, .panel:not(.docked)";
+const OVERLAY = ".sheet, .dialog, .panel:not(.docked), .mode-popover";
 
 export function useShortcuts(map: Record<string, Shortcut>, enabled: boolean) {
   const latest = useRef(map);

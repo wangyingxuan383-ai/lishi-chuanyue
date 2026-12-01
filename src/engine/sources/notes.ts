@@ -37,6 +37,15 @@ export const STORY_NOTE_KINDS: [NoteKind, string, string][] = [
 ];
 export const NOTE_KIND_LABEL = Object.fromEntries(NOTE_KINDS.map(([k, l]) => [k, l])) as Record<NoteKind, string>;
 
+export interface NoteOutline {
+  batch: number;
+  from: number;
+  to: number;
+  text: string;
+  /** Immutable story route anchor, including chapters not yet merged into the overview. */
+  toNode?: string;
+}
+
 /** `auto`: the story's own 主线梗概, kept up with each new chapter summary (D174). */
 /** `toNode` (本局札记): the passage the note covers up to, so a note made on another route is known as such. */
 /** `staleFrom` (本局札记): the earliest turn whose text was edited after the note was made (D183). */
@@ -57,6 +66,7 @@ export interface NoteScope {
     parts?: string[];
     batchSizes?: number[];
     materialKeys?: string[];
+    outlines?: NoteOutline[];
     updateFrom?: number;
     syncTitle?: boolean;
   };
@@ -65,6 +75,8 @@ export interface NoteScope {
 export interface NoteProgress {
   parts: string[];
   total: number;
+  /** Per-batch summaries kept after completion (`细纲`, R44 H2) with each batch's covered section/turn range. */
+  outlines?: NoteOutline[];
   /** The player paused it: the automatic 主线梗概 leaves it until the player resumes (R43 A8). */
   held?: boolean;
   /** Number of source pieces in each batch. Completed batches keep their boundaries. */
@@ -96,6 +108,7 @@ export interface NoteProgress {
     baseParts?: string[];
     baseBatchSizes?: number[];
     baseMaterialKeys?: string[];
+    baseOutlines?: NoteOutline[];
   };
   /** Last passage of the immutable route read by an unfinished story note. */
   routeNode?: string;
@@ -211,25 +224,53 @@ export function newNote(bookId: string, kind: NoteKind, scope: NoteScope, title:
 const NOTE_CN_DIGITS: Record<string, number> = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
 const NOTE_CN_UNITS: Record<string, number> = { 十: 10, 百: 100, 千: 1000, 万: 10000 };
 
-function parseNoteChapterNum(raw: string): number | null {
+/**
+ * Parses Arabic digits, standard Chinese numerals (“三十五” → 35, “一百零八” → 108),
+ * and digit-by-digit positional Chinese numerals (“一〇五” → 105, “二零三” → 203, “一零零八” → 1008).
+ */
+export function parseChineseChapterNum(raw: string, allowZero = false): number | null {
   const s = raw.trim();
   if (!s) return null;
   if (/^\d+$/.test(s)) {
     const n = Number(s);
-    return Number.isSafeInteger(n) && n > 0 ? n : null;
+    return Number.isSafeInteger(n) && (allowZero ? n >= 0 : n > 0) ? n : null;
   }
-  let total = 0, section = 0, current = 0, hasDigit = false;
+  let hasUnit = false;
   for (const ch of s) {
-    if (ch in NOTE_CN_DIGITS) { current = NOTE_CN_DIGITS[ch]; hasDigit = true; }
-    else if (ch in NOTE_CN_UNITS) {
-      const unit = NOTE_CN_UNITS[ch];
-      if (unit === 10000) { section = (section + current) * unit; total += section; section = 0; current = 0; }
-      else { section += (current === 0 && unit === 10 ? 1 : current) * unit; current = 0; }
-      hasDigit = true;
-    } else return null;
+    if (ch in NOTE_CN_UNITS) hasUnit = true;
+    else if (!(ch in NOTE_CN_DIGITS)) return null;
+  }
+  if (!hasUnit) {
+    let val = 0;
+    for (const ch of s) {
+      val = val * 10 + NOTE_CN_DIGITS[ch]!;
+      if (!Number.isSafeInteger(val)) return null;
+    }
+    return allowZero ? (val >= 0 ? val : null) : (val > 0 ? val : null);
+  }
+  let total = 0, section = 0, current = 0;
+  for (const ch of s) {
+    if (ch in NOTE_CN_DIGITS) {
+      current = NOTE_CN_DIGITS[ch]!;
+    } else {
+      const unit = NOTE_CN_UNITS[ch]!;
+      if (unit === 10000) {
+        section = (section + current) * unit;
+        total += section;
+        section = 0;
+        current = 0;
+      } else {
+        section += (current === 0 && unit === 10 ? 1 : current) * unit;
+        current = 0;
+      }
+    }
   }
   const value = total + section + current;
-  return hasDigit && value > 0 ? value : null;
+  return Number.isSafeInteger(value) && (allowZero ? value >= 0 : value > 0) ? value : null;
+}
+
+function parseNoteChapterNum(raw: string): number | null {
+  return parseChineseChapterNum(raw, false);
 }
 
 /** Chapter labels describe the supplied text, not verified original passages. */
@@ -269,6 +310,177 @@ export function newStoryNote(worldId: string, kind: NoteKind, scope: NoteScope, 
   return { ...newNote("", kind, scope, title, worldId), source: "story" };
 }
 
+export function projectStoryNoteOutlines(
+  note: CanonNote,
+  routeNodes?: Set<string> | null,
+): CanonNote {
+  if (!isStory(note) || note.originWorldId || !note.progress.outlines?.length) return note;
+  const coveredTo = note.scope.to ?? -1;
+  const baseOutlines: NoteOutline[] = [];
+  const seenSpans = new Set<string>();
+  for (const o of note.progress.outlines) {
+    if (o.from <= coveredTo && (!o.toNode || !routeNodes || routeNodes.has(o.toNode))) {
+      const key = `${o.from}:${o.to}`;
+      if (!seenSpans.has(key)) {
+        seenSpans.add(key);
+        baseOutlines.push({ ...o });
+      }
+    }
+  }
+  const trailingCandidates = note.progress.outlines
+    .filter(
+      (o) =>
+        o.from > coveredTo &&
+        Boolean(o.text.trim()) &&
+        (!o.toNode || !routeNodes || routeNodes.has(o.toNode)),
+    )
+    .sort((a, b) => a.from - b.from || a.to - b.to || a.batch - b.batch);
+  const appendedTexts: string[] = [];
+  const nextOutlines = [...baseOutlines];
+  let combinedContent = note.content;
+  for (const o of trailingCandidates) {
+    const key = `${o.from}:${o.to}`;
+    if (seenSpans.has(key)) continue;
+    seenSpans.add(key);
+    const trimmed = o.text.trim();
+    nextOutlines.push({ ...o, batch: nextOutlines.length });
+    if (!combinedContent.includes(trimmed)) {
+      appendedTexts.push(trimmed);
+    }
+  }
+  if (appendedTexts.length) {
+    combinedContent = `${combinedContent.trimEnd()}\n\n${appendedTexts.join("\n\n")}`;
+  }
+  const outlinesChanged =
+    nextOutlines.length !== note.progress.outlines.length ||
+    nextOutlines.some((o, i) => {
+      const prev = note.progress.outlines![i];
+      return !prev || o.from !== prev.from || o.to !== prev.to || o.text !== prev.text || o.batch !== prev.batch;
+    });
+  if (combinedContent === note.content && !outlinesChanged) {
+    return note;
+  }
+  return {
+    ...note,
+    content: combinedContent,
+    progress: {
+      ...note.progress,
+      ...(nextOutlines.length ? { outlines: nextOutlines } : { outlines: undefined }),
+    },
+  };
+}
+
+export type CarriedNoteSeed = Omit<CanonNote, "id" | "worldId" | "createdAt" | "updatedAt">;
+
+export interface PreparedCarryEntry {
+  seed: CarriedNoteSeed;
+  brief: NoteBrief;
+}
+
+/**
+ * Builds one route-verified snapshot of notes carried from `fromWorldId` into a
+ * sequel (`R45-T006 F2`), shared identically by the opening prompt (`brief`) and
+ * final DB persistence (`seed`) so rewound or concurrently edited notes never diverge.
+ */
+export async function prepareCarrySnapshot(
+  repo: Repo,
+  carry: { fromWorldId: string; fromTitle: string; ids: string[] },
+  targetBookId: string | null = null,
+): Promise<PreparedCarryEntry[]> {
+  const sourceRoute = carry.fromWorldId ? await routeIds(repo, carry.fromWorldId).catch(() => null) : null;
+  const entries: PreparedCarryEntry[] = [];
+  for (const id of carry.ids) {
+    const rawNote = await getNote(repo, id).catch(() => null);
+    if (!rawNote || rawNote.status !== "done" || !rawNote.content.trim()) continue;
+    if (isStory(rawNote) && !rawNote.originWorldId && rawNote.worldId === carry.fromWorldId && sourceRoute) {
+      const baseAnchor = rawNote.progress.routeNode ?? rawNote.scope.toNode;
+      if (baseAnchor && !sourceRoute.has(baseAnchor)) continue;
+    }
+    const note = isStory(rawNote) ? projectStoryNoteOutlines(rawNote, sourceRoute) : rawNote;
+    const preservedOutlines = note.progress.outlines?.length
+      ? (() => {
+          const deduped: NoteOutline[] = [];
+          const seen = new Set<string>();
+          for (const o of note.progress.outlines) {
+            const key = `${o.from}:${o.to}`;
+            if (isStory(note) && seen.has(key)) continue;
+            seen.add(key);
+            const { toNode: _drop, ...rest } = o;
+            deduped.push(isStory(note) ? { ...rest, batch: deduped.length } : { ...rest });
+          }
+          return deduped.length ? deduped : undefined;
+        })()
+      : undefined;
+    const cleanStoryScope: NoteScope = {
+      ...(rawNote.scope.subject !== undefined ? { subject: rawNote.scope.subject } : {}),
+      ...(rawNote.scope.aliases !== undefined ? { aliases: [...rawNote.scope.aliases] } : {}),
+      ...(rawNote.scope.question !== undefined ? { question: rawNote.scope.question } : {}),
+    };
+    const cleanBookScope: NoteScope = {
+      ...cleanStoryScope,
+      ...(rawNote.scope.from !== undefined ? { from: rawNote.scope.from } : {}),
+      ...(rawNote.scope.to !== undefined ? { to: rawNote.scope.to } : {}),
+      ...(rawNote.scope.through !== undefined ? { through: rawNote.scope.through } : {}),
+    };
+    const originWorldId = note.originWorldId ?? carry.fromWorldId;
+    const originTitle = note.originTitle ?? carry.fromTitle;
+    const convertsBookToStory = !isStory(note) && note.worldId != null && targetBookId !== note.bookId;
+    const asStory = isStory(note) || convertsBookToStory;
+
+    const baseSeed: CarriedNoteSeed = {
+      source: asStory ? "story" : note.source,
+      bookId: convertsBookToStory ? "" : note.bookId,
+      ...(asStory
+        ? { originWorldId, originTitle }
+        : {
+            ...(note.originWorldId !== undefined ? { originWorldId: note.originWorldId } : {}),
+            ...(note.originTitle !== undefined ? { originTitle: note.originTitle } : {}),
+          }),
+      kind: note.kind,
+      title: note.title,
+      scope: asStory ? cleanStoryScope : cleanBookScope,
+      content: note.content,
+      previousContent: null,
+      refs: convertsBookToStory ? [] : [...note.refs],
+      model: note.model ?? "",
+      active: note.active,
+      status: "done",
+      progress: convertsBookToStory
+        ? { parts: [], total: 0 }
+        : { parts: [], total: 0, ...(preservedOutlines ? { outlines: preservedOutlines } : {}) },
+    };
+
+    const brief: NoteBrief = {
+      title: asStory ? `${baseSeed.title}（前作《${originTitle}》）` : baseSeed.title,
+      kind: baseSeed.kind,
+      content: baseSeed.content.slice(0, 2400),
+      source: asStory ? "story" : "book",
+    };
+    entries.push({ seed: baseSeed, brief });
+  }
+  return entries;
+}
+
+export async function commitCarrySeeds(
+  repo: Repo,
+  seeds: CarriedNoteSeed[],
+  toWorldId: string,
+): Promise<number> {
+  let carried = 0;
+  for (const seed of seeds) {
+    const now = new Date().toISOString();
+    await saveNote(repo, {
+      ...seed,
+      id: newId(),
+      worldId: toWorldId,
+      createdAt: now,
+      updatedAt: now,
+    });
+    carried++;
+  }
+  return carried;
+}
+
 /**
  * 带到新的一局 (D177): copies of the chosen notes go with a new story. A story's
  * own notes become 前作 background there; notes of a book that belonged to the
@@ -287,45 +499,12 @@ export async function carryNotes(
     const c = await tree.cursor(repo, toWorldId).catch(() => null);
     resolvedBookId = c ? (await repo.getState(c.head.id).catch(() => null))?.source?.bookId ?? null : null;
   }
-  let carried = 0;
-  for (const id of ids) {
-    const note = await getNote(repo, id);
-    if (!note || note.status !== "done" || !note.content.trim()) continue;
-    const now = new Date().toISOString();
-    const base = {
-      ...note,
-      id: newId(),
-      worldId: toWorldId,
-      progress: { parts: [], total: 0 },
-      previousContent: null,
-      scope: { ...note.scope, previous: undefined },
-      createdAt: now,
-      updatedAt: now,
-      status: "done" as const,
-    };
-    if (isStory(note)) {
-      await saveNote(repo, {
-        ...base,
-        originWorldId: note.originWorldId ?? from.worldId,
-        originTitle: note.originTitle ?? from.title,
-      });
-    } else if (note.worldId != null && resolvedBookId !== note.bookId) {
-      await saveNote(repo, {
-        ...base,
-        source: "story",
-        bookId: "",
-        worldId: toWorldId,
-        originWorldId: note.originWorldId ?? from.worldId,
-        originTitle: note.originTitle ?? from.title,
-        scope: { ...note.scope, previous: undefined, from: undefined, to: undefined, through: undefined },
-        refs: [],
-      });
-    } else {
-      await saveNote(repo, base);
-    }
-    carried++;
-  }
-  return carried;
+  const entries = await prepareCarrySnapshot(
+    repo,
+    { fromWorldId: from.worldId, fromTitle: from.title, ids },
+    resolvedBookId ?? null,
+  );
+  return commitCarrySeeds(repo, entries.map((e) => e.seed), toWorldId);
 }
 
 function restoredProgress(
@@ -333,8 +512,10 @@ function restoredProgress(
   savedParts?: string[],
   savedBatchSizes?: number[],
   savedMaterialKeys?: string[],
+  savedOutlines?: NoteOutline[],
 ): NoteProgress {
-  if (!gaps?.length) return { parts: [], total: 0 };
+  const outlinesCopy = savedOutlines?.length ? savedOutlines.map((o) => ({ ...o })) : undefined;
+  if (!gaps?.length) return { parts: [], total: 0, ...(outlinesCopy ? { outlines: outlinesCopy } : {}) };
   const gapSet = new Set(gaps.map((g) => g.batch));
   const validSaved =
     Boolean(savedParts?.length) &&
@@ -349,6 +530,7 @@ function restoredProgress(
     total: parts.length,
     ...(validSaved && savedBatchSizes ? { batchSizes: [...savedBatchSizes] } : {}),
     ...(validSaved && savedMaterialKeys ? { materialKeys: [...savedMaterialKeys] } : {}),
+    ...(outlinesCopy ? { outlines: outlinesCopy } : {}),
     gaps: gaps.map((g) => ({ ...g, sections: [...g.sections] })),
   };
 }
@@ -380,9 +562,19 @@ function effectiveNoteUpdate(
       ...(prev.parts?.length ? { baseParts: prev.parts } : {}),
       ...(prev.batchSizes ? { baseBatchSizes: prev.batchSizes } : {}),
       ...(prev.materialKeys ? { baseMaterialKeys: prev.materialKeys } : {}),
+      ...(prev.outlines?.length ? { baseOutlines: prev.outlines.map((o) => ({ ...o })) } : {}),
     };
   }
   return undefined;
+}
+
+function coveredTurnCeiling(to: number | undefined, outlines: NoteOutline[] | undefined): number | undefined {
+  if (to === undefined && !outlines?.length) return undefined;
+  let max = to ?? -1;
+  for (const o of outlines ?? []) {
+    if (o.to > max) max = o.to;
+  }
+  return max >= 0 ? max : undefined;
 }
 
 /** 恢复上一版 / 取消续整理: restores an aborted update's base version, recovers an incomplete restart, or swaps two completed versions symmetrically. */
@@ -397,8 +589,9 @@ export async function restorePrevious(repo: Repo, id: string): Promise<CanonNote
     const restoredTitle = u.baseTitle ?? note.title;
     const titleChanged = restoredTitle !== note.title;
     const baseTo = u.baseTo ?? note.scope.to;
+    const baseCeiling = coveredTurnCeiling(baseTo, u.baseOutlines);
     const concurrentStaleInBase =
-      note.scope.staleFrom !== undefined && (baseTo === undefined || note.scope.staleFrom <= baseTo)
+      note.scope.staleFrom !== undefined && (baseCeiling === undefined || note.scope.staleFrom <= baseCeiling)
         ? note.scope.staleFrom
         : undefined;
     const mergedStale = Math.min(u.baseStaleFrom ?? Infinity, concurrentStaleInBase ?? Infinity);
@@ -417,7 +610,7 @@ export async function restorePrevious(repo: Repo, id: string): Promise<CanonNote
       content: u.base,
       refs: u.baseRefs ? [...u.baseRefs] : note.refs,
       scope: nextScope,
-      progress: restoredProgress(u.baseGaps, u.baseParts, u.baseBatchSizes, u.baseMaterialKeys),
+      progress: restoredProgress(u.baseGaps, u.baseParts, u.baseBatchSizes, u.baseMaterialKeys, u.baseOutlines),
       updatedAt: new Date().toISOString(),
     };
     await saveNote(repo, restored, true, titleChanged);
@@ -444,6 +637,7 @@ export async function restorePrevious(repo: Repo, id: string): Promise<CanonNote
         refs: [...note.refs],
         title: note.title,
         ...(note.scope.staleFrom !== undefined ? { staleFrom: note.scope.staleFrom } : {}),
+        ...(note.progress.outlines?.length ? { outlines: note.progress.outlines.map((o) => ({ ...o })) } : {}),
         ...(note.progress.gaps?.length
           ? {
               gaps: note.progress.gaps.map((g) => ({ ...g, sections: [...g.sections] })),
@@ -461,12 +655,20 @@ export async function restorePrevious(repo: Repo, id: string): Promise<CanonNote
       }
     : undefined;
 
+  const backCeiling = back ? coveredTurnCeiling(back.to, back.outlines) : undefined;
+  const concurrentStaleInBack =
+    back && note.scope.staleFrom != null && (backCeiling === undefined || note.scope.staleFrom <= backCeiling)
+      ? note.scope.staleFrom
+      : undefined;
+  const mergedBackStale = back ? Math.min(back.staleFrom ?? Infinity, concurrentStaleInBack ?? Infinity) : Infinity;
+  const restoredStaleFrom = Number.isFinite(mergedBackStale) ? mergedBackStale : undefined;
+
   const nextScope: NoteScope = back
     ? {
         ...note.scope,
         to: back.to,
         toNode: back.toNode,
-        staleFrom: back.staleFrom,
+        staleFrom: restoredStaleFrom,
         previous: nextPrevious,
       }
     : {
@@ -488,7 +690,7 @@ export async function restorePrevious(repo: Repo, id: string): Promise<CanonNote
     previousContent: hasSwappableCurrent ? note.content : null,
     refs: back?.refs ? [...back.refs] : note.refs,
     scope: nextScope,
-    progress: restoredProgress(back?.gaps, back?.parts, back?.batchSizes, back?.materialKeys),
+    progress: restoredProgress(back?.gaps, back?.parts, back?.batchSizes, back?.materialKeys, back?.outlines),
     updatedAt: new Date().toISOString(),
   };
   await saveNote(repo, restored, true, titleChanged);
@@ -533,7 +735,7 @@ export function suggestTitle(kind: NoteKind, scope: NoteScope): string {
 }
 
 /** Material for a note, in book order. Ranges read every chunk; subjects and questions the best matches. */
-export async function noteMaterials(repo: Repo, note: Pick<CanonNote, "bookId" | "kind" | "scope"> & Partial<Pick<CanonNote, "source" | "worldId" | "progress" | "previousContent">>, path?: StoryNode[]): Promise<(NoteMaterial & { ordinal: number })[]> {
+export async function noteMaterials(repo: Repo, note: Pick<CanonNote, "bookId" | "kind" | "scope"> & Partial<Pick<CanonNote, "id" | "source" | "worldId" | "progress" | "previousContent">>, path?: StoryNode[]): Promise<(NoteMaterial & { ordinal: number })[]> {
   if (isStory(note)) return storyMaterials(repo, note, path);
   // 续整理 (D174): only the new range is read; the old note is merged in afterwards.
   const update = effectiveNoteUpdate(note);
@@ -549,11 +751,16 @@ export async function noteMaterials(repo: Repo, note: Pick<CanonNote, "bookId" |
     ? Math.min(bookLast, note.scope.through)
     : bookLast;
   let rows: Record<string, unknown>[];
-  if (note.kind === "plot" || note.kind === "timeline") {
-    const from = Math.max(0, note.scope.from ?? 0), to = Math.min(ceiling, note.scope.to ?? ceiling);
-    rows = await repo.platform.sql.query("SELECT ordinal,section,text FROM source_chunks WHERE book_id=? AND section BETWEEN ? AND ? ORDER BY ordinal", [note.bookId, from, to]);
+  const ranged = note.kind === "plot" || note.kind === "timeline";
+  const rangeFrom = Math.max(0, note.scope.from ?? 0);
+  const rangeTo = Math.min(ceiling, note.scope.to ?? ceiling);
+  const subjectTerms = note.kind === "person" || note.kind === "setting"
+    ? [note.scope.subject ?? "", ...(note.scope.aliases ?? [])].map((s) => s.trim()).filter(Boolean)
+    : [];
+  if (ranged) {
+    rows = await repo.platform.sql.query("SELECT ordinal,section,text FROM source_chunks WHERE book_id=? AND section BETWEEN ? AND ? ORDER BY ordinal", [note.bookId, rangeFrom, rangeTo]);
   } else {
-    const query = note.kind === "question" ? note.scope.question ?? "" : [note.scope.subject ?? "", ...(note.scope.aliases ?? [])].join("\n");
+    const query = note.kind === "question" ? note.scope.question ?? "" : subjectTerms.join("\n");
     const keys = terms(query);
     const allowedOrdinals = ceiling < bookLast
       ? new Set((await repo.platform.sql.query("SELECT ordinal FROM source_chunks WHERE book_id=? AND section <= ?", [note.bookId, ceiling])).map((r) => Number(r.ordinal)))
@@ -574,7 +781,7 @@ export async function noteMaterials(repo: Repo, note: Pick<CanonNote, "bookId" |
         for (const ordinal of postings) scores.set(ordinal, (scores.get(ordinal) ?? 0) + 1 / Math.sqrt(postings.length));
       }
       // A name of two characters is one bigram: insist on the whole name where one was given.
-      const whole = note.kind === "question" ? [] : [note.scope.subject ?? "", ...(note.scope.aliases ?? [])].map((s) => s.trim()).filter(Boolean);
+      const whole = subjectTerms;
       const ranked = [...scores].sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, SEARCH_LIMIT * 3).map(([ordinal]) => ordinal);
       if (!ranked.length) return [];
       rows = await repo.platform.sql.query(`SELECT ordinal,section,text FROM source_chunks WHERE book_id=? AND section <= ? AND ordinal IN (${ranked.map(() => "?").join(",")})`, [note.bookId, ceiling, ...ranked]);
@@ -583,11 +790,12 @@ export async function noteMaterials(repo: Repo, note: Pick<CanonNote, "bookId" |
       rows = rows.sort((a, b) => order.get(Number(a.ordinal))! - order.get(Number(b.ordinal))!).slice(0, SEARCH_LIMIT).sort((a, b) => Number(a.ordinal) - Number(b.ordinal));
     }
   }
+  const nonEmptyRows = rows.filter((r) => String(r.text).trim());
+  if (!nonEmptyRows.length) return [];
   // An earlier 通读整理 already digested these chunks: its summaries cost far less to read.
   const digests = new Map<number, string>();
-  const ranged = note.kind === "plot" || note.kind === "timeline";
-  if (ranged) for (let offset = 0; offset < rows.length; offset += 400) {
-    const ordinals = rows.slice(offset, offset + 400).map((r) => Number(r.ordinal));
+  if (ranged) for (let offset = 0; offset < nonEmptyRows.length; offset += 400) {
+    const ordinals = nonEmptyRows.slice(offset, offset + 400).map((r) => Number(r.ordinal));
     const summaries = await repo.platform.sql.query(
       `SELECT a.ordinal,a.text FROM source_analysis a JOIN source_jobs j ON j.id=a.job_id
        WHERE a.book_id=? AND a.ordinal IN (${ordinals.map(() => "?").join(",")}) ORDER BY j.created_at,j.id`,
@@ -598,7 +806,130 @@ export async function noteMaterials(repo: Repo, note: Pick<CanonNote, "bookId" |
       if (digest.trim()) digests.set(Number(row.ordinal), digest);
     }
   }
-  return rows.filter((r) => String(r.text).trim()).map((r) => {
+
+  // Reuse per-batch outlines (`细纲`, R44 H2) from completed plot/timeline notes on the same book
+  // when `source_analysis` hasn't already digested those sections:
+  // - For ranged notes (e.g. building a `timeline` note after a `plot` note), substitute each covered
+  //   outline's chapters directly so a 2nd ranged note reads ~5–15x fewer characters.
+  // - For `person` / `setting` notes, substitute matched chunks in an outline's chapter span ONLY when
+  //   that outline actually mentions `subject`/`aliases` AND is shorter than the raw chunks, so rare/minor
+  //   characters absent from plot outlines still keep their exact raw chunks!
+  if (ranged || subjectTerms.length) {
+    const otherDone = (await listNotes(repo, note.bookId, note.worldId)).filter(
+      (n) =>
+        n.id !== note.id &&
+        (n.kind === "plot" || n.kind === "timeline") &&
+        n.status === "done" &&
+        !n.progress.gaps?.length &&
+        Boolean(n.progress.outlines?.length) &&
+        noteWithinScope(n, ceiling, !!note.worldId && n.worldId === note.worldId),
+    );
+    if (otherDone.length) {
+      // Prefer `plot` outlines first, then `timeline`.
+      otherDone.sort((a, b) => Number(a.kind !== "plot") - Number(b.kind !== "plot"));
+      if (ranged) {
+        // Group by donor note so adjacent batches sharing a multi-chunk boundary chapter (`0..2`, `2..4`)
+        // never conflict with each other and cover every chapter in `[rangeFrom, rangeTo]` seamlessly!
+        const coveredSections = new Set<number>();
+        const selectedOutlines: { outline: NoteOutline; triggerOrdinal: number }[] = [];
+        for (const donor of otherDone) {
+          const donorOutlines = (donor.progress.outlines ?? []).filter(
+            (o) => o.text.trim() && o.from >= rangeFrom && o.to <= rangeTo,
+          );
+          if (!donorOutlines.length) continue;
+          // Skip donor if all sections it would add are already covered by an earlier donor or `source_analysis`.
+          const newOutlines = donorOutlines.filter((o) => {
+            for (let s = o.from; s <= o.to; s++) {
+              if (!coveredSections.has(s)) return true;
+            }
+            return false;
+          });
+          if (!newOutlines.length) continue;
+          const spanSections = new Set<number>();
+          for (const o of newOutlines) {
+            for (let s = o.from; s <= o.to; s++) {
+              if (!coveredSections.has(s)) spanSections.add(s);
+            }
+          }
+          const rowsInDonor = nonEmptyRows.filter((r) => spanSections.has(Number(r.section)));
+          if (!rowsInDonor.length || rowsInDonor.every((r) => digests.has(Number(r.ordinal)))) continue;
+          const rawChars = rowsInDonor.reduce((sum, r) => sum + String(r.text).length, 0);
+          const outlineChars = newOutlines.reduce((sum, o) => sum + o.text.length, 0);
+          if (outlineChars >= rawChars) continue;
+          for (const o of newOutlines) {
+            const firstRow = nonEmptyRows.find(
+              (r) => Number(r.section) >= o.from && Number(r.section) <= o.to,
+            );
+            if (firstRow) {
+              selectedOutlines.push({ outline: o, triggerOrdinal: Number(firstRow.ordinal) });
+            }
+            for (let s = o.from; s <= o.to; s++) coveredSections.add(s);
+          }
+        }
+        if (selectedOutlines.length) {
+          const byTrigger = new Map<number, NoteOutline[]>();
+          for (const { outline, triggerOrdinal } of selectedOutlines) {
+            const arr = byTrigger.get(triggerOrdinal) ?? [];
+            arr.push(outline);
+            byTrigger.set(triggerOrdinal, arr);
+          }
+          const out: (NoteMaterial & { ordinal: number })[] = [];
+          for (const r of nonEmptyRows) {
+            const sec = Number(r.section);
+            const ord = Number(r.ordinal);
+            const triggered = byTrigger.get(ord);
+            if (triggered) {
+              triggered.forEach((covering, idx) => {
+                const label = covering.to > covering.from
+                  ? `第 ${covering.from + 1}～${covering.to + 1} 章细纲`
+                  : sections.get(covering.from) || `第 ${covering.from + 1} 章细纲`;
+                out.push({ ordinal: ord * 100 + idx, section: covering.to, title: label, text: covering.text, digest: true });
+              });
+            }
+            if (coveredSections.has(sec)) continue;
+            const digest = digests.get(ord);
+            out.push({ ordinal: ord * 100, section: sec, title: sections.get(sec) ?? "", text: digest ?? String(r.text), digest: !!digest });
+          }
+          return out;
+        }
+      } else if (subjectTerms.length) {
+        const candidateOutlines = otherDone.flatMap((n) => n.progress.outlines ?? []).filter((o) => o.text.trim());
+        const replacedOrdinals = new Set<number>();
+        const firstRowReplacement = new Map<number, NoteMaterial & { ordinal: number }>();
+        for (const o of candidateOutlines) {
+          if (o.to > ceiling) continue;
+          if (!subjectTerms.some((term) => o.text.includes(term))) continue;
+          const matchedInSpan = nonEmptyRows.filter(
+            (r) => !replacedOrdinals.has(Number(r.ordinal)) && Number(r.section) >= o.from && Number(r.section) <= o.to,
+          );
+          if (!matchedInSpan.length) continue;
+          const rawChars = matchedInSpan.reduce((sum, r) => sum + String(r.text).length, 0);
+          if (o.text.length >= rawChars) continue;
+          const firstOrd = Number(matchedInSpan[0].ordinal);
+          const lastSec = Number(matchedInSpan[matchedInSpan.length - 1].section);
+          const label = o.to > o.from
+            ? `第 ${o.from + 1}～${o.to + 1} 章细纲`
+            : sections.get(o.from) || `第 ${o.from + 1} 章细纲`;
+          for (const r of matchedInSpan) replacedOrdinals.add(Number(r.ordinal));
+          firstRowReplacement.set(firstOrd, { ordinal: firstOrd, section: lastSec, title: label, text: o.text, digest: true });
+        }
+        if (firstRowReplacement.size) {
+          const out: (NoteMaterial & { ordinal: number })[] = [];
+          for (const r of nonEmptyRows) {
+            const ord = Number(r.ordinal);
+            const rep = firstRowReplacement.get(ord);
+            if (rep) { out.push(rep); continue; }
+            if (replacedOrdinals.has(ord)) continue;
+            const sec = Number(r.section);
+            out.push({ ordinal: ord, section: sec, title: sections.get(sec) ?? "", text: String(r.text), digest: false });
+          }
+          return out;
+        }
+      }
+    }
+  }
+
+  return nonEmptyRows.map((r) => {
     const digest = ranged ? digests.get(Number(r.ordinal)) : undefined;
     return { ordinal: Number(r.ordinal), section: Number(r.section), title: sections.get(Number(r.section)) ?? "", text: digest ?? String(r.text), digest: !!digest };
   });
@@ -622,7 +953,10 @@ async function storyPath(repo: Repo, worldId: string): Promise<StoryNode[]> {
  */
 export function noteOffRoute(note: Pick<CanonNote, "source" | "scope" | "originWorldId" | "progress">, routeIds: Set<string>): boolean {
   const anchor = note.progress.routeNode ?? note.scope.toNode;
-  return note.source === "story" && !note.originWorldId && !!anchor && !routeIds.has(anchor);
+  const outlines = note.progress.outlines ?? note.progress.update?.baseOutlines ?? [];
+  return note.source === "story" && !note.originWorldId && (
+    !!anchor && !routeIds.has(anchor) || outlines.some((o) => !!o.toNode && !routeIds.has(o.toNode))
+  );
 }
 export async function routeIds(repo: Repo, worldId: string): Promise<Set<string>> {
   return new Set((await storyPath(repo, worldId)).map((n) => n.id));
@@ -657,6 +991,7 @@ export function restartOnRoute(note: CanonNote, lastTurn: number): CanonNote {
             refs: [...note.refs],
             title: note.title,
             ...(note.scope.staleFrom !== undefined ? { staleFrom: note.scope.staleFrom } : {}),
+            ...(note.progress.outlines?.length ? { outlines: note.progress.outlines.map((o) => ({ ...o })) } : {}),
             ...(note.progress.gaps?.length
               ? {
                   gaps: note.progress.gaps.map((g) => ({ ...g, sections: [...g.sections] })),
@@ -680,9 +1015,12 @@ export async function markNotesStale(repo: Repo, worldId: string, turn: number):
     if (note.originWorldId) continue;
     if (note.status !== "done" && note.status !== "running" && note.status !== "paused") continue;
     const from = note.scope.from ?? 0;
-    const to = note.progress.update?.to !== undefined
+    let to = note.progress.update?.to !== undefined
       ? Math.max(note.scope.to ?? 0, note.progress.update.to)
       : (note.scope.to ?? Infinity);
+    for (const outline of note.progress.outlines ?? note.progress.update?.baseOutlines ?? []) {
+      to = Math.max(to, outline.to);
+    }
     if (from > turn || to < turn) continue;
     const staleFrom = Math.min(note.scope.staleFrom ?? Infinity, turn);
     if (staleFrom === note.scope.staleFrom) continue;
@@ -862,6 +1200,7 @@ export function startNoteUpdate(note: CanonNote, to: number, syncTitle = false):
         ...(note.scope.toNode !== undefined ? { baseToNode: note.scope.toNode } : {}),
         baseRefs: [...note.refs],
         ...(note.scope.staleFrom !== undefined ? { baseStaleFrom: note.scope.staleFrom } : {}),
+        ...(note.progress.outlines?.length ? { baseOutlines: note.progress.outlines.map((o) => ({ ...o })) } : {}),
         ...(note.progress.gaps?.length
           ? {
               baseGaps: note.progress.gaps.map((g) => ({ ...g, sections: [...g.sections] })),
@@ -1267,7 +1606,7 @@ export function noteReplyProblem(result: Pick<ChatResult, "text" | "finishReason
   }
   if (outputWasTruncated(finish ?? null)) return new NoteReplyError("length", "模型写到一半达到了输出上限。");
   if (!content) return new NoteReplyError("empty", "模型没有写出札记正文。");
-  const hasCitedNotes = /[（(]第\s*\d+\s*(?:[～~—–至-]\s*(?:第\s*)?\d+\s*)?(?:章|回合)[）)]/.test(content);
+  const hasCitedNotes = /[（(]第\s*[0-9零〇一二两三四五六七八九十百千万]+\s*(?:[～~—–至-]\s*(?:第\s*)?[0-9零〇一二两三四五六七八九十百千万]+\s*)?(?:章|回合)[）)]/.test(content);
   if (!hasCitedNotes && /^(?:the prompt (?:could not|cannot) be submitted|the prompt contains sensitive words|抱歉[，,！!\s]*(?:我)?(?:无法|不能)(?:提供|处理|整理|回答|生成))/i.test(content)) {
     return new NoteReplyError("suspected_refusal", "收到的回复像拒答，无法确认这段札记。");
   }
@@ -1276,6 +1615,9 @@ export function noteReplyProblem(result: Pick<ChatResult, "text" | "finishReason
 
 function replyError(error: unknown): unknown {
   if (isContextWindowError(error)) return new NoteReplyError("context", "这批资料超过了模型能读的长度。");
+  if (error instanceof ChatError && error.kind === "refused") {
+    return new NoteReplyError("refused", "AI 服务拒绝了这段资料。可以换个整理模型后接着做。");
+  }
   if (error instanceof ChatError && error.kind === "empty") {
     return noteReplyProblem({ text: "", finishReason: error.message }) ?? error;
   }
@@ -1302,6 +1644,7 @@ export function noteFailure(error: unknown): { error: string; detail?: string } 
  * or a failure keeps the finished parts; then the parts are merged.
  */
 export async function runNote(repo: Repo, note: CanonNote, bookTitle: string, runner: NoteRunner, signal: AbortSignal, onProgress: (note: CanonNote) => void, resume?: NoteResume): Promise<CanonNote> {
+  const initialTitle = note.title;
   const path = isStory(note) && note.worldId ? await storyPath(repo, note.worldId) : undefined;
   const activeUpdate = effectiveNoteUpdate(note);
   const coveredTo = path ? Math.min(path.length - 1, activeUpdate?.to ?? note.scope.to ?? path.length - 1) : undefined;
@@ -1312,15 +1655,16 @@ export async function runNote(repo: Repo, note: CanonNote, bookTitle: string, ru
       : null;
   // Another route only when the passage it had reached is no longer on this one: a person,
   // place or question note reads to the end, and the story may have grown since it paused.
-  if (path && ((note.progress.routeNode && !path.some((node) => node.id === note.progress.routeNode))
-      || (note.scope.toNode && !note.originWorldId && !path.some((node) => node.id === note.scope.toNode)))) {
+  if (path && noteOffRoute(note, new Set(path.map((node) => node.id)))) {
     throw new Error("札记整理用的是之前的路线。切回那条路线接着整理，或按现在的路线重新整理。");
   }
   const materials = await noteMaterials(repo, note, path);
   if (!materials.length) {
     if (note.progress.update && !(note.progress.parts?.some(Boolean))) {
       const u = note.progress.update;
-      const revertedTitle = u.baseTitle ?? note.title;
+      const liveBeforeRevert = await getNote(repo, note.id);
+      const canRevertTitle = !liveBeforeRevert || liveBeforeRevert.title === initialTitle;
+      const revertedTitle = canRevertTitle ? (u.baseTitle ?? note.title) : liveBeforeRevert.title;
       const reverted: CanonNote = {
         ...note,
         title: revertedTitle,
@@ -1333,10 +1677,10 @@ export async function runNote(repo: Repo, note: CanonNote, bookTitle: string, ru
           ...(u.baseStaleFrom !== undefined ? { staleFrom: u.baseStaleFrom } : {}),
         },
         status: "done",
-        progress: restoredProgress(u.baseGaps, u.baseParts, u.baseBatchSizes, u.baseMaterialKeys),
+        progress: restoredProgress(u.baseGaps, u.baseParts, u.baseBatchSizes, u.baseMaterialKeys, u.baseOutlines),
         updatedAt: new Date().toISOString(),
       };
-      await saveNote(repo, reverted, true, revertedTitle !== note.title);
+      await saveNote(repo, reverted, true, canRevertTitle && revertedTitle !== initialTitle);
       onProgress({ ...reverted });
     }
     throw new Error(emptyNoteMaterialMessage(note));
@@ -1409,8 +1753,18 @@ export async function runNote(repo: Repo, note: CanonNote, bookTitle: string, ru
       }
     }
     const nextActive = patch.active !== undefined ? patch.active : live.active;
-    current = { ...current, ...patch, active: nextActive, scope: mergedScope, updatedAt: new Date().toISOString() };
-    await saveNote(repo, current, true, updateTitle);
+    // Never overwrite a custom title the player saved (`renameNote`) while `runNote` was in flight (R43 C10).
+    const effectiveUpdateTitle = updateTitle && live.title === initialTitle;
+    const resolvedTitle = effectiveUpdateTitle ? (patch.title ?? current.title) : live.title;
+    current = {
+      ...current,
+      ...patch,
+      title: resolvedTitle,
+      active: nextActive,
+      scope: mergedScope,
+      updatedAt: new Date().toISOString(),
+    };
+    await saveNote(repo, current, true, effectiveUpdateTitle);
     onProgress({ ...current });
   };
   // 暂停 always frees the note, even when a request never answers (a phone
@@ -1638,7 +1992,7 @@ export async function runNote(repo: Repo, note: CanonNote, bookTitle: string, ru
       nextTitle = resolved.title;
       content = resolved.content;
     } else if (isStory(note) && reached.to !== undefined) {
-      nextTitle = syncStoryTurnRangeInTitle(current.title, reached);
+      nextTitle = syncStoryTurnRangeInTitle(initialTitle, reached);
     }
     if (gaps.length) {
       const missing = gapRanges(gaps).map(({ sections }) => noteChapterRange(sections, unit)).join("、");
@@ -1647,7 +2001,7 @@ export async function runNote(repo: Repo, note: CanonNote, bookTitle: string, ru
     // A retried gap finishes the same update again: its reach was already moved on, and
     // 上一版 preserves the previous saved text (and title) from before the update (V0) rather than overwriting it with V1_gap.
     const applied = !!update && !!note.scope.previous && (note.scope.to ?? -1) >= update.from;
-    const titleUpdated = update ? !!update.syncTitle && nextTitle !== note.title : nextTitle !== current.title;
+    const titleUpdated = update ? !!update.syncTitle && nextTitle !== initialTitle : nextTitle !== initialTitle;
     const prevBaseTo = update ? (update.baseTo ?? note.scope.to) : undefined;
     const prevBaseStale = update
       ? (update.baseStaleFrom ?? (note.scope.staleFrom !== undefined && (prevBaseTo === undefined || note.scope.staleFrom <= prevBaseTo) ? note.scope.staleFrom : undefined))
@@ -1675,6 +2029,7 @@ export async function runNote(repo: Repo, note: CanonNote, bookTitle: string, ru
                 refs: [...(update.baseRefs ?? note.refs)],
                 title: update.baseTitle ?? note.title,
                 ...(prevBaseStale !== undefined ? { staleFrom: prevBaseStale } : {}),
+                ...(update.baseOutlines?.length ? { outlines: update.baseOutlines.map((o) => ({ ...o })) } : {}),
                 ...(update.baseGaps?.length
                   ? {
                       gaps: update.baseGaps.map((g) => ({ ...g, sections: [...g.sections] })),
@@ -1689,17 +2044,52 @@ export async function runNote(repo: Repo, note: CanonNote, bookTitle: string, ru
               },
         }
       : reached;
-    // Strip `update` and `failure` from final `done` progress; keep batch parts/keys only when gaps remain to retry.
+    // Strip `update` and `failure` from final `done` progress; keep batch parts/keys only when gaps remain to retry,
+    // while ALWAYS preserving per-batch outlines (`细纲`, R44 H2) across initial runs and `续整理` updates!
     const cur = progress();
+    const builtOutlines: NoteOutline[] = [];
+    {
+      let outOff = 0;
+      for (let i = 0; i < batchSizes.length; i++) {
+        const slice = materials.slice(outOff, outOff + batchSizes[i]);
+        outOff += batchSizes[i];
+        const text = (parts[i] ?? "").trim();
+        if (!slice.length || !text) continue;
+        const secs = slice.map((m) => m.section);
+        builtOutlines.push({
+          batch: i,
+          from: Math.min(...secs),
+          to: Math.max(...secs),
+          text,
+          ...(path?.[Math.max(...secs)]?.id ? { toNode: path[Math.max(...secs)].id } : {}),
+        });
+      }
+    }
+    const baseOutlinesForMerge = applied
+      ? (note.progress.outlines ?? update?.baseOutlines ?? [])
+      : (update?.baseOutlines ?? []);
+    const finalOutlines: NoteOutline[] = baseOutlinesForMerge.length
+      ? [
+          ...baseOutlinesForMerge
+            .filter((o) => update === undefined || o.to < update.from)
+            .map((o) => ({ ...o })),
+          ...builtOutlines,
+        ].map((o, idx) => ({ ...o, batch: idx }))
+      : builtOutlines;
     const settled: NoteProgress = gaps.length
       ? {
           parts: cur.parts,
           total: cur.total,
           ...(cur.batchSizes ? { batchSizes: cur.batchSizes } : {}),
           ...(cur.materialKeys ? { materialKeys: cur.materialKeys } : {}),
+          ...(finalOutlines.length ? { outlines: finalOutlines } : {}),
           gaps: cur.gaps,
         }
-      : { parts: [], total: current.progress.total };
+      : {
+          parts: [],
+          total: current.progress.total,
+          ...(finalOutlines.length ? { outlines: finalOutlines } : {}),
+        };
     const baseRefsForMerge = applied ? (note.scope.previous?.refs ?? []) : (update?.baseRefs ?? note.refs);
     const updatedRefs = update && !isStory(note) ? [...new Set([...baseRefsForMerge, ...refs])].sort((a, b) => a - b) : current.refs;
     const prevSnapshot = update ? (applied ? (note.previousContent ?? update.base) : update.base) : undefined;
@@ -1742,37 +2132,100 @@ export function noteWithinScope(note: Pick<CanonNote, "kind" | "scope" | "refs">
   return (note.refs.length > 0 || (note.kind === "question" && sameWorld)) && note.refs.length < 400;
 }
 
-/** Keep long imports intact on disk, then read around the current chapter (or query hits first for lookups/corrections). */
-function noteExcerpt(content: string, position: number, query: string, latest = false, queryFirst = false): string {
-  const cap = 2400;
-  if (content.length <= cap) return content;
-  const blocks = content.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  const notice = blocks[0]?.startsWith("【部分札记】") ? blocks.shift()! : "";
+export const NOTE_EXCERPT_CAP = 3600;
+
+/**
+ * Excerpts long notes around the current chapter (or newest lines first for story notes, or query hits first
+ * for lookups/corrections) while preserving chronological line order in `content` AND returning `priorityOrder`:
+ * 0-based indices into `content.split(/\r?\n/).map(l => l.trim()).filter(Boolean)` ordered from highest priority
+ * to keep to lowest priority to drop (R44 H1).
+ */
+export function noteExcerptWithPriority(
+  content: string,
+  position: number,
+  query: string,
+  latest = false,
+  queryFirst = false,
+  cap = NOTE_EXCERPT_CAP,
+): { content: string; priorityOrder: number[] } {
+  const rawBlocks = content.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (!rawBlocks.length) return { content, priorityOrder: [] };
+  const hasNotice = rawBlocks[0]!.startsWith("【部分札记】");
+  const notice = hasNotice ? rawBlocks[0]! : "";
+  const blocks = hasNotice ? rawBlocks.slice(1) : rawBlocks;
   const keys = terms(withoutRequestWords(query)).slice(0, 24);
-  const ranked = blocks.map((line, index) => {
-    const chapters = mentionedChapters(line);
-    const near = chapters.length ? Math.min(...chapters.map((chapter) => Math.abs(chapter - position))) : Infinity;
-    return { line, index, near, matches: keys.filter((key) => line.includes(key)).length };
-  }).sort((a, b) => (queryFirst
-    ? (b.matches - a.matches || a.near - b.near)
-    : (a.near - b.near || b.matches - a.matches))
-    || (latest ? b.index - a.index : a.index - b.index));
-  const chosen = [];
+  const cmpNear = (a: number, b: number) => (a === b ? 0 : a < b ? -1 : 1);
+  const ranked = blocks
+    .map((line, index) => {
+      const chapters = mentionedChapters(line);
+      const near = chapters.length ? Math.min(...chapters.map((chapter) => Math.abs(chapter - position))) : Infinity;
+      return { line, index, near, matches: keys.filter((key) => line.includes(key)).length };
+    })
+    .sort(
+      (a, b) =>
+        (queryFirst
+          ? (b.matches - a.matches || cmpNear(a.near, b.near))
+          : (cmpNear(a.near, b.near) || b.matches - a.matches)) ||
+        (latest ? b.index - a.index : a.index - b.index),
+    );
+
+  const offset = notice ? 1 : 0;
+  if (content.length <= cap) {
+    return {
+      content,
+      priorityOrder: [
+        ...(notice ? [0] : []),
+        ...ranked.map((item) => item.index + offset),
+      ],
+    };
+  }
+
+  const chosen: { line: string; index: number; rankPos: number }[] = [];
   let room = cap - (notice ? notice.length + 2 : 0);
-  for (const item of ranked) {
+  for (let rankPos = 0; rankPos < ranked.length; rankPos++) {
+    const item = ranked[rankPos]!;
     if (room <= 1) break;
     if (!chosen.length || item.line.length + 2 <= room) {
       const hit = keys.map((key) => item.line.indexOf(key)).find((index) => index >= 0) ?? 0;
-      const start = item.line.length <= room - 2 ? 0 : Math.min(Math.max(0, hit - Math.floor(room / 3)), item.line.length - room + 2);
-      const line = item.line.slice(start, start + room - 2).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, "");
-      chosen.push({ ...item, line });
+      const start =
+        item.line.length <= room - 2
+          ? 0
+          : Math.min(Math.max(0, hit - Math.floor(room / 3)), item.line.length - room + 2);
+      const line = item.line
+        .slice(start, start + room - 2)
+        .replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, "")
+        .trim();
+      if (!line) continue;
+      chosen.push({ line, index: item.index, rankPos });
       room -= line.length + 2;
     }
   }
-  return [notice, ...chosen.sort((a, b) => a.index - b.index).map(({ line }) => line)].filter(Boolean).join("\n\n");
+  const chronological = [...chosen].sort((a, b) => a.index - b.index);
+  const priorityOrder = [
+    ...(notice ? [0] : []),
+    ...chronological
+      .map((item, finalIdx) => ({ finalIdx: finalIdx + offset, rankPos: item.rankPos }))
+      .sort((a, b) => a.rankPos - b.rankPos)
+      .map((x) => x.finalIdx),
+  ];
+  return {
+    content: [notice, ...chronological.map(({ line }) => line)].filter(Boolean).join("\n\n"),
+    priorityOrder,
+  };
 }
 
-export interface NoteBrief { title: string; kind: NoteKind; content: string; source?: "book" | "story" }
+function noteExcerpt(content: string, position: number, query: string, latest = false, queryFirst = false): string {
+  return noteExcerptWithPriority(content, position, query, latest, queryFirst).content;
+}
+
+export interface NoteBrief {
+  title: string;
+  kind: NoteKind;
+  content: string;
+  source?: "book" | "story";
+  priorityOrder?: number[];
+  outlines?: NoteOutline[];
+}
 
 /**
  * Notes for one passage (D162, D174): this story's own main plot first, then
@@ -1793,9 +2246,89 @@ export function askedAbout(question: string, recent: string): boolean {
   return false;
 }
 
-export async function notesForTurn(repo: Repo, binding: SourceBinding | null | undefined, worldId: string, recent: string, opts: { allChapters?: boolean } = {}): Promise<NoteBrief[]> {
-  const ranked: [number, CanonNote, string, number][] = [];
-  const named = (n: CanonNote) => [n.scope.subject, ...(n.scope.aliases ?? [])].map((s) => s?.trim()).filter((s): s is string => !!s).some((name) => recent.includes(name));
+export interface NotesTurnPerson {
+  id?: string;
+  name: string;
+  aliases?: string[];
+  role?: string;
+}
+
+const GENERIC_PERSON_ROLES = new Set(["路人", "同伴", "朋友", "旧识", "敌手", "未知", "身份不明", "不详", "无"]);
+const RELATIONAL_ROLE_TITLES = [
+  "师父", "师傅", "掌柜", "掌门", "长老", "师兄", "师姐", "师弟", "师妹",
+  "管事", "教习", "堂主", "帮主", "城主", "宗主", "家主", "寨主", "东家",
+];
+
+function buildPersonRoleCandidates(people: NotesTurnPerson[]): Map<NotesTurnPerson, string[]> {
+  const suffixCounts = new Map<string, number>();
+  for (const p of people) {
+    const role = (p.role ?? "").trim();
+    if (!role) continue;
+    for (const title of RELATIONAL_ROLE_TITLES) {
+      if (role === title || role.endsWith(title)) {
+        suffixCounts.set(title, (suffixCounts.get(title) ?? 0) + 1);
+      }
+    }
+  }
+  const out = new Map<NotesTurnPerson, string[]>();
+  for (const p of people) {
+    const termsForPerson = new Set<string>();
+    if (p.name.trim()) termsForPerson.add(p.name.trim());
+    for (const a of p.aliases ?? []) {
+      if (a.trim()) termsForPerson.add(a.trim());
+    }
+    const role = (p.role ?? "").trim();
+    if (role && !GENERIC_PERSON_ROLES.has(role)) {
+      if (role.length >= 2) termsForPerson.add(role);
+      for (const part of role.split(/[/、，,·\s]+/)) {
+        const clean = part.trim();
+        if (clean.length >= 2 && !GENERIC_PERSON_ROLES.has(clean)) termsForPerson.add(clean);
+      }
+      for (const title of RELATIONAL_ROLE_TITLES) {
+        if ((role === title || role.endsWith(title)) && (suffixCounts.get(title) ?? 0) <= 2) {
+          termsForPerson.add(title);
+        }
+      }
+    }
+    out.set(p, [...termsForPerson]);
+  }
+  return out;
+}
+
+export async function notesForTurn(
+  repo: Repo,
+  binding: SourceBinding | null | undefined,
+  worldId: string,
+  recent: string,
+  opts: {
+    allChapters?: boolean;
+    people?: NotesTurnPerson[];
+    activePeople?: string[];
+  } = {},
+): Promise<NoteBrief[]> {
+  const ranked: [number, CanonNote, { content: string; priorityOrder: number[] }, number, string?][] = [];
+  const roleCandidates = opts.people?.length ? buildPersonRoleCandidates(opts.people) : null;
+  const activeSet = opts.activePeople?.length
+    ? new Set(opts.activePeople.map((s) => s.trim()).filter(Boolean))
+    : null;
+  const named = (n: CanonNote) => {
+    const noteNames = [n.scope.subject, ...(n.scope.aliases ?? [])]
+      .map((s) => s?.trim())
+      .filter((s): s is string => !!s);
+    if (noteNames.some((name) => recent.includes(name))) return true;
+    if (n.kind !== "person") return false;
+    if (activeSet && noteNames.some((name) => activeSet.has(name))) return true;
+    if (opts.people?.length && roleCandidates) {
+      for (const p of opts.people) {
+        const pIdentity = [p.name.trim(), ...(p.aliases ?? []).map((a) => a.trim())].filter(Boolean);
+        if (!noteNames.some((nn) => pIdentity.includes(nn))) continue;
+        if (activeSet && pIdentity.some((id) => activeSet.has(id))) return true;
+        const candidates = roleCandidates.get(p) ?? pIdentity;
+        if (candidates.some((term) => term && recent.includes(term))) return true;
+      }
+    }
+    return false;
+  };
   // Answers kept from 查一查 go in when the passage is about them (the toast promises it).
   const asked = (n: CanonNote) => n.kind === "question" && askedAbout(n.scope.question ?? n.title, recent);
   const queryFirst = !!opts.allChapters;
@@ -1804,14 +2337,17 @@ export async function notesForTurn(repo: Repo, binding: SourceBinding | null | u
   if (worldId) {
     const own = (await listStoryNotes(repo, worldId).catch(() => [])).filter((n) => n.active && n.status === "done" && n.content.trim());
     // A note from another route would tell the writer about events that did not happen here.
-    const route = own.some((n) => n.scope.toNode || n.progress.routeNode) ? await routeIds(repo, worldId).catch(() => null) : null;
-    for (const n of own) {
-      if (route && noteOffRoute(n, route)) continue;
+    const route = own.some((n) => n.scope.toNode || n.progress.routeNode || n.progress.outlines?.some((o) => o.toNode || o.from > (n.scope.to ?? -1)))
+      ? await routeIds(repo, worldId).catch(() => null)
+      : null;
+    for (const rawNote of own) {
+      if (route && noteOffRoute(rawNote, route)) continue;
+      const n = projectStoryNoteOutlines(rawNote, route);
       const carried = !!n.originWorldId;
-      if (n.kind === "plot" && !carried) ranked.push([0, n, noteExcerpt(n.content, Infinity, queryFirst ? recent : "", true, queryFirst), overlap(n)]);
-      else if ((n.kind === "person" || n.kind === "setting") && named(n)) ranked.push([carried ? 4 : 2, n, noteExcerpt(n.content, Infinity, recent, true, queryFirst), overlap(n)]);
-      else if (asked(n)) ranked.push([carried ? 4 : 2, n, noteExcerpt(n.content, Infinity, recent, true, queryFirst), overlap(n)]);
-      else if (carried && (n.kind === "plot" || n.kind === "timeline")) ranked.push([5, n, noteExcerpt(n.content, Infinity, queryFirst ? recent : "", true, queryFirst), overlap(n)]);
+      if (n.kind === "plot" && !carried) ranked.push([0, n, noteExcerptWithPriority(n.content, Infinity, queryFirst ? recent : "", true, queryFirst), overlap(n)]);
+      else if ((n.kind === "person" || n.kind === "setting") && named(n)) ranked.push([carried ? 4 : 2, n, noteExcerptWithPriority(n.content, Infinity, recent, true, queryFirst), overlap(n)]);
+      else if (asked(n)) ranked.push([carried ? 4 : 2, n, noteExcerptWithPriority(n.content, Infinity, recent, true, queryFirst), overlap(n)]);
+      else if (carried && (n.kind === "plot" || n.kind === "timeline")) ranked.push([5, n, noteExcerptWithPriority(n.content, Infinity, queryFirst ? recent : "", true, queryFirst), overlap(n)]);
     }
   }
   if (binding) {
@@ -1820,6 +2356,19 @@ export async function notesForTurn(repo: Repo, binding: SourceBinding | null | u
       && noteWithinScope(n, binding.through, !!worldId && n.worldId === worldId));
     const at = binding.position;
     const ranges = notes.filter((n) => n.kind === "plot" || n.kind === "timeline");
+    const pushCurrentOutlines = (n: CanonNote) => {
+      const outlines = n.progress.outlines;
+      if (!outlines?.length) return;
+      const picked = outlines
+        .filter((o) => o.text.trim() && ((o.from <= at && at <= o.to) || (o.from <= at + 1 && at + 1 <= o.to)))
+        .sort((a, b) => a.from - b.from || a.batch - b.batch)
+        .slice(0, 2);
+      if (!picked.length) return;
+      const body = picked
+        .map((o) => `[第 ${o.from + 1}${o.to > o.from ? `～${o.to + 1}` : ""} 章]\n${o.text.trim()}`)
+        .join("\n\n");
+      ranked.push([1.1, n, noteExcerptWithPriority(body, at, ""), 0, `${noteBriefTitle(n)} · 当前章节细纲`]);
+    };
     if (opts.allChapters) {
       // Corrections and lookups search the entire allowed range: rank plot/timeline notes by query match first, then proximity.
       const scored = ranges.map((n) => ({
@@ -1828,35 +2377,76 @@ export async function notesForTurn(repo: Repo, binding: SourceBinding | null | u
         dist: (n.scope.from ?? 0) <= at && at <= (n.scope.to ?? Infinity) ? 0
           : Math.min(Math.abs((n.scope.from ?? 0) - at), Math.abs((n.scope.to ?? Infinity) - at)),
       })).sort((a, b) => b.hits - a.hits || a.dist - b.dist);
-      for (const { n, hits } of scored.slice(0, 3)) ranked.push([1, n, noteExcerpt(n.content, at, recent, false, true), hits]);
+      for (const { n, hits } of scored.slice(0, 3)) {
+        ranked.push([1, n, noteExcerptWithPriority(n.content, at, recent, false, true), hits]);
+        if (qKeys.length && n.progress.outlines?.length) {
+          const bestOutline = n.progress.outlines
+            .map((o) => ({ o, h: qKeys.filter((k) => o.text.includes(k)).length }))
+            .filter((x) => x.h >= 2)
+            .sort((a, b) => b.h - a.h)[0];
+          if (bestOutline) {
+            const o = bestOutline.o;
+            const body = `[第 ${o.from + 1}${o.to > o.from ? `～${o.to + 1}` : ""} 章]\n${o.text.trim()}`;
+            ranked.push([1.1, n, noteExcerptWithPriority(body, o.from, recent, false, true), bestOutline.h, `${noteBriefTitle(n)} · 相关章节细纲`]);
+          }
+        }
+      }
     } else {
       const covering = ranges.filter((n) => (n.scope.from ?? 0) <= at && at <= (n.scope.to ?? Infinity));
       const before = ranges.filter((n) => (n.scope.to ?? Infinity) < at).sort((a, b) => (b.scope.to ?? 0) - (a.scope.to ?? 0));
       const coveringIds = new Set(covering.map((n) => n.id));
-      for (const n of covering) ranked.push([1, n, noteExcerpt(n.content, at, ""), 0]);
+      for (const n of covering) {
+        ranked.push([1, n, noteExcerptWithPriority(n.content, at, ""), 0]);
+        pushCurrentOutlines(n);
+      }
       const turnKeys = terms(withoutRequestWords(recent)).slice(0, 24);
       const topMatch = turnKeys.length
         ? ranges
             .filter((n) => !coveringIds.has(n.id))
             .map((n) => ({
               n,
-              hits: turnKeys.filter((k) => n.title.includes(k) || n.content.includes(k)).length,
+              hits: turnKeys.filter((k) => n.title.includes(k) || n.content.includes(k) || (n.progress.outlines ?? []).some((o) => o.text.includes(k))).length,
               dist: Math.min(Math.abs((n.scope.from ?? 0) - at), Math.abs((n.scope.to ?? Infinity) - at)),
             }))
             .filter((x) => x.hits >= 2)
             .sort((a, b) => b.hits - a.hits || a.dist - b.dist)[0]
         : undefined;
       if (!covering.length && before[0] && before[0].id !== topMatch?.n.id) {
-        ranked.push([1, before[0], noteExcerpt(before[0].content, at, ""), 0]);
+        ranked.push([1, before[0], noteExcerptWithPriority(before[0].content, at, ""), 0]);
       }
       if (topMatch) {
-        ranked.push([1, topMatch.n, noteExcerpt(topMatch.n.content, at, recent, false, true), 0]);
+        ranked.push([1, topMatch.n, noteExcerptWithPriority(topMatch.n.content, at, recent, false, true), 0]);
+      }
+      // Also check if a batch outline inside a covering note contains a specific earlier/later foreshadowing clue
+      // mentioned in `recent` that was compressed out of the 3,000-char merged overview (`I3` / `H2` clue recall).
+      if (turnKeys.length >= 2) {
+        for (const n of covering) {
+          if (!n.progress.outlines?.length) continue;
+          const clueOutline = n.progress.outlines
+            .filter((o) => !((o.from <= at && at <= o.to) || (o.from <= at + 1 && at + 1 <= o.to)))
+            .map((o) => ({ o, h: turnKeys.filter((k) => o.text.includes(k) && !n.content.includes(k)).length }))
+            .filter((x) => x.h >= 2)
+            .sort((a, b) => b.h - a.h)[0];
+          if (clueOutline) {
+            const o = clueOutline.o;
+            const body = `[第 ${o.from + 1}${o.to > o.from ? `～${o.to + 1}` : ""} 章]\n${o.text.trim()}`;
+            ranked.push([1.2, n, noteExcerptWithPriority(body, o.from, recent, false, true), clueOutline.h, `${noteBriefTitle(n)} · 相关章节细纲`]);
+          }
+        }
       }
     }
-    for (const n of notes) if (((n.kind === "person" || n.kind === "setting") && named(n)) || asked(n)) ranked.push([3, n, noteExcerpt(n.content, at, recent, false, queryFirst), overlap(n)]);
+    for (const n of notes) if (((n.kind === "person" || n.kind === "setting") && named(n)) || asked(n)) ranked.push([3, n, noteExcerptWithPriority(n.content, at, recent, false, queryFirst), overlap(n)]);
   }
-  return ranked.sort((a, b) => a[0] - b[0] || b[3] - a[3]).map(([, n, content]) => ({
-    title: noteBriefTitle(n), kind: n.kind, content, source: isStory(n) ? "story" as const : "book" as const,
+  void noteExcerpt;
+  return ranked.sort((a, b) => a[0] - b[0] || b[3] - a[3]).map(([, n, excerpt, , titleOverride]) => ({
+    title: titleOverride ?? noteBriefTitle(n),
+    kind: n.kind,
+    content: excerpt.content,
+    source: isStory(n) ? ("story" as const) : ("book" as const),
+    priorityOrder: excerpt.priorityOrder,
+    ...(isStory(n) && !titleOverride && n.progress.outlines?.length
+      ? { outlines: n.progress.outlines.map((o) => ({ ...o })) }
+      : {}),
   }));
 }
 

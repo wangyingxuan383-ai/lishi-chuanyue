@@ -105,6 +105,7 @@ ${JSON.stringify(r)}
   if (prompt.includes("写成章节摘要")) return JSON.stringify({ title: "西市谋生", gist: "主角在西市货栈找活，欠下房钱", summary: "主角在西市邸店醒来，被王掌柜催讨九十文房钱；付了三十文后约定后日补齐，又去西市货栈应短工。" });
   if (prompt.includes("替作者维护“设定集”")) return JSON.stringify({ cards: [{ kind: "物品", name: "铜鹰符", keys: ["鹰符"], content: "平卢军的调兵信物" }], places: [{ name: "西市货栈", description: "王掌柜的货栈，主角在此落脚" }] });
   if (prompt.includes("玩家亲手写了开场")) return JSON.stringify({ time: "0", date: "某年某月", hour: 20, money: 12, place: "破庙", people: [{ name: "老乞丐", role: "乞丐", attitude: "友善" }], goals: [{ op: "add", name: "熬过今夜" }], log: "开场", choices: ["生火取暖", "去庙外看看", "问老乞丐话"] });
+  if (prompt.includes("【印】两字印文")) return "沈砚本寒门医徒，天宝七载冬居西市药铺，守师门脉案，辨伪存真，不为浮利所摇。\n\n及至风雪稍歇，旧契既清，前路宽平。观其立身行事，谨慎而有仁心，可谓守心之士。\n【印】守心";
   if (prompt.includes("互动小说的记录员")) return JSON.stringify({ time: "一刻", log: "补记", choices: ["继续"] });
   // Pick the scripted turn from the conversation length so runs are repeatable.
   const messages = request.messages ?? [];

@@ -54,9 +54,16 @@ function ChapterSheet({ row, worldId, onClose, onChanged }: { row: Row; worldId:
   };
   const remove = async () => {
     if (!await ask({ title: "删除这一章的摘要？", message: "这几回合以后会重新写成一章。", confirm: "删除", danger: true })) return;
-    await game.repo.deleteChapter(c.id);
-    onChanged();
-    onClose();
+    setBusy(true);
+    try {
+      await game.repo.deleteChapter(c.id);
+      onChanged();
+      onClose();
+    } catch (e) {
+      toast(rejectedReason(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -102,37 +109,148 @@ export function keptCeYear(event: TimelineEvent | null, text: string, clock: Gam
   return event.ceYear + (after.year - before.year);
 }
 
-function EventSheet({ event, others, era, headId, onClose, onSave }: { event: TimelineEvent | null; others: TimelineEvent[]; era: EraContext; headId: string; onClose: () => void; onSave: Save }) {
-  const { toast } = useApp();
+export type TimelineUpkeepSync =
+  | { kind: "safe"; targetEvent: TimelineEvent | null }
+  | { kind: "modified"; latestEvent: TimelineEvent }
+  | { kind: "removed" };
+
+export function sameTimelineEvent(a: TimelineEvent, b: TimelineEvent | undefined): boolean {
+  return (
+    !!b &&
+    a.id === b.id &&
+    a.title === b.title &&
+    a.date === b.date &&
+    a.kind === b.kind &&
+    a.atMinute === b.atMinute &&
+    (a.ceYear ?? null) === (b.ceYear ?? null)
+  );
+}
+
+/**
+ * Checks whether advancing `expectedHeadId` across a background AI `upkeep` edit is safe for an
+ * open `EventSheet`, or whether `upkeep` modified/removed the exact same timeline event (R43 D12).
+ */
+export function resolveTimelineUpkeepSync(
+  openEvent: TimelineEvent | null,
+  liveTimeline: TimelineEvent[],
+): TimelineUpkeepSync {
+  if (!openEvent) return { kind: "safe", targetEvent: null };
+  const byId = liveTimeline.find((e) => e.id === openEvent.id);
+  if (sameTimelineEvent(openEvent, byId)) {
+    return { kind: "safe", targetEvent: byId! };
+  }
+  const latest = byId ?? liveTimeline.find((e) => e.title === openEvent.title) ?? null;
+  return latest ? { kind: "modified", latestEvent: latest } : { kind: "removed" };
+}
+
+function EventSheet({
+  event,
+  others,
+  era,
+  headId,
+  liveHeadId,
+  conflict,
+  onAcceptLatest,
+  onClose,
+  onSave,
+}: {
+  event: TimelineEvent | null;
+  others: TimelineEvent[];
+  era: EraContext;
+  headId: string;
+  liveHeadId: string;
+  conflict: Exclude<TimelineUpkeepSync, { kind: "safe" }> | null;
+  onAcceptLatest: (latest: TimelineEvent) => void;
+  onClose: () => void;
+  onSave: Save;
+}) {
+  const { toast, ask } = useApp();
   const [editing, setEditing] = useState(!event);
   const [date, setDate] = useState(event?.date ?? "");
   const [title, setTitle] = useState(event?.title ?? "");
   const [kind, setKind] = useState<TimelineEvent["kind"]>(event?.kind ?? "可变");
   const [saving, setSaving] = useState(false);
-  const run = async (patch: TurnRecord, summary: string) => {
+  const run = async (patch: TurnRecord, summary: string, targetHeadId = headId) => {
     setSaving(true);
-    try { await onSave(patch, summary, headId); onClose(); } catch (e) { toast(rejectedReason(e)); } finally { setSaving(false); }
+    try { await onSave(patch, summary, targetHeadId); onClose(); } catch (e) { toast(rejectedReason(e)); } finally { setSaving(false); }
   };
   // The date is checked while typing, so a date the game cannot count is never saved silently (AUDIT_V4_FUNCTION F9).
   const clean = title.trim();
   const ceYear = keptCeYear(event, date, era.clock);
   const placement = date.trim() ? placeEvent(era.clock, { date, title: clean, kind, ceYear }) : null;
   const placed = placement && placement.atMinute !== null ? { label: placement.date, atMinute: placement.atMinute } : null;
-  const taken = !!clean && others.some((e) => e.title === clean && e.id !== event?.id);
-  const unchanged = !!event && placed?.label === event.date && clean === event.title && kind === event.kind;
-  const save = () => {
+  const conflictTargetId = conflict?.kind === "modified" ? conflict.latestEvent.id : undefined;
+  const taken = !!clean && others.some((e) => e.title === clean && e.id !== event?.id && e.id !== conflictTargetId);
+  const unchanged = !conflict && !!event && placed?.label === event.date && clean === event.title && kind === event.kind;
+  const save = async () => {
     if (!placed || !clean) return;
     const add = { op: "add" as const, date: date.trim(), title: clean, kind, ...(event?.source ? { source: event.source } : {}), ...(ceYear != null ? { ceYear } : {}) };
-    if (!event) void run({ timeline: [add] }, `添加大事：${clean}`);
-    else void run({ timeline: [{ op: "remove", id: event.id }, add] }, `修改大事：${clean}`);
+    if (!event) {
+      await run({ timeline: [add] }, `添加大事：${clean}`);
+      return;
+    }
+    if (conflict) {
+      const msg =
+        conflict.kind === "modified"
+          ? `后台整理刚刚把这条大事更新为“${conflict.latestEvent.date} · ${conflict.latestEvent.title}（${conflict.latestEvent.kind}）”。确定按你现在的修改覆盖吗？`
+          : "后台整理刚刚移除了这条大事。确定仍按你现在的修改重新保存吗？";
+      if (!(await ask({ title: "覆盖后台整理的更新？", message: msg, confirm: "按我改的保存" }))) return;
+      const removeOps = [
+        { op: "remove" as const, id: event.id },
+        ...(conflict.kind === "modified" && conflict.latestEvent.id !== event.id
+          ? [{ op: "remove" as const, id: conflict.latestEvent.id }]
+          : []),
+      ];
+      await run({ timeline: [...removeOps, add] }, `修改大事：${clean}`, liveHeadId);
+      return;
+    }
+    await run({ timeline: [{ op: "remove", id: event.id }, add] }, `修改大事：${clean}`);
   };
+  const conflictBanner = conflict && (
+    <div className="stack gap-1">
+      <p className="field-hint warn m-0">
+        {conflict.kind === "modified"
+          ? `后台整理刚刚更新了这条大事（现为：${conflict.latestEvent.date} · ${conflict.latestEvent.title} · ${conflict.latestEvent.kind}）。`
+          : "后台整理刚刚移除了这条大事。"}
+      </p>
+      {conflict.kind === "modified" && (
+        <button
+          type="button"
+          className="ghost small start"
+          disabled={saving}
+          onClick={() => {
+            const latest = conflict.latestEvent;
+            setDate(latest.date);
+            setTitle(latest.title);
+            setKind(latest.kind);
+            onAcceptLatest(latest);
+          }}
+        >
+          用最新整理的内容
+        </button>
+      )}
+    </div>
+  );
   if (event && !editing) return (
     <Sheet title={event.title} onClose={onClose}>
       <div className="stack gap-10">
+        {conflictBanner}
         <p className="muted m-0">{event.date} · {event.kind === "固定" ? "固定：不管你做什么都会发生" : "可变：你的行动可能改变它"}{event.source === "卡组" ? " · 来自内置卡组" : event.source === "AI" ? " · AI 整理" : ""}</p>
         {event.atMinute === null && <p className="field-hint warn">这个日期换算不了，时间到了不会提醒。点“修改”换个写法。</p>}
         <div className="row">
-          <button className="danger-text" disabled={saving} onClick={() => void run({ timeline: [{ op: "remove", id: event.id }] }, `删除大事：${event.title}`)}>从年表删除</button>
+          <button className="danger-text" disabled={saving} onClick={() => void (async () => {
+            if (conflict?.kind === "modified") {
+              if (!(await ask({ title: "删除这条刚更新的大事？", message: `后台整理刚刚把它更新为“${conflict.latestEvent.date} · ${conflict.latestEvent.title}”。仍要删除吗？`, confirm: "删除", danger: true }))) return;
+              const ids = new Set([event.id, conflict.latestEvent.id]);
+              await run({ timeline: [...ids].map((id) => ({ op: "remove" as const, id })) }, `删除大事：${event.title}`, liveHeadId);
+              return;
+            }
+            if (conflict?.kind === "removed") {
+              onClose();
+              return;
+            }
+            await run({ timeline: [{ op: "remove", id: event.id }] }, `删除大事：${event.title}`);
+          })()}>从年表删除</button>
           <button className="primary grow" disabled={saving} onClick={() => setEditing(true)}>修改</button>
         </div>
       </div>
@@ -142,6 +260,7 @@ function EventSheet({ event, others, era, headId, onClose, onSave }: { event: Ti
   return (
     <Sheet title={event ? "修改大事" : "添加大事"} onClose={onClose}>
       <div className="stack gap-10">
+        {conflictBanner}
         {!event && <p className="muted m-0">史书上记载、或你想让它发生的大事。游戏时间到了，回合下会提醒，AI 也会知道。</p>}
         <label>日期（年号、年份和月份）<input value={date} onChange={(e) => setDate(e.target.value)} placeholder={`如：${example}`} className={date.trim() && !placed ? "wanted" : ""} /></label>
         {!era.clock.date ? <p className="field-hint warn m-0">这个世界还没有开局日期，大事没法按时提醒。先在“此时此地 → 修改纪年与货币”里填开局日期。</p>
@@ -155,7 +274,7 @@ function EventSheet({ event, others, era, headId, onClose, onSave }: { event: Ti
         </div>
         <div className="row">
           {event && <button disabled={saving} onClick={() => setEditing(false)}>取消</button>}
-          <button className="primary grow" disabled={saving || !placed || !clean || taken || unchanged} onClick={save}>{event ? "保存" : "添加"}</button>
+          <button className="primary grow" disabled={saving || !placed || !clean || taken || unchanged} onClick={() => void save()}>{event ? "保存" : "添加"}</button>
         </div>
       </div>
     </Sheet>
@@ -172,9 +291,14 @@ export function Journal({ worldId, headId, lineId, path, captureReading, chapter
   const [writing, setWriting] = useState(false);
   const [event, setEvent] = useState<{ event: TimelineEvent | null } | null>(null);
   const [expectedHeadId, setExpectedHeadId] = useState(headId);
+  const [upkeepConflict, setUpkeepConflict] = useState<Exclude<TimelineUpkeepSync, { kind: "safe" }> | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const now = state.time.elapsedMinutes;
   const timeline = state.timeline ?? [];
+  const openEventRef = useRef(event);
+  openEventRef.current = event;
+  const timelineRef = useRef(timeline);
+  timelineRef.current = timeline;
   const prevAnchor = useRef({ worldId, headId });
   useEffect(() => {
     const prev = prevAnchor.current;
@@ -182,15 +306,35 @@ export function Journal({ worldId, headId, lineId, path, captureReading, chapter
     prevAnchor.current = { worldId, headId };
     if (prev.worldId !== worldId) {
       setExpectedHeadId(headId);
+      setUpkeepConflict(null);
       setEvent(null);
       return;
     }
+    const applyUpkeepAdvance = () => {
+      const currentOpen = openEventRef.current;
+      if (!currentOpen) {
+        setExpectedHeadId(headId);
+        setUpkeepConflict(null);
+        return;
+      }
+      const sync = resolveTimelineUpkeepSync(currentOpen.event, timelineRef.current);
+      if (sync.kind === "safe") {
+        setExpectedHeadId(headId);
+        setUpkeepConflict(null);
+      } else {
+        setUpkeepConflict(sync);
+      }
+    };
+    const resetEventSheet = () => {
+      setExpectedHeadId(headId);
+      setUpkeepConflict(null);
+      setEvent(null);
+    };
     if (path) {
       if (headFollowsUpkeep(path, prev.headId, headId)) {
-        setExpectedHeadId(headId);
+        applyUpkeepAdvance();
       } else {
-        setExpectedHeadId(headId);
-        setEvent(null);
+        resetEventSheet();
       }
       return;
     }
@@ -198,16 +342,12 @@ export function Journal({ worldId, headId, lineId, path, captureReading, chapter
     void game.repo.path(headId).then((loadedPath) => {
       if (!live) return;
       if (headFollowsUpkeep(loadedPath, prev.headId, headId)) {
-        setExpectedHeadId(headId);
+        applyUpkeepAdvance();
       } else {
-        setExpectedHeadId(headId);
-        setEvent(null);
+        resetEventSheet();
       }
     }).catch(() => {
-      if (live) {
-        setExpectedHeadId(headId);
-        setEvent(null);
-      }
+      if (live) resetEventSheet();
     });
     return () => { live = false; };
   }, [game.repo, worldId, headId, path]);
@@ -268,10 +408,10 @@ export function Journal({ worldId, headId, lineId, path, captureReading, chapter
       {state.era.mode !== "free" && <section className="stack gap-1">
         <div className="row between">
           <b>天下大事</b>
-          <button className="ghost" aria-label="添加大事" disabled={busy} onClick={() => { setExpectedHeadId(headId); setEvent({ event: null }); }}><Icon name="plus" size={18} />添加</button>
+          <button className="ghost" aria-label="添加大事" disabled={busy} onClick={() => { setExpectedHeadId(headId); setUpkeepConflict(null); setEvent({ event: null }); }}><Icon name="plus" size={18} />添加</button>
         </div>
         {timeline.length ? timeline.map((e) => (
-          <button key={e.id} className="item-row codex-item" disabled={busy} style={e.atMinute !== null && e.atMinute <= now ? { opacity: 0.7 } : undefined} onClick={() => { setExpectedHeadId(headId); setEvent({ event: e }); }}>
+          <button key={e.id} className="item-row codex-item" disabled={busy} style={e.atMinute !== null && e.atMinute <= now ? { opacity: 0.7 } : undefined} onClick={() => { setExpectedHeadId(headId); setUpkeepConflict(null); setEvent({ event: e }); }}>
             <div className="grow"><b>{e.title}</b><small>{e.date}{e.atMinute === null ? "（日期换算不了，不会提醒）" : e.atMinute < 0 ? " · 开局之前" : e.atMinute <= now ? " · 已到" : ""}</small></div>
             <span className="tag">{e.kind}</span>
           </button>
@@ -282,7 +422,26 @@ export function Journal({ worldId, headId, lineId, path, captureReading, chapter
         {state.deviations.map((d, i) => <small key={i} className="muted">{d}</small>)}
       </section>}
       {open && <ChapterSheet row={open} worldId={worldId} onClose={() => setOpen(null)} onChanged={() => void load()} />}
-      {event && <EventSheet event={event.event} others={timeline} era={era} headId={expectedHeadId} onClose={() => setEvent(null)} onSave={onSave} />}
+      {event && (
+        <EventSheet
+          event={event.event}
+          others={timeline}
+          era={era}
+          headId={expectedHeadId}
+          liveHeadId={headId}
+          conflict={upkeepConflict}
+          onAcceptLatest={(latest) => {
+            setEvent({ event: latest });
+            setExpectedHeadId(headId);
+            setUpkeepConflict(null);
+          }}
+          onClose={() => {
+            setUpkeepConflict(null);
+            setEvent(null);
+          }}
+          onSave={onSave}
+        />
+      )}
       {exportOpen && <NovelExportSheet worldId={worldId} lineId={lineId} onClose={() => setExportOpen(false)} />}
     </div>
   );

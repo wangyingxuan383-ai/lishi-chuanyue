@@ -110,6 +110,12 @@ export interface Reading {
   readerFooter: boolean;
   /** Do-not-disturb focus mode while reading (suppresses background story toasts). */
   focusMode: boolean;
+  /** Show collapsible 回末小结 card at the end of each summarized chapter in Play (R44 B2). */
+  chapterEndCard: boolean;
+  /** Underline & tap-to-inspect character names/aliases and codex card keys in completed passages (R44 D1). */
+  inlineLookup: boolean;
+  /** Tapping a suggested choice sends immediately (default) or fills the composer first (R44 B6). */
+  choiceTap: "send" | "fill";
 }
 export const DEFAULT_READING: Reading = {
   size: 18,
@@ -138,6 +144,9 @@ export const DEFAULT_READING: Reading = {
   volumeKeyTurn: true,
   readerFooter: true,
   focusMode: false,
+  chapterEndCard: true,
+  inlineLookup: true,
+  choiceTap: "send",
 };
 /** Saved reading settings from older versions: "system" animations became "rich". */
 export function normalizeReading(saved: Partial<Reading> & { motion?: string; style?: string; pageMode?: string }): Reading {
@@ -152,6 +161,9 @@ export function normalizeReading(saved: Partial<Reading> & { motion?: string; st
   if (r.homeTab !== "library") r.homeTab = "stories";
   if (r.home !== "shelf") r.home = "scene";
   if (r.pageMode !== "paged") r.pageMode = "scroll";
+  if (typeof r.chapterEndCard !== "boolean") r.chapterEndCard = true;
+  if (typeof r.inlineLookup !== "boolean") r.inlineLookup = true;
+  if (r.choiceTap !== "fill") r.choiceTap = "send";
   if (!hasExplicitFont) {
     r.fontFamily = saved.serif === false ? "sans" : "serif";
   } else if (!["serif", "sans", "kai", "round"].includes(r.fontFamily)) {

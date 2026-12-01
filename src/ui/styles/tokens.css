@@ -42,13 +42,21 @@
   --story-pad-x: 20px;
   --radius: 4px;
   --tap: 44px;
-  /* Spacing, radii and layers */
+  /* Spacing, radii, typography and layers */
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px;
   --radius-card: 3px; --radius-dialog: 6px; --radius-sheet: 10px;
-  --z-bar: 5; --z-backdrop: 20; --z-sheet: 21; --z-dialog: 31; --z-toast: 40;
-  /* Motion */
-  --dur-fast: 150ms; --dur: 200ms; --dur-slow: 260ms;
-  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1); --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --radius-hair: 1px; --radius-2xs: 2px; --radius-xs: 3px; --radius-sm: 4px; --radius-md: 6px;
+  --radius-ink-sm: 8px; --radius-ink-md: 10px; --radius-ink-item: 12px; --radius-ink-menu: 14px;
+  --radius-ink-btn: 20px; --radius-ink-send: 22px; --radius-ink-bar: 28px;
+  --text-2xs: 11px; --text-xs: 12px; --text-sm: 13px; --text-ui: 14px;
+  --text-md: 15px; --text-lg: 16px; --text-title: 17px; --text-xl: 18px;
+  --z-behind: -1; --z-raised: 1; --z-mist: 2; --z-lift: 3; --z-float: 4;
+  --z-bar: 5; --z-stamp: 8; --z-backdrop: 20; --z-sheet: 21;
+  --z-dialog-backdrop: 30; --z-dialog: 31; --z-toast: 40; --z-fx: 60;
+  --toast-bottom-offset: 78px;
+  /* Motion (discrete UI transitions <= 600ms) */
+  --dur-fast: 150ms; --dur: 200ms; --dur-slow: 260ms; --dur-rich: 420ms; --dur-flourish: 560ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1); --ease-in: cubic-bezier(0.4, 0, 1, 1); --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
   --serif: "Noto Serif SC Variable", "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", serif;
   --kai: "LXGW WenKai", "Kaiti SC", "STKaiti", "KaiTi", "FangSong", var(--serif);
   --sans: system-ui, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;

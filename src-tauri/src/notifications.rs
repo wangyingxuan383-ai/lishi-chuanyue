@@ -234,17 +234,22 @@ async fn open_app_settings<R: Runtime>(app: tauri::AppHandle<R>) -> Result<(), S
     open_system(app, "open_app_settings", serde_json::json!({})).await
 }
 
+fn validate_settings_target(target: &str) -> Result<(), String> {
+    if !matches!(
+        target,
+        "notifications" | "app" | "channel_done" | "channel_failed" | "battery" | "autostart" | "tts"
+    ) {
+        return Err("invalid settings target".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn open_system_settings<R: Runtime>(
     app: tauri::AppHandle<R>,
     target: String,
 ) -> Result<(), String> {
-    if !matches!(
-        target.as_str(),
-        "notifications" | "app" | "channel_done" | "channel_failed" | "battery" | "autostart"
-    ) {
-        return Err("invalid settings target".into());
-    }
+    validate_settings_target(&target)?;
     open_system(
         app,
         "open_system_settings",
@@ -570,6 +575,14 @@ async fn reminder_status<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Reminde
     }
 }
 
+fn test_reminder_body(sound: bool) -> &'static str {
+    if sound {
+        "以后切到其他窗口时写好一段，会这样弹窗并响铃提醒你。"
+    } else {
+        "以后切到其他窗口时写好一段，会这样静静地弹窗提醒你，不响铃。"
+    }
+}
+
 #[tauri::command]
 async fn test_reminder<R: Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
     #[cfg(target_os = "android")]
@@ -584,13 +597,14 @@ async fn test_reminder<R: Runtime>(app: tauri::AppHandle<R>) -> Result<(), Strin
         let prefs = *desktop_prefs().lock().unwrap_or_else(|e| e.into_inner());
         win_toast::show_toast(
             "试一下：写好了提醒",
-            "以后切到其他窗口时写好一段，会这样弹窗并响铃提醒你。",
+            test_reminder_body(prefs.sound),
             prefs.sound,
         )
     }
     #[cfg(not(any(target_os = "android", windows)))]
     {
         let _ = app;
+        let _ = test_reminder_body(false);
         Ok(())
     }
 }
@@ -858,7 +872,14 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_tts_rate, is_hex_color, remember_completion};
+    use super::{clamp_tts_rate, is_hex_color, remember_completion, test_reminder_body};
+
+    #[test]
+    fn test_reminder_copy_reflects_sound_preference() {
+        assert!(test_reminder_body(true).contains("响铃"));
+        assert!(test_reminder_body(false).contains("不响铃"));
+        assert!(!test_reminder_body(false).contains("并响铃"));
+    }
 
     #[test]
     fn tts_rate_clamping_handles_bounds_and_non_finite() {
@@ -867,6 +888,24 @@ mod tests {
         assert_eq!(clamp_tts_rate(4.0), 2.5);
         assert_eq!(clamp_tts_rate(f32::NAN), 1.0);
         assert_eq!(clamp_tts_rate(f32::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn settings_target_allowlist_accepts_tts_and_rejects_unknown_targets() {
+        for ok in [
+            "notifications",
+            "app",
+            "channel_done",
+            "channel_failed",
+            "battery",
+            "autostart",
+            "tts",
+        ] {
+            assert!(super::validate_settings_target(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "wifi", "tts ", "TTS", "bluetooth", "unknown"] {
+            assert!(super::validate_settings_target(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

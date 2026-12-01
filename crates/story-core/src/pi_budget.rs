@@ -195,16 +195,19 @@ pub(crate) fn reserve_model(
     )
 }
 fn safe_usage(usage: &Value) -> Value {
+    let norm = crate::chat::normalize_usage(usage);
     let mut result = json!({});
     for key in [
         "input",
         "output",
         "cacheRead",
         "cacheWrite",
+        "cachedTokens",
+        "cached_tokens",
         "reasoning",
         "totalTokens",
     ] {
-        if let Some(value) = usage[key].as_u64() {
+        if let Some(value) = usage[key].as_u64().or_else(|| norm[key].as_u64()) {
             result[key] = value.into();
         }
     }
@@ -273,6 +276,17 @@ fn mirror_usage(db: &Connection, task: &str, id: &str, outcome: &str) -> Result<
             .saturating_add(used["cacheWrite"].as_u64().unwrap_or(0)) as i64
     });
     let completion_tokens = used["output"].as_u64().map(|v| v as i64);
+    let norm_used = crate::chat::normalize_usage(&used);
+    let raw_cached = used["cachedTokens"]
+        .as_i64()
+        .or_else(|| used["cached_tokens"].as_i64())
+        .or_else(|| norm_used["cached_tokens"].as_i64())
+        .or_else(|| used["cacheRead"].as_i64());
+    let cached_tokens = match (raw_cached, prompt_tokens) {
+        (Some(c), Some(p)) => Some(c.clamp(0, p.max(0))),
+        (Some(c), None) => Some(c.max(0)),
+        (None, _) => None,
+    };
     let estimated = i64::from(prompt_tokens.is_none() || completion_tokens.is_none());
     let now = chrono::Utc::now().to_rfc3339();
     let at = finished_at.as_deref().unwrap_or(&now);
@@ -282,11 +296,12 @@ fn mirror_usage(db: &Connection, task: &str, id: &str, outcome: &str) -> Result<
         .map(|(s, f)| (f - s).num_milliseconds().max(0));
     let ledger_id = format!("pi:{task}:{id}");
     db.execute(
-        "INSERT INTO usage(id,world_id,node_id,purpose,profile_id,model,prompt_tokens,completion_tokens,estimated,first_token_ms,total_ms,outcome,at)
-         VALUES(?1,?2,NULL,'agent',?3,?4,?5,?6,?7,NULL,?8,?9,?10)
+        "INSERT INTO usage(id,world_id,node_id,purpose,profile_id,model,prompt_tokens,completion_tokens,cached_tokens,estimated,first_token_ms,total_ms,outcome,at)
+         VALUES(?1,?2,NULL,'agent',?3,?4,?5,?6,?7,?8,NULL,?9,?10,?11)
          ON CONFLICT(id) DO UPDATE SET
            prompt_tokens = COALESCE(excluded.prompt_tokens, usage.prompt_tokens),
            completion_tokens = COALESCE(excluded.completion_tokens, usage.completion_tokens),
+           cached_tokens = COALESCE(excluded.cached_tokens, usage.cached_tokens),
            estimated = CASE WHEN COALESCE(excluded.prompt_tokens, usage.prompt_tokens) IS NULL OR COALESCE(excluded.completion_tokens, usage.completion_tokens) IS NULL THEN 1 ELSE 0 END,
            total_ms = COALESCE(excluded.total_ms, usage.total_ms),
            outcome = CASE WHEN usage.outcome = 'ok' THEN 'ok' ELSE excluded.outcome END",
@@ -297,6 +312,7 @@ fn mirror_usage(db: &Connection, task: &str, id: &str, outcome: &str) -> Result<
             model_name,
             prompt_tokens,
             completion_tokens,
+            cached_tokens,
             estimated,
             total_ms,
             outcome,

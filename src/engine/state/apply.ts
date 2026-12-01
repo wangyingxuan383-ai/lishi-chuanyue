@@ -86,6 +86,8 @@ export interface CardPatch {
   keys?: string[];
   content?: string;
   source?: Card["source"];
+  /** Player-only 常驻记忆 toggle (R44 G5); ignored when `by === "AI"`. */
+  pinned?: boolean;
   /** A removal by the AI's own 设定集 tidy-up: not remembered as the player's deletion. */
   by?: "AI";
 }
@@ -635,10 +637,22 @@ export function applyRecord(
       if (raw.keys || renamed) card.keys = cleanNames(keys, card.name);
       if (raw.content !== undefined) card.content = raw.content.trim();
       if (raw.source) card.source = raw.source;
+      if (card.kind !== "时代" && raw.by !== "AI" && typeof raw.pinned === "boolean") {
+        if (raw.pinned) card.pinned = true;
+        else delete card.pinned;
+      }
       continue;
     }
     if (!kind || !name) { log.push(`卡片缺少种类或名称：${JSON.stringify(raw)}`); continue; }
-    s.cards.push({ id: newId(), kind, name, keys: cleanNames(raw.keys, name), content: (raw.content ?? "").trim(), source: raw.source ?? "玩家" });
+    s.cards.push({
+      id: newId(),
+      kind,
+      name,
+      keys: cleanNames(raw.keys, name),
+      content: (raw.content ?? "").trim(),
+      source: raw.source ?? "玩家",
+      ...(kind !== "时代" && raw.by !== "AI" && raw.pinned === true ? { pinned: true } : {}),
+    });
   }
   for (const raw of record.places ?? []) {
     const name = raw.name?.trim();

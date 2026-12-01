@@ -5,11 +5,45 @@ import { useApp } from "../../app/context";
 import type { Tab } from "../../components/Panel";
 import { StoryText } from "../../components/StoryText";
 import { useLongPress } from "../../components/useLongPress";
+import type { EntityHit, EntityMatcher } from "./entityMatcher";
 import { TurnChanges } from "./TurnChanges";
 import { ReportCard } from "./ReportCard";
 
 // Memoized: while a new passage streams in, earlier turns do not re-render (R26-T008).
-export const TurnView = memo(function TurnView({ node, onMenu, onPanel, onSourceBack, onNotes, onCanonCheck, onAskCanon, pressed, fresh, watch, children }: { node: StoryNode; onMenu: (n: StoryNode) => void; onPanel?: (tab?: Tab) => void; /** Head passage only: put the book position back where it was (D178). */ onSourceBack?: (position: number) => void; onNotes?: () => void; onCanonCheck?: (node: StoryNode) => void; onAskCanon?: (initialQuestion: string) => void; pressed?: boolean; fresh?: boolean; watch?: boolean; children?: React.ReactNode }) {
+export const TurnView = memo(function TurnView({
+  node,
+  onMenu,
+  onPanel,
+  onSourceBack,
+  onNotes,
+  onCanonCheck,
+  onAskCanon,
+  entityMatcher = null,
+  onInspectEntity,
+  refCount = 0,
+  onOpenRefs,
+  pressed,
+  fresh,
+  watch,
+  children,
+}: {
+  node: StoryNode;
+  onMenu: (n: StoryNode) => void;
+  onPanel?: (tab?: Tab) => void;
+  /** Head passage only: put the book position back where it was (D178). */
+  onSourceBack?: (position: number) => void;
+  onNotes?: () => void;
+  onCanonCheck?: (node: StoryNode) => void;
+  onAskCanon?: (initialQuestion: string) => void;
+  entityMatcher?: EntityMatcher | null;
+  onInspectEntity?: (hit: EntityHit) => void;
+  refCount?: number;
+  onOpenRefs?: (node: StoryNode) => void;
+  pressed?: boolean;
+  fresh?: boolean;
+  watch?: boolean;
+  children?: React.ReactNode;
+}) {
   const press = useLongPress(() => onMenu(node));
   const { devMode } = useApp();
   // Developer mode: era words the local check found (R07-T002).
@@ -45,17 +79,26 @@ export const TurnView = memo(function TurnView({ node, onMenu, onPanel, onSource
   return (
     <div className={`turn${pressed ? " pressed" : ""}${fresh ? " fresh" : ""}`} data-node-id={node.id} {...press}>
       {node.kind !== "opening" && node.actionMode === "write" && node.actionText && (
-        <div className="turn-written"><StoryText text={node.actionText} /></div>
+        <div className="turn-written"><StoryText text={node.actionText} entityMatcher={entityMatcher} onInspectEntity={onInspectEntity} /></div>
       )}
       {node.kind !== "opening" && node.actionMode !== "continue" && node.actionMode !== "write" && node.actionText && (
         <div className={`turn-action ${node.actionMode ?? ""}`}>{node.actionText}</div>
       )}
       {/* 旁观 passages follow one another without a “（继续）” before each. */}
       {node.kind !== "opening" && node.actionMode === "continue" && !watch && <div className="turn-action continue">（继续）</div>}
-      <StoryText text={node.narrative} />
+      <StoryText text={node.narrative} entityMatcher={entityMatcher} onInspectEntity={onInspectEntity} />
       {node.rewritten && <span className="rewritten-mark">已改写</span>}
       {node.actionMode === "skip" && <ReportCard report={(node.record as TurnRecord | null)?.report} />}
-      <TurnChanges onPanel={onPanel} fresh={fresh} extra={sourceBack} notes={node.meta.notesUsed as string[] | undefined} onNotes={onNotes} chips={[...((node.meta.chips as Chip[]) ?? []), ...taboos.map((t) => ({ text: `用词：${t.term}${t.instead ? ` → ${t.instead}` : ""}`, tone: "warn" as const }))]} />
+      <TurnChanges
+        onPanel={onPanel}
+        fresh={fresh}
+        extra={sourceBack}
+        notes={node.meta.notesUsed as string[] | undefined}
+        onNotes={onNotes}
+        refCount={refCount}
+        onOpenRefs={onOpenRefs ? () => onOpenRefs(node) : undefined}
+        chips={[...((node.meta.chips as Chip[]) ?? []), ...taboos.map((t) => ({ text: `用词：${t.term}${t.instead ? ` → ${t.instead}` : ""}`, tone: "warn" as const }))]}
+      />
       {referenceReview && (
         <details className="ref-review">
           <summary>

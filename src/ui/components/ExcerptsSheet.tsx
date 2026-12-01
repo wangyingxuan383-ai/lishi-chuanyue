@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Repo } from "../../engine/db/repo";
-import { buildNovelBook } from "../../engine/novel";
+import { buildNovelBook, type NovelBook } from "../../engine/novel";
 import {
   exportHighlightsMarkdown,
   listReaderHighlights,
@@ -67,6 +67,33 @@ function resolveSectionByTitle(
   return -1;
 }
 
+function getOrBuildCachedNovel(
+  repo: Repo,
+  worldId: string,
+  lineId: string | null | undefined,
+  cachedNovel?: NovelBook | null,
+  novelCache?: Map<string, Promise<NovelBook | null>>,
+): Promise<NovelBook | null> {
+  if (
+    cachedNovel &&
+    cachedNovel.worldId === worldId &&
+    (!lineId || cachedNovel.lineId === lineId)
+  ) {
+    return Promise.resolve(cachedNovel);
+  }
+  const key = `${worldId}:${lineId ?? ""}`;
+  const hit = novelCache?.get(key);
+  if (hit) return hit;
+  const pending = buildNovelBook(repo, worldId, {
+    lineId: lineId ?? undefined,
+    includePreface: true,
+    includeChronicle: true,
+    includeActions: false,
+  }).catch(() => null);
+  novelCache?.set(key, pending);
+  return pending;
+}
+
 export async function filterExcerptsForWorldRoute(
   repo: Repo,
   rows: ReaderHighlight[],
@@ -74,17 +101,29 @@ export async function filterExcerptsForWorldRoute(
   opts?: {
     lineId?: string | null;
     routeNodeIds?: ReadonlySet<string>;
+    cachedNovel?: NovelBook | null;
+    novelCache?: Map<string, Promise<NovelBook | null>>;
   },
 ): Promise<ReaderHighlight[]> {
-  if (!rows.some((h) => h.targetType === "world_novel" && h.targetId === worldId)) {
+  const worldNovelRows = rows.filter((h) => h.targetType === "world_novel" && h.targetId === worldId);
+  if (!worldNovelRows.length) {
     return rows;
   }
-  const built = await buildNovelBook(repo, worldId, {
-    lineId: opts?.lineId ?? undefined,
-    includePreface: true,
-    includeChronicle: true,
-    includeActions: false,
-  }).catch(() => null);
+  // Fast path: when `routeNodeIds` is already supplied and every highlight carries an explicit turn/opening
+  // `nodeId` (not `line:` preface/appendix), skip building the entire `NovelBook` altogether (R43 G19).
+  const needsCompiledSections =
+    !opts?.routeNodeIds ||
+    worldNovelRows.some((h) => !h.nodeId || isLineScopedNode(h.nodeId));
+
+  const built = needsCompiledSections
+    ? await getOrBuildCachedNovel(
+        repo,
+        worldId,
+        opts?.lineId,
+        opts?.cachedNovel,
+        opts?.novelCache,
+      )
+    : (opts?.cachedNovel ?? null);
 
   let effectiveLineId = built?.lineId ?? opts?.lineId?.trim() ?? "";
   if (!effectiveLineId) {
@@ -155,6 +194,8 @@ export async function resolveHighlightJumpPlan(
     worldId?: string | null;
     lineId?: string | null;
     routeNodeIds?: ReadonlySet<string>;
+    cachedNovel?: NovelBook | null;
+    novelCache?: Map<string, Promise<NovelBook | null>>;
     hasJumpCallback: boolean;
   },
 ): Promise<HighlightJumpPlan> {
@@ -192,12 +233,13 @@ export async function resolveHighlightJumpPlan(
       return { kind: "in_place" };
     }
 
-    const built = await buildNovelBook(repo, h.targetId, {
-      lineId: hlLineId,
-      includePreface: true,
-      includeChronicle: true,
-      includeActions: false,
-    }).catch(() => null);
+    const built = await getOrBuildCachedNovel(
+      repo,
+      h.targetId,
+      hlLineId,
+      ctx.cachedNovel,
+      ctx.novelCache,
+    );
     let targetSec = h.sectionIndex;
     let targetPara = h.paragraphIndex;
     if (built) {
@@ -277,6 +319,7 @@ export interface ExcerptsSheetProps {
   worldId?: string | null;
   lineId?: string | null;
   routeNodeIds?: ReadonlySet<string>;
+  cachedNovel?: NovelBook | null;
   targetType?: ReaderTargetType;
   bookId?: string | null;
   onJumpHighlight?: (h: ReaderHighlight) => void;
@@ -287,6 +330,7 @@ export function ExcerptsSheet({
   worldId,
   lineId,
   routeNodeIds,
+  cachedNovel,
   targetType,
   bookId,
   onJumpHighlight,
@@ -303,6 +347,11 @@ export function ExcerptsSheet({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [cardFor, setCardFor] = useState<CardContent | null>(null);
+  const novelCacheRef = useRef<Map<string, Promise<NovelBook | null>>>(new Map());
+
+  useEffect(() => {
+    novelCacheRef.current.clear();
+  }, [worldId, lineId]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -327,6 +376,8 @@ export function ExcerptsSheet({
           ? await filterExcerptsForWorldRoute(game.repo, rawRows, worldId, {
               lineId,
               routeNodeIds,
+              cachedNovel,
+              novelCache: novelCacheRef.current,
             })
           : rawRows;
       const map: Record<string, string> = {};
@@ -343,7 +394,7 @@ export function ExcerptsSheet({
     } finally {
       setLoading(false);
     }
-  }, [bookId, game.repo, lineId, routeNodeIds, scope, targetType, worldId]);
+  }, [bookId, cachedNovel, game.repo, lineId, routeNodeIds, scope, targetType, worldId]);
 
   useEffect(() => {
     void load();
@@ -370,6 +421,8 @@ export function ExcerptsSheet({
       worldId,
       lineId,
       routeNodeIds,
+      cachedNovel,
+      novelCache: novelCacheRef.current,
       hasJumpCallback: Boolean(onJumpHighlight),
     });
     if (plan.kind === "missing") {
@@ -390,15 +443,18 @@ export function ExcerptsSheet({
   };
 
   const saveNote = async (id: string) => {
-    await updateReaderHighlight(game.repo, id, { note: noteDraft.trim() });
+    const nextNote = noteDraft.trim();
+    await updateReaderHighlight(game.repo, id, { note: nextNote });
+    const nowIso = new Date().toISOString();
+    setItems((prev) => prev.map((item) => (item.id === id ? { ...item, note: nextNote, updatedAt: nowIso } : item)));
     setEditingId(null);
     toast("已保存批注");
-    await load();
   };
 
   const changeColor = async (id: string, color: HighlightColor) => {
     await updateReaderHighlight(game.repo, id, { color });
-    await load();
+    const nowIso = new Date().toISOString();
+    setItems((prev) => prev.map((item) => (item.id === id ? { ...item, color, updatedAt: nowIso } : item)));
   };
 
   const removeOne = async (h: ReaderHighlight) => {
@@ -406,8 +462,8 @@ export function ExcerptsSheet({
       return;
     }
     await removeReaderHighlight(game.repo, h.id);
+    setItems((prev) => prev.filter((item) => item.id !== h.id));
     toast("已删除摘录");
-    await load();
   };
 
   const exportMarkdown = async () => {

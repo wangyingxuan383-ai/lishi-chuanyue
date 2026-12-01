@@ -86,6 +86,7 @@ export interface CompanionCitation {
 export interface CompanionUsage {
   promptTokens?: number | null;
   completionTokens?: number | null;
+  cachedTokens?: number | null;
   firstTokenMs?: number | null;
   totalMs?: number | null;
   estimated?: boolean;
@@ -197,6 +198,7 @@ export interface CompanionRunSnapshot {
 }
 
 export interface CompanionStreamUpdate {
+  runId?: string;
   status: CompanionMessageStatus;
   phase?: "thinking" | "searching" | "writing" | "done";
   text: string;
@@ -578,7 +580,12 @@ function runsFor(platform: Platform): Map<string, FallbackRun> {
   return map;
 }
 
-function personaSnapshot(p: CompanionPersona): Record<string, unknown> {
+function personaSnapshot(p: CompanionPersona & { boundLineId?: string | null }): Record<string, unknown> {
+  const boundLineId =
+    p.boundLineId ??
+    (typeof p.metadata?.boundLineId === "string" && p.metadata.boundLineId.trim()
+      ? p.metadata.boundLineId.trim()
+      : null);
   return {
     name: p.name,
     avatar: p.avatar,
@@ -588,7 +595,167 @@ function personaSnapshot(p: CompanionPersona): Record<string, unknown> {
     styleNotes: p.styleNotes,
     memoryScope: p.memoryScope,
     pureRoleplay: p.pureRoleplay,
+    sourceWorldId: p.sourceWorldId ?? null,
+    ...(boundLineId ? { boundLineId } : {}),
   };
+}
+
+export function extractPersonaBoundLineId(
+  persona?: (Pick<CompanionPersona, "id" | "sourceWorldId" | "metadata"> & { boundLineId?: string | null }) | null,
+  worldId?: string | null,
+): string | null {
+  if (!persona) return null;
+  if (worldId && persona.sourceWorldId && persona.sourceWorldId !== worldId) return null;
+  if (typeof persona.boundLineId === "string" && persona.boundLineId.trim()) {
+    return persona.boundLineId.trim();
+  }
+  const metaLine = persona.metadata?.boundLineId;
+  if (typeof metaLine === "string" && metaLine.trim()) {
+    return metaLine.trim();
+  }
+  if (persona.id.startsWith("npc:")) {
+    const parts = persona.id.split(":");
+    if (parts.length >= 4 && parts[2] && (!worldId || parts[1] === worldId)) {
+      return parts[2];
+    }
+  }
+  return null;
+}
+
+export function compareCompanionSessions(
+  a: Pick<CompanionSession, "id" | "pinned" | "updatedAt">,
+  b: Pick<CompanionSession, "id" | "pinned" | "updatedAt">,
+): number {
+  if (a.pinned !== b.pinned) return Number(b.pinned) - Number(a.pinned);
+  const ta = Date.parse(a.updatedAt);
+  const tb = Date.parse(b.updatedAt);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? 1 : -1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+function isValidHttpEndpointUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string" || !raw.trim() || raw.length > 8192) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      Boolean(parsed.hostname) &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeCompanionNetwork(
+  raw: unknown,
+  gear?: "chat" | "research",
+): Record<string, unknown> | undefined {
+  if (gear === "chat") return { mode: "off", mcps: [] };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const mode =
+    typeof src.mode === "string" && ["off", "auto", "native", "configured"].includes(src.mode)
+      ? src.mode
+      : "auto";
+  const out: Record<string, unknown> = { mode };
+
+  if (src.search && typeof src.search === "object" && !Array.isArray(src.search)) {
+    const s = src.search as Record<string, unknown>;
+    const cleanSearch: Record<string, unknown> = {};
+    if (typeof s.provider === "string" && s.provider.length <= 8192) cleanSearch.provider = s.provider;
+    if (typeof s.slot === "string" && s.slot.length <= 8192) cleanSearch.slot = s.slot;
+    if (isValidHttpEndpointUrl(s.url)) cleanSearch.url = s.url.trim();
+    if (Object.keys(cleanSearch).length > 0) out.search = cleanSearch;
+  }
+
+  if (src.native && typeof src.native === "object" && !Array.isArray(src.native)) {
+    const n = src.native as Record<string, unknown>;
+    const cleanNative: Record<string, unknown> = {};
+    if (n.binding === "task" || n.binding === "profile") cleanNative.binding = n.binding;
+    if (typeof n.protocol === "string" && n.protocol.length <= 8192) cleanNative.protocol = n.protocol;
+    if (typeof n.enabled === "boolean") cleanNative.enabled = n.enabled;
+    if (isValidHttpEndpointUrl(n.url)) cleanNative.url = n.url.trim();
+    if (typeof n.model === "string" && n.model.length <= 8192) cleanNative.model = n.model;
+    if (typeof n.slot === "string" && n.slot.length <= 8192) cleanNative.slot = n.slot;
+    if (Object.keys(cleanNative).length > 0) out.native = cleanNative;
+  }
+
+  const seenIds = new Set<string>();
+  const cleanMcps: Record<string, unknown>[] = [];
+  if (Array.isArray(src.mcps)) {
+    for (const item of src.mcps) {
+      if (cleanMcps.length >= 32) break;
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const m = item as Record<string, unknown>;
+      const id = typeof m.id === "string" ? m.id.trim() : "";
+      if (!id || id.length > 128 || seenIds.has(id)) continue;
+      if (m.enabled === false) continue;
+      if (!isValidHttpEndpointUrl(m.url)) continue;
+      seenIds.add(id);
+      const entry: Record<string, unknown> = {
+        id,
+        url: m.url.trim(),
+        enabled: true,
+      };
+      if (typeof m.name === "string" && m.name.length <= 8192) entry.name = m.name;
+      if (typeof m.slot === "string" && m.slot.length <= 8192) entry.slot = m.slot;
+      if (typeof m.allowResources === "boolean") entry.allowResources = m.allowResources;
+      if (typeof m.authorizationVersion === "number" && Number.isInteger(m.authorizationVersion) && m.authorizationVersion >= 0) {
+        entry.authorizationVersion = m.authorizationVersion;
+      }
+      if (typeof m.authorizationIdentity === "string" && m.authorizationIdentity.length <= 8192) {
+        entry.authorizationIdentity = m.authorizationIdentity;
+      }
+      if (Array.isArray(m.allowedTools)) {
+        const allowed = m.allowedTools
+          .filter((t): t is string => typeof t === "string" && t.length > 0 && t.length <= 256 && t !== "*")
+          .slice(0, 500);
+        entry.allowedTools = allowed;
+        if (Array.isArray(m.readOnlyTools)) {
+          const allowedSet = new Set(allowed);
+          entry.readOnlyTools = m.readOnlyTools
+            .filter((t): t is string => typeof t === "string" && allowedSet.has(t))
+            .slice(0, 500);
+        }
+      }
+      cleanMcps.push(entry);
+    }
+  }
+  out.mcps = cleanMcps;
+  if (mode === "configured" && cleanMcps.length === 0 && !out.search) {
+    out.mode = "off";
+  }
+  return out;
+}
+
+function fallbackDeletedPersonaName(fallbackTitle?: string): string {
+  const t = (fallbackTitle ?? "").trim();
+  const m = /^与(.+)的对话$/.exec(t);
+  if (m?.[1]?.trim()) return m[1].trim();
+  if (t && t !== "新对话" && t !== "Agent 助手") return t.slice(0, 32);
+  return "历史角色";
+}
+
+async function resolveWorldHeadForSession(
+  repo: Repo,
+  worldId: string,
+  preferredLineId?: string | null,
+) {
+  const world = await repo.getWorld(worldId).catch(() => null);
+  if (!world || world.archived) return null;
+  const cleanLineId = preferredLineId?.trim() || "";
+  if (cleanLineId) {
+    const line = await repo.getLine(cleanLineId).catch(() => null);
+    if (line && line.worldId === world.id && !line.deletedAt) {
+      return { world, lineId: line.id, headId: line.nodeId };
+    }
+  }
+  const cur = await tree.cursor(repo, world.id).catch(() => null);
+  if (!cur) return null;
+  return { world, lineId: cur.line.id, headId: cur.head.id };
 }
 
 async function tableExists(repo: Repo, name: string): Promise<boolean> {
@@ -653,26 +820,34 @@ export class CompanionClient {
     throw new Error("找不到这张人格卡。");
   }
 
-  private async resolvePersona(rawId: string, snapshot?: unknown): Promise<CompanionPersona> {
+  private async resolvePersona(
+    rawId: string,
+    snapshot?: unknown,
+    fallbackTitle?: string,
+  ): Promise<CompanionPersona & { boundLineId?: string | null }> {
     const id = normalizePersonaId(rawId);
     try {
       return await this.getPersona(id);
     } catch {
       if (snapshot && typeof snapshot === "object") {
         const s = snapshot as Record<string, unknown>;
-        if (typeof s.name === "string") {
+        if (typeof s.name === "string" && s.name.trim()) {
+          const boundLineId =
+            typeof s.boundLineId === "string" && s.boundLineId.trim() ? s.boundLineId.trim() : undefined;
           return {
             id,
-            name: s.name,
-            avatar: typeof s.avatar === "string" ? s.avatar : "伴",
+            name: s.name.trim(),
+            avatar: typeof s.avatar === "string" && s.avatar.trim() ? s.avatar : [...s.name.trim()][0] || "伴",
             tagline: typeof s.tagline === "string" ? s.tagline : "",
-            roleKind: (s.roleKind as PersonaRoleKind) ?? "assistant",
+            roleKind: (s.roleKind as PersonaRoleKind) ?? (id.startsWith("npc:") ? "npc" : "assistant"),
             systemPrompt: typeof s.systemPrompt === "string" ? s.systemPrompt : "请自然友好地与用户对话。",
             greeting: "",
             starters: [],
             styleNotes: typeof s.styleNotes === "string" ? s.styleNotes : "",
             memoryScope: (s.memoryScope as PersonaMemoryScope) ?? "persona",
             pureRoleplay: !!s.pureRoleplay,
+            sourceWorldId: typeof s.sourceWorldId === "string" ? s.sourceWorldId : null,
+            ...(boundLineId ? { boundLineId, metadata: { boundLineId } } : {}),
             sortOrder: 999,
             builtin: false,
             customized: false,
@@ -680,6 +855,32 @@ export class CompanionClient {
             updatedAt: "2026-01-01T00:00:00Z",
           };
         }
+      }
+      if (!isBuiltinPersonaId(id)) {
+        const histName = fallbackDeletedPersonaName(fallbackTitle);
+        const npcParts = id.startsWith("npc:") ? id.split(":") : [];
+        const inferredWorldId = npcParts.length >= 3 ? npcParts[1] || null : null;
+        const inferredLineId = npcParts.length >= 4 ? npcParts[2] || undefined : undefined;
+        return {
+          id,
+          name: histName,
+          avatar: [...histName][0] || "伴",
+          tagline: "",
+          roleKind: id.startsWith("npc:") ? "npc" : "assistant",
+          systemPrompt: "请延续上文对话的语气与设定自然交流。",
+          greeting: "",
+          starters: [],
+          styleNotes: "",
+          memoryScope: "persona",
+          pureRoleplay: id.startsWith("npc:"),
+          sourceWorldId: inferredWorldId,
+          ...(inferredLineId ? { boundLineId: inferredLineId, metadata: { boundLineId: inferredLineId } } : {}),
+          sortOrder: 999,
+          builtin: false,
+          customized: false,
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        };
       }
       return getBuiltinPersona(DEFAULT_PERSONA_ID)!;
     }
@@ -757,8 +958,24 @@ export class CompanionClient {
     const id = normalizePersonaId(rawId);
     if (this.rpc) return this.callNative({ op: "persona_delete", id });
     await ensureCompanionTables(this.repo);
-    const [existing] = await this.repo.platform.sql.query("SELECT 1 AS ok FROM companion_personas WHERE id=?", [id]);
-    const statements: SqlStatement[] = [{ sql: "DELETE FROM companion_personas WHERE id=?", params: [id] }];
+    const [existing] = await this.repo.platform.sql.query("SELECT * FROM companion_personas WHERE id=?", [id]);
+    const statements: SqlStatement[] = [];
+    if (existing && !isBuiltinPersonaId(id)) {
+      const snap = personaSnapshot(rowToPersona(existing));
+      const sessRows = await this.repo.platform.sql.query(
+        "SELECT id, metadata_json FROM companion_sessions WHERE persona_id=?",
+        [id],
+      );
+      for (const r of sessRows) {
+        const meta = safeJson<Record<string, unknown>>(r.metadata_json, {});
+        meta.personaSnapshot = snap;
+        statements.push({
+          sql: "UPDATE companion_sessions SET metadata_json=? WHERE id=?",
+          params: [JSON.stringify(meta), String(r.id)],
+        });
+      }
+    }
+    statements.push({ sql: "DELETE FROM companion_personas WHERE id=?", params: [id] });
     if (!isBuiltinPersonaId(id)) {
       statements.push({ sql: "DELETE FROM companion_memories WHERE scope='persona' AND persona_id=?", params: [id] });
     }
@@ -979,27 +1196,48 @@ export class CompanionClient {
 
     const q = (opts.query ?? "").trim().toLowerCase();
     if (q) {
+      const personas = await this.listPersonas().catch(() => BUILTIN_PERSONAS);
+      const personaNameById = new Map(personas.map((p) => [normalizePersonaId(p.id), p.name.toLowerCase()]));
+      const hasPiTasks = await tableExists(this.repo, "pi_tasks");
       const matched: CompanionSession[] = [];
       for (const s of items) {
-        if (s.title.toLowerCase().includes(q)) {
+        const snapObj =
+          s.metadata?.personaSnapshot && typeof s.metadata.personaSnapshot === "object"
+            ? (s.metadata.personaSnapshot as Record<string, unknown>)
+            : null;
+        const roleName =
+          personaNameById.get(normalizePersonaId(s.personaId)) ??
+          (typeof snapObj?.name === "string" ? snapObj.name.toLowerCase() : "");
+        if (
+          s.title.toLowerCase().includes(q) ||
+          (roleName && roleName.includes(q)) ||
+          s.summaryText.toLowerCase().includes(q)
+        ) {
           matched.push(s);
           continue;
         }
-        const hits = await this.repo.platform.sql.query(
-          "SELECT 1 AS ok FROM companion_messages WHERE session_id=? AND instr(lower(content), ?)>0 LIMIT 1",
-          [s.id, q],
+        const msgRows = await this.repo.platform.sql.query(
+          "SELECT content FROM companion_messages WHERE session_id=?",
+          [s.id],
         );
-        if (hits.length) matched.push(s);
+        if (msgRows.some((r) => String(r.content ?? "").toLowerCase().includes(q))) {
+          matched.push(s);
+          continue;
+        }
+        if (hasPiTasks && s.piSessionId) {
+          const tRows = await this.repo.platform.sql.query(
+            "SELECT text FROM pi_tasks WHERE session_id=?",
+            [s.piSessionId],
+          );
+          if (tRows.some((r) => String(r.text ?? "").toLowerCase().includes(q))) {
+            matched.push(s);
+          }
+        }
       }
       items = matched;
     }
 
-    items.sort(
-      (a, b) =>
-        Number(b.pinned) - Number(a.pinned)
-        || b.updatedAt.localeCompare(a.updatedAt)
-        || a.id.localeCompare(b.id),
-    );
+    items.sort(compareCompanionSessions);
     const offset = Math.max(0, opts.offset ?? 0);
     const limit = Math.max(1, Math.min(100, opts.limit ?? 40));
     const page = items.slice(offset, offset + limit);
@@ -1105,7 +1343,11 @@ export class CompanionClient {
     );
     const activeRunId = activeRun?.snapshot.runId ?? null;
 
-    const persona = await this.resolvePersona(session.personaId, session.metadata.personaSnapshot);
+    const persona = await this.resolvePersona(
+      session.personaId,
+      session.metadata.personaSnapshot,
+      session.title,
+    );
     const msgRows = await this.repo.platform.sql.query(
       "SELECT * FROM companion_messages WHERE session_id=? ORDER BY seq ASC, id ASC",
       [session.id],
@@ -1263,6 +1505,13 @@ export class CompanionClient {
     const personaId = normalizePersonaId(input.personaId?.trim() || DEFAULT_PERSONA_ID);
     const persona = await this.resolvePersona(personaId);
     const activeGear: CompanionGear = input.activeGear ?? "chat";
+    const boundWorldId = input.boundWorldId ?? null;
+    const boundLineId =
+      input.boundLineId !== undefined
+        ? input.boundLineId
+        : boundWorldId
+          ? extractPersonaBoundLineId(persona, boundWorldId)
+          : null;
     const title = (input.title?.trim() || `与${persona.name}的对话`).slice(0, 120);
     const now = nowIso();
     const metadata = { ...(input.metadata ?? {}), personaSnapshot: personaSnapshot(persona) };
@@ -1278,8 +1527,8 @@ export class CompanionClient {
           title,
           personaId,
           activeGear,
-          input.boundWorldId ?? null,
-          input.boundLineId ?? null,
+          boundWorldId,
+          boundLineId,
           input.boundBookId ?? null,
           input.bookScope ? JSON.stringify(input.bookScope) : null,
           input.piSessionId ?? null,
@@ -1333,7 +1582,7 @@ export class CompanionClient {
     const cur = (await this.getSessionDetail(realId)).session;
     const nextPersonaId = patch.personaId?.trim() ? normalizePersonaId(patch.personaId.trim()) : cur.personaId;
     const nextMeta = { ...cur.metadata, ...(patch.metadata ?? {}) };
-    if (patch.personaId && nextPersonaId !== cur.personaId) {
+    if (patch.personaId) {
       nextMeta.personaSnapshot = personaSnapshot(await this.resolvePersona(nextPersonaId));
     }
     const nextTitle = patch.title !== undefined ? patch.title.trim().slice(0, 120) : cur.title;
@@ -1346,7 +1595,9 @@ export class CompanionClient {
           "SELECT * FROM companion_messages WHERE session_id=? ORDER BY seq ASC, id ASC",
           [realId],
         );
-        nextActiveLeafId = resolveSubtreeLeaf(msgRows.map(rowToMessage), patch.activeLeafId) ?? patch.activeLeafId;
+        const resolved = resolveSubtreeLeaf(msgRows.map(rowToMessage), patch.activeLeafId);
+        if (!resolved) throw new Error("目标消息不属于当前会话。");
+        nextActiveLeafId = resolved;
       } else {
         nextActiveLeafId = null;
       }
@@ -1541,12 +1792,13 @@ export class CompanionClient {
     if (!llm) throw new Error("请先在设置中配置 AI 服务与模型。");
     if (this.rpc) {
       const prefs = await getAgentPreferences(this.game).catch(() => null);
+      const network = sanitizeCompanionNetwork(prefs?.network, input.gear);
       return this.callNative({
         op: "send",
         ...input,
         model: llm,
         ...(this.game.fallbackLlm ? { fallbackModel: this.game.fallbackLlm } : {}),
-        ...(prefs?.network ? { network: prefs.network } : {}),
+        ...(network ? { network } : {}),
       });
     }
     return this.sendFallback(input);
@@ -1598,7 +1850,12 @@ export class CompanionClient {
     if (this.rpc) return this.callNative({ op: "stop", ...target });
     const map = runsFor(this.game.platform);
     const entry = target.runId
-      ? map.get(target.runId)
+      ? (() => {
+          const r = map.get(target.runId);
+          return r && !r.snapshot.done && (!target.sessionId || r.snapshot.sessionId === target.sessionId)
+            ? r
+            : undefined;
+        })()
       : [...map.values()].find((r) => r.snapshot.sessionId === target.sessionId && !r.snapshot.done);
     if (!entry) return { status: "settled", accepted: false };
     entry.cancel();
@@ -1682,6 +1939,9 @@ export class CompanionClient {
       } else {
         userParent = detail.session.activeLeafId;
       }
+      if (userParent && !all.some((m) => m.id === userParent)) {
+        throw new Error("父消息不属于当前会话。");
+      }
       userMessage = (await this.appendMessage(realSessionId, {
         parentId: userParent,
         role: "user",
@@ -1755,14 +2015,20 @@ export class CompanionClient {
           : null;
 
         if (detail.session.boundWorldId) {
-          const world = await this.repo.getWorld(detail.session.boundWorldId);
-          if (world) {
-            const cur = await tree.cursor(this.repo, world.id);
-            const st = await this.repo.getState(cur.head.id);
+          const preferredLineId =
+            detail.session.boundLineId ??
+            extractPersonaBoundLineId(detail.persona, detail.session.boundWorldId);
+          const resolvedWorld = await resolveWorldHeadForSession(
+            this.repo,
+            detail.session.boundWorldId,
+            preferredLineId,
+          );
+          if (resolvedWorld) {
+            const st = await this.repo.getState(resolvedWorld.headId);
             const place = st.places.find((p) => p.id === st.placeId)?.name ?? "";
             const goals = st.goals.filter((g) => g.status === "进行中").map((g) => g.name).slice(0, 4);
             worldBrief = [
-              `故事：《${world.title}》｜主角：${st.protagonist.name}`,
+              `故事：《${resolvedWorld.world.title}》｜主角：${st.protagonist.name}`,
               st.protagonist.identity ? `当前身份：${st.protagonist.identity.slice(0, 120)}` : "",
               `时间地点：${st.time.start || "未定"}${place ? ` · ${place}` : ""}`,
               goals.length ? `进行中目标：${goals.join("；")}` : "",
@@ -1773,6 +2039,14 @@ export class CompanionClient {
                 through: activeScope?.mode === "chapters" ? activeScope.to : null,
               };
             }
+          } else if (detail.session.boundBookId) {
+            // If the bound world was deleted/archived and `boundBookId` came from that world,
+            // only keep `effectiveBinding` if the standalone book still exists in `source_books`:
+            const [bookRow] = await this.repo.platform.sql.query(
+              "SELECT 1 AS ok FROM source_books WHERE id=? LIMIT 1",
+              [detail.session.boundBookId],
+            );
+            if (!bookRow) effectiveBinding = null;
           }
         }
 
@@ -1912,6 +2186,7 @@ export class CompanionClient {
         snap.usage = {
           promptTokens: res.usage?.promptTokens ?? null,
           completionTokens: res.usage?.completionTokens ?? null,
+          ...(res.usage?.cachedTokens != null ? { cachedTokens: res.usage.cachedTokens } : {}),
           firstTokenMs: res.firstTokenMs ? Math.round(res.firstTokenMs) : null,
           totalMs: Math.round(res.totalMs),
           estimated: !res.usage?.promptTokens,
@@ -1958,8 +2233,8 @@ export class CompanionClient {
           },
           { sql: "UPDATE companion_sessions SET updated_at=? WHERE id=?", params: [now, realSessionId] },
           {
-            sql: `INSERT INTO usage(id,world_id,node_id,purpose,profile_id,model,prompt_tokens,completion_tokens,estimated,first_token_ms,total_ms,outcome,at)
-                  VALUES(?,?,NULL,?,NULL,?,?,?,?,?,?,?,?)`,
+            sql: `INSERT INTO usage(id,world_id,node_id,purpose,profile_id,model,prompt_tokens,completion_tokens,cached_tokens,estimated,first_token_ms,total_ms,outcome,at)
+                  VALUES(?,?,NULL,?,NULL,?,?,?,?,?,?,?,?,?)`,
             params: [
               `companion:${runId}`,
               detail.session.boundWorldId,
@@ -1967,6 +2242,7 @@ export class CompanionClient {
               llm.model,
               snap.usage?.promptTokens ?? 1,
               snap.usage?.completionTokens ?? 0,
+              Math.max(0, Math.min(snap.usage?.promptTokens ?? 1, Math.round(snap.usage?.cachedTokens ?? 0))),
               snap.usage?.estimated ? 1 : 0,
               snap.usage?.firstTokenMs ?? null,
               snap.usage?.totalMs ?? 0,
@@ -2263,6 +2539,17 @@ export function sendCompanionMessage(
       done: false,
     };
     if (detached) return lastSnap;
+    onUpdate?.({
+      runId: started.runId,
+      status: started.assistantMessage.status,
+      phase: "thinking",
+      text: started.assistantMessage.content,
+      thinking: started.assistantMessage.thinking,
+      steps: started.assistantMessage.steps,
+      citations: started.assistantMessage.citations,
+      usage: started.assistantMessage.usage,
+      errorText: started.assistantMessage.errorText,
+    });
     let seq = 0;
     while (!detached) {
       const snap = await Promise.race([
@@ -2279,6 +2566,7 @@ export function sendCompanionMessage(
       lastSnap = snap;
       seq = Math.max(seq, snap.seq);
       onUpdate?.({
+        runId: snap.runId,
         status: snap.status,
         phase: snap.phase,
         text: snap.content,
@@ -2304,8 +2592,6 @@ export function sendCompanionMessage(
       stopped = true;
       if (activeRunId) {
         void stopCompanionRun(game, { runId: activeRunId, sessionId: input.sessionId }).catch(() => {});
-      } else {
-        void stopCompanionRun(game, { sessionId: input.sessionId }).catch(() => {});
       }
     },
     detach: () => {
@@ -2344,11 +2630,11 @@ export async function personaFromStoryPerson(
   lineId?: string,
 ): Promise<CompanionPersona & { boundLineId?: string | null }> {
   const world = await game.repo.getWorld(worldId);
-  if (!world) throw new Error("没有找到这局故事。");
+  if (!world || world.archived) throw new Error("没有找到这局故事。");
   const resolvedLineId = lineId?.trim() || world.currentLineId || "main";
   const requestedLine = await game.repo.getLine(resolvedLineId).catch(() => null);
   const headId =
-    requestedLine && requestedLine.worldId === worldId
+    requestedLine && requestedLine.worldId === worldId && !requestedLine.deletedAt
       ? requestedLine.nodeId
       : (await tree.cursor(game.repo, worldId)).head.id;
   const state = await game.repo.getState(headId);
@@ -2445,12 +2731,11 @@ export async function personaFromStoryPerson(
     }
   }
 
-  const saved = await client.savePersona({
-    id: scopedId,
+  const generatedDefaults = {
     name: person.name,
     avatar: person.name.trim().slice(0, 1) || "人",
     tagline: `《${world.title}》· ${person.role || "故事人物"}（对${heroName}${person.attitude}）`.slice(0, 120),
-    roleKind: "npc",
+    roleKind: "npc" as PersonaRoleKind,
     systemPrompt,
     greeting: `（${person.name}抬眼望向${heroName}）有什么话，不妨直说。`,
     starters: [
@@ -2459,14 +2744,92 @@ export async function personaFromStoryPerson(
       `有件事想私下问问你的意思。`,
     ],
     styleNotes: `贴合「${person.name}」（${person.role || "人物"}）的身份口吻与对${heroName}「${person.attitude}」的态度。`,
-    memoryScope: "persona",
+    memoryScope: "persona" as PersonaMemoryScope,
     pureRoleplay: true,
+    sortOrder: 60,
+  };
+
+  if (existingScoped) {
+    const existingMeta = existingScoped.metadata ?? {};
+    const prevAuto =
+      existingMeta.autoDefaults &&
+      typeof existingMeta.autoDefaults === "object" &&
+      !Array.isArray(existingMeta.autoDefaults)
+        ? (existingMeta.autoDefaults as Record<string, unknown>)
+        : null;
+    const customizedFields = new Set<string>(
+      Array.isArray(existingMeta.customizedFields)
+        ? existingMeta.customizedFields.filter((x): x is string => typeof x === "string")
+        : [],
+    );
+    const lockLegacyWithoutAuto = !prevAuto;
+    const pickField = <K extends keyof typeof generatedDefaults>(key: K): (typeof generatedDefaults)[K] => {
+      const curVal = existingScoped[key as keyof CompanionPersona] as (typeof generatedDefaults)[K];
+      const isCustom =
+        lockLegacyWithoutAuto ||
+        customizedFields.has(key) ||
+        JSON.stringify(curVal) !== JSON.stringify(prevAuto[key]);
+      if (isCustom) {
+        customizedFields.add(key);
+        return curVal;
+      }
+      return generatedDefaults[key];
+    };
+    const nextName = pickField("name");
+    const nextAvatar = pickField("avatar");
+    const nextTagline = pickField("tagline");
+    const nextRoleKind = pickField("roleKind");
+    const nextSystemPrompt = pickField("systemPrompt");
+    const nextGreeting = pickField("greeting");
+    const nextStarters = pickField("starters");
+    const nextStyleNotes = pickField("styleNotes");
+    const nextMemoryScope = pickField("memoryScope");
+    const nextPureRoleplay = pickField("pureRoleplay");
+    const nextSortOrder = pickField("sortOrder");
+
+    const saved = await client.savePersona({
+      id: scopedId,
+      name: nextName,
+      avatar: nextAvatar,
+      tagline: nextTagline,
+      roleKind: nextRoleKind,
+      systemPrompt: nextSystemPrompt,
+      greeting: nextGreeting,
+      starters: nextStarters,
+      styleNotes: nextStyleNotes,
+      memoryScope: nextMemoryScope,
+      pureRoleplay: nextPureRoleplay,
+      sourceWorldId: existingScoped.sourceWorldId || worldId,
+      sourcePersonId: existingScoped.sourcePersonId || person.id,
+      sourceHeadId: headId,
+      boundLineId: resolvedLineId,
+      sortOrder: nextSortOrder,
+      metadata: {
+        ...existingMeta,
+        worldTitle: world.title,
+        heroName,
+        boundLineId: resolvedLineId,
+        autoDefaults: generatedDefaults,
+        customizedFields: [...customizedFields],
+      },
+    });
+    return { ...saved, boundLineId: resolvedLineId };
+  }
+
+  const saved = await client.savePersona({
+    id: scopedId,
+    ...generatedDefaults,
     sourceWorldId: worldId,
     sourcePersonId: person.id,
     sourceHeadId: headId,
     boundLineId: resolvedLineId,
-    sortOrder: 60,
-    metadata: { worldTitle: world.title, heroName, boundLineId: resolvedLineId },
+    metadata: {
+      worldTitle: world.title,
+      heroName,
+      boundLineId: resolvedLineId,
+      autoDefaults: generatedDefaults,
+      customizedFields: [],
+    },
   });
   return { ...saved, boundLineId: resolvedLineId };
 }
@@ -2526,16 +2889,9 @@ export async function resolveSessionDraftSource(
   const worldId = session?.boundWorldId ?? fallbackWorldId ?? null;
   let worldSource: SourceBinding | null = null;
   if (worldId) {
-    const world = await game.repo.getWorld(worldId).catch(() => null);
-    if (world) {
-      const preferredLine = session?.boundLineId
-        ? await game.repo.getLine(session.boundLineId).catch(() => null)
-        : null;
-      const headId =
-        preferredLine && preferredLine.worldId === world.id
-          ? preferredLine.nodeId
-          : (await tree.cursor(game.repo, world.id).catch(() => null))?.head.id ?? null;
-      const state = headId ? await game.repo.getState(headId).catch(() => null) : null;
+    const resolved = await resolveWorldHeadForSession(game.repo, worldId, session?.boundLineId);
+    if (resolved) {
+      const state = await game.repo.getState(resolved.headId).catch(() => null);
       if (state?.source?.bookId) {
         worldSource = state.source;
       }
@@ -2675,7 +3031,9 @@ export function draftSetupFromCompanionText(
  */
 export async function saveCompanionMessageAsNote(
   game: Game,
-  session: Pick<CompanionSession, "id" | "title" | "boundWorldId" | "boundBookId" | "bookScope">,
+  session: Pick<CompanionSession, "id" | "title" | "boundWorldId" | "boundBookId" | "bookScope"> & {
+    boundLineId?: string | null;
+  },
   message: Pick<CompanionMessage, "id" | "content" | "citations">,
   options: { title?: string; kind?: NoteKind } = {},
 ): Promise<CanonNote> {
@@ -2692,10 +3050,10 @@ export async function saveCompanionMessageAsNote(
   const kind: NoteKind = options.kind ?? "question";
 
   if (session.boundWorldId) {
-    const world = await game.repo.getWorld(session.boundWorldId);
-    if (world) {
-      const cursor = await tree.cursor(game.repo, world.id);
-      const state = await game.repo.getState(cursor.head.id);
+    const resolved = await resolveWorldHeadForSession(game.repo, session.boundWorldId, session.boundLineId);
+    if (resolved) {
+      const { world, headId } = resolved;
+      const state = await game.repo.getState(headId);
       if (state.source?.bookId) {
         const bookId = state.source.bookId;
         const [meta] = await game.repo.platform.sql.query(
@@ -2739,7 +3097,7 @@ export async function saveCompanionMessageAsNote(
             ...(kind === "question" ? { question: title } : { subject: title }),
             from: 0,
             to: lastTurn,
-            toNode: cursor.head.id,
+            toNode: headId,
           },
           title,
         ),
@@ -2975,8 +3333,20 @@ export async function escalateCompanionToAgent(
 
   const companion = new CompanionClient(game);
   const detail = await companion.getSessionDetail(input.sessionId);
+  if (typeof input.parentId === "string" && input.parentId.trim()) {
+    const pid = input.parentId.trim();
+    if (!detail.messages.some((m) => m.id === pid)) {
+      const [ok] = await game.repo.platform.sql.query(
+        "SELECT 1 AS ok FROM companion_messages WHERE id=? AND session_id=?",
+        [pid, detail.session.id],
+      );
+      if (!ok) throw new Error("父消息不属于当前会话。");
+    }
+  }
   const worldId = detail.session.boundWorldId;
   if (!worldId) throw new Error("请先挂载要操作的故事，再交给改档助手处理。");
+  const boundWorld = await game.repo.getWorld(worldId).catch(() => null);
+  if (!boundWorld || boundWorld.archived) throw new Error("关联的故事不存在或已移入回收站。");
 
   const [start, prefs, policy] = await Promise.all([
     game.repo.generationStart(worldId),

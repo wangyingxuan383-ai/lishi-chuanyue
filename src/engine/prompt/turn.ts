@@ -1,4 +1,8 @@
 // Prompts for opening, turns, the extraction fallback and the setup assistant.
+// NOTE (R44 G7): Online production turns assemble writing context via the native Rust
+// implementation (`crates/story-core/src/writing_context.rs::build`), using `writingContextTemplate`
+// below for static rules/era/spec wording. `buildTurnContext` in this file is NOT the online
+// production implementation — it is retained solely as a unit-test / headless fallback.
 // Changes are logged in ./CHANGES.md together with eval results.
 import { continuityBlock, type ContinuityView } from "../continuity";
 import type { ChatMessage } from "../llm/chat";
@@ -449,6 +453,12 @@ export function writingContextTemplate(input: TurnPromptInput) {
   return { ...parts, notes: notesText(input), action: actionText(input) };
 }
 
+/**
+ * Unit-test / headless fallback context assembly ONLY (R44 G7).
+ * Online production turns ALWAYS use native Rust `crates/story-core/src/writing_context.rs::build`
+ * (and quality evaluations must run via `scripts/eval/devHostPlatform.ts` so they test the real
+ * online assembly). Do not treat `buildTurnContext` as the authoritative online context builder.
+ */
 export function buildTurnContext(input: TurnPromptInput): TurnContext {
   if (input.state.era.clockStyle && (input.state.era.mode ?? "history") === (input.settings.mode ?? "history")) {
     input = { ...input, settings: { ...input.settings, clockStyle: input.state.era.clockStyle } };

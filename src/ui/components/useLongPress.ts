@@ -116,7 +116,18 @@ export function useLongPress(onLongPress: () => void, onTap?: () => void) {
       onTap?.();
     },
     onPointerCancel: cancel,
-    onPointerLeave: cancel,
+    onPointerLeave(e: React.PointerEvent) {
+      if (e.pointerType === "mouse") {
+        cancel();
+        return;
+      }
+      // On touch/pen, layout shifts (e.g. virtual keyboard or toolbar updates) can emit
+      // pointerleave even while the finger stays stationary; only cancel if finger moved >10px.
+      clearTimeout(timer.current);
+      if (start.current && Math.hypot(e.clientX - start.current.x, e.clientY - start.current.y) > 10) {
+        cancel();
+      }
+    },
     onContextMenu(e: React.MouseEvent) {
       e.preventDefault();
       const inner = (e.target as HTMLElement).closest("button, a, input, textarea, select");

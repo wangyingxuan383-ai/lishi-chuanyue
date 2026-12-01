@@ -11,6 +11,7 @@ import {
   getBook,
   hasBookExternalReferences,
   indexChunksTermsAsync,
+  invalidateBookPostingsCache,
   sectionStatements,
   slimBookJson,
   splitCleanParagraphs,
@@ -1378,6 +1379,7 @@ export async function applyBookResplit(
 
   try {
     await repo.platform.sql.batch(statements);
+    invalidateBookPostingsCache(bookId);
   } catch (err) {
     if (!(await bookExists(repo, bookId))) throw new Error("找不到该书籍");
     // Refresh table set in case `companion_sessions` etc. was created right before batch,

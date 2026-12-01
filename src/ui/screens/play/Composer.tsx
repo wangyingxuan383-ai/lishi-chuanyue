@@ -1,13 +1,33 @@
 // The input bar (R28 第二批, D160): one bar at the bottom of the play screen —
-// way of writing, the box, and one main button (继续 / 发送 / 停止). The
-// suggested choices moved into the story, under the latest passage, so the
-// bar never takes reading space at rest. Class names .dock / .inputbar /
-// .mode-btn / .send-btn stay for the UI checks.
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+// way of writing, the box, and one main button (继续 / 发送 / 停止).
+// R44 C2: Memoized so waiting/streaming updates never re-render the dock.
+// R44 D2: Shows compact "常用" quick phrase chips when focused.
+// R44 D3: Adds `“”` quote insertion shortcut in `.composer-tools`.
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { StoryNode, WorldState } from "../../../engine/types";
 import { Icon } from "../../components/Icon";
 import type { MODES } from "./constants";
+import { QuickPhrasesBar } from "./QuickPhrasesBar";
 import type { Gen } from "./types";
+
+/**
+ * R44 D3: Inserts Chinese quotes `“”` around the current selection (or at the caret)
+ * and places the caret inside `“|”` (after any wrapped selection).
+ */
+export function insertChineseQuotes(
+  value: string,
+  selectionStart: number | null | undefined,
+  selectionEnd: number | null | undefined,
+): { nextValue: string; nextCaret: number; switchToSay: boolean } {
+  const len = value.length;
+  const start = Math.max(0, Math.min(len, selectionStart ?? len));
+  const end = Math.max(start, Math.min(len, selectionEnd ?? start));
+  const selected = value.slice(start, end);
+  const nextValue = `${value.slice(0, start)}“${selected}”${value.slice(end)}`;
+  const nextCaret = start + 1 + selected.length;
+  const switchToSay = start === 0 && (!value.trim() || end === len);
+  return { nextValue, nextCaret, switchToSay };
+}
 
 export interface ComposerProps {
   dead: boolean; state: WorldState; watch?: boolean; auto: { step: number; total: number; runId?: string; activeNote?: string | null } | null;
@@ -15,6 +35,11 @@ export interface ComposerProps {
   turn: StoryNode | undefined; head: StoryNode; noteOpen: boolean; note: string;
   mode: typeof MODES[number]; modeIndex: number; modeList: typeof MODES; gen: Gen | null; roomy: boolean;
   inputBox: RefObject<HTMLTextAreaElement | null>;
+  quickPhrases?: string[];
+  onSelectQuickPhrase?: (phrase: string) => void;
+  onSaveQuickPhrase?: () => void;
+  onManageQuickPhrases?: () => void;
+  modePopover?: ReactNode;
   setInput: (text: string) => void; setModeIndex: (index: number) => void;
   setNote: (note: string) => void; setNoteOpen: (open: boolean) => void; setTyping: (typing: boolean) => void;
   onModes: () => void; onDesk: () => void; onPolish: () => void; onAutoplay: () => void;
@@ -23,7 +48,7 @@ export interface ComposerProps {
   onSend: () => void; onStopOrSend: () => void;
 }
 
-export function Composer(p: ComposerProps) {
+export const Composer = memo(function Composer(p: ComposerProps) {
   const { dead, state, watch, auto, input, typing, mouse, busy, agentBusy, noteOpen, note, mode, modeIndex, modeList, gen, roomy, inputBox } = p;
   const [autoDraft, setAutoDraft] = useState("");
   const [queuedNote, setQueuedNote] = useState("");
@@ -67,8 +92,25 @@ export function Composer(p: ComposerProps) {
   const label = { wait: "等待", stop: "停止", send: "发送", continue: "继续" }[kind];
   const icon = ({ wait: "hourglass", stop: "stop", send: "send", continue: "play" } as const)[kind];
   const showTools = !dead && (typing || typed);
-  const toolCount = showTools ? ((!watch ? 1 : 0) + 1 + (typed ? 1 : 0)) : 0;
+  const toolCount = showTools ? ((!watch ? 2 : 0) + 1 + (typed ? 1 : 0)) : 0;
   const fieldRef = useRef<HTMLDivElement>(null);
+  const pointerDownRef = useRef(false);
+  const blurReleaseCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    const onDown = () => { pointerDownRef.current = true; };
+    const onUp = () => { pointerDownRef.current = false; };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onUp, true);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onUp, true);
+      blurReleaseCleanupRef.current?.();
+      blurReleaseCleanupRef.current = null;
+    };
+  }, []);
 
   const syncTextareaHeight = useCallback(() => {
     const el = inputBox.current;
@@ -99,6 +141,31 @@ export function Composer(p: ComposerProps) {
     ro.observe(host);
     return () => ro.disconnect();
   }, [syncTextareaHeight]);
+
+  const handleInsertQuotes = () => {
+    if (busy || dead) return;
+    const el = inputBox.current;
+    const selStart = el?.selectionStart ?? input.length;
+    const selEnd = el?.selectionEnd ?? selStart;
+    const { nextValue, nextCaret, switchToSay } = insertChineseQuotes(input, selStart, selEnd);
+    p.setInput(nextValue);
+    if (!watch && modeIndex === 0 && switchToSay) {
+      p.setModeIndex(1);
+    }
+    requestAnimationFrame(() => {
+      const target = inputBox.current;
+      if (!target) return;
+      target.focus();
+      try {
+        target.setSelectionRange(nextCaret, nextCaret);
+      } catch {
+        /* ignore in synthetic DOM environments without selection range support */
+      }
+      target.style.height = "auto";
+      target.style.height = `${target.scrollHeight}px`;
+    });
+  };
+
   const submitAutoplayNote = async () => {
     const clean = autoDraft.trim();
     if (!clean || !p.onQueueAutoplayNote || queueing) return;
@@ -111,6 +178,7 @@ export function Composer(p: ComposerProps) {
   };
   return (
     <div className={`dock${typing ? " typing" : ""}`} data-tools={toolCount}>
+      {p.modePopover}
       {!dead && state.protagonist.statuses.some((x) => x.name === "垂危") && <p className="dying-note">你伤重垂危：再受重伤就会死去，先设法疗伤。</p>}
       {/* 旁观 and 连播: progress, or the way to start one. */}
       {!dead && (watch || auto) && (
@@ -156,6 +224,15 @@ export function Composer(p: ComposerProps) {
           )}
         </div>
       )}
+      {!dead && !watch && !auto && !busy && typing && p.quickPhrases && p.onSelectQuickPhrase && p.onSaveQuickPhrase && p.onManageQuickPhrases && (
+        <QuickPhrasesBar
+          phrases={p.quickPhrases}
+          currentInput={input}
+          onSelectPhrase={p.onSelectQuickPhrase}
+          onSaveCurrent={p.onSaveQuickPhrase}
+          onOpenManage={p.onManageQuickPhrases}
+        />
+      )}
       {noteOpen && !watch && mode.mode !== "direct" && (
         <div className="note-chip">
           <span className="note-chip-label">幕后</span>
@@ -171,8 +248,41 @@ export function Composer(p: ComposerProps) {
             rows={1}
             value={input}
             disabled={dead}
-            onFocus={() => p.setTyping(true)}
-            onBlur={() => p.setTyping(false)}
+            onFocus={() => {
+              blurReleaseCleanupRef.current?.();
+              blurReleaseCleanupRef.current = null;
+              p.setTyping(true);
+            }}
+            onBlur={() => {
+              blurReleaseCleanupRef.current?.();
+              blurReleaseCleanupRef.current = null;
+              // Defer collapsing .mode-chips while a pointer tap is in flight so buttons
+              // above the dock (.choice, .turn-tools) never shift out from under the finger
+              // between pointerdown and pointerup/click.
+              if (!pointerDownRef.current) {
+                p.setTyping(false);
+                return;
+              }
+              let settled = false;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                setTimeout(() => {
+                  if (document.activeElement !== inputBox.current) p.setTyping(false);
+                }, 0);
+              };
+              const fallback = setTimeout(finish, 240);
+              const cleanup = () => {
+                clearTimeout(fallback);
+                window.removeEventListener("pointerup", finish, true);
+                window.removeEventListener("pointercancel", finish, true);
+                if (blurReleaseCleanupRef.current === cleanup) blurReleaseCleanupRef.current = null;
+              };
+              blurReleaseCleanupRef.current = cleanup;
+              window.addEventListener("pointerup", finish, true);
+              window.addEventListener("pointercancel", finish, true);
+            }}
             placeholder={dead ? "" : roomy ? mode.placeholder : mode.short ?? mode.placeholder}
             onKeyDown={(e) => {
               // On a desktop keyboard Enter sends and Shift+Enter starts a new line.
@@ -189,6 +299,19 @@ export function Composer(p: ComposerProps) {
           {/* The writing tools sit cleanly below the text in normal flow so multi-line prompts are never covered. */}
           {showTools && (
             <span className="composer-tools">
+              {!watch && (
+                <button
+                  type="button"
+                  className="icon-btn quote-btn"
+                  aria-label="插入引号"
+                  title="插入引号"
+                  disabled={busy}
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={handleInsertQuotes}
+                >
+                  <span aria-hidden="true" className="quote-glyph">“”</span>
+                </button>
+              )}
               {!watch && <button className="icon-btn" aria-label="润色行动" title="润色行动" disabled={busy || !typed} onPointerDown={(e) => e.preventDefault()} onClick={p.onPolish}><Icon name="sparkle" size={19} /></button>}
               <button className="icon-btn" aria-label="展开输入" title="展开输入" disabled={busy} onPointerDown={(e) => e.preventDefault()} onClick={p.onDesk}><Icon name="expand" size={19} /></button>
               {typed && <button className="icon-btn" aria-label="清空输入" title="清空输入" disabled={busy} onPointerDown={(e) => e.preventDefault()} onClick={() => { p.setInput(""); if (inputBox.current) { inputBox.current.style.height = ""; inputBox.current.focus(); } }}><Icon name="close" size={19} /></button>}
@@ -203,4 +326,4 @@ export function Composer(p: ComposerProps) {
       </div>
     </div>
   );
-}
+});

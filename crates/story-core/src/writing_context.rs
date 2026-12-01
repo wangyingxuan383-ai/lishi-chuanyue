@@ -25,6 +25,100 @@ fn tail(s: &str, cap: usize) -> String {
     chars.drain(..i);
     chars.into_iter().collect()
 }
+fn clip_note_block(n: &Value, title_str: &str, max_block_chars: usize, is_lookup: bool) -> Option<String> {
+    let prefix = format!("\n· {title_str}\n");
+    let wrapper_chars = size(&prefix) + 1;
+    if max_block_chars <= wrapper_chars {
+        return None;
+    }
+    let body_budget = max_block_chars - wrapper_chars;
+    let lines: Vec<&str> = text(&n["content"])
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let story = n["source"] == "story" || text(&n["kind"]) == "story";
+    let kind = text(&n["kind"]);
+    let is_story_plot = story && matches!(kind, "plot" | "timeline" | "story" | "");
+    let mut rank: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut seen = BTreeSet::new();
+    let has_notice = lines[0].starts_with("【部分札记】");
+    if has_notice {
+        seen.insert(0);
+        rank.push(0);
+    }
+    if story && matches!(kind, "plot" | "story" | "") && !is_lookup {
+        for idx in (lines.len().saturating_sub(2)..lines.len()).rev() {
+            if seen.insert(idx) {
+                rank.push(idx);
+            }
+        }
+    }
+    if let Some(arr) = n["priorityOrder"].as_array() {
+        for idx in arr.iter().filter_map(Value::as_u64).map(|v| v as usize) {
+            if idx < lines.len() && seen.insert(idx) {
+                rank.push(idx);
+            }
+        }
+    }
+    if story {
+        for idx in (0..lines.len()).rev() {
+            if seen.insert(idx) {
+                rank.push(idx);
+            }
+        }
+    } else {
+        for idx in 0..lines.len() {
+            if seen.insert(idx) {
+                rank.push(idx);
+            }
+        }
+    }
+    let mut chosen: Vec<(usize, String)> = Vec::new();
+    let mut used = 0usize;
+    let mut has_content_line = false;
+    for idx in rank {
+        let is_notice = has_notice && idx == 0;
+        let sep = if chosen.is_empty() { 0 } else { 1 };
+        let line = lines[idx];
+        let line_chars = size(line);
+        if used + sep + line_chars <= body_budget {
+            chosen.push((idx, line.to_owned()));
+            used += sep + line_chars;
+            if !is_notice {
+                has_content_line = true;
+            }
+        } else if !has_content_line {
+            let avail = body_budget.saturating_sub(used + sep);
+            if avail > 0 {
+                let sliced = if is_story_plot {
+                    tail(line, avail)
+                } else {
+                    head(line, avail)
+                };
+                if !sliced.is_empty() {
+                    chosen.push((idx, sliced));
+                    break;
+                }
+            }
+        } else if used + 1 >= body_budget {
+            break;
+        }
+    }
+    if chosen.is_empty() {
+        return None;
+    }
+    chosen.sort_by_key(|(idx, _)| *idx);
+    let body = chosen
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!("{prefix}{body}\n"))
+}
 fn head(s: &str, cap: usize) -> String {
     let mut n = 0;
     s.chars()
@@ -34,9 +128,15 @@ fn head(s: &str, cap: usize) -> String {
         })
         .collect()
 }
+fn card_kind(v: &Value) -> &str {
+    v["kind"].as_str().or_else(|| v["category"].as_str()).unwrap_or("")
+}
+fn card_name(v: &Value) -> &str {
+    v["name"].as_str().or_else(|| v["title"].as_str()).unwrap_or("").trim()
+}
 fn names(v: &Value) -> Vec<&str> {
     let mut out = Vec::new();
-    let name = text(&v["name"]);
+    let name = v["name"].as_str().or_else(|| v["title"].as_str()).unwrap_or("");
     if !name.is_empty() {
         out.push(name);
     }
@@ -52,6 +152,108 @@ fn mentioned(v: &Value, recent: &str) -> bool {
 }
 fn last_mention_pos(v: &Value, recent: &str) -> Option<usize> {
     names(v).iter().filter_map(|name| recent.rfind(name)).max()
+}
+
+/// Excerpt relevant sentences from an oversized card body up to `max_body` UTF-16 units (R44 G5).
+/// Keeps the opening sentence (when concise) plus sentences matching `recent` terms in original order.
+fn excerpt_card_body(body: &str, recent: &str, max_body: usize) -> Option<(String, usize)> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || max_body < 40 {
+        return None;
+    }
+    let query_terms: HashSet<String> = crate::recall::pairs_of(recent)
+        .into_iter()
+        .filter(|p| !crate::recall::meaningless(p))
+        .collect();
+    let total_hits = crate::recall::pairs_of(trimmed)
+        .into_iter()
+        .filter(|p| query_terms.contains(p))
+        .count();
+    let sents = crate::recall::sentences(trimmed);
+    if sents.len() <= 1 {
+        return Some((crate::recall::excerpt(trimmed, recent, max_body), total_hits));
+    }
+    let mut scored: Vec<(usize, usize)> = sents
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let h = crate::recall::pairs_of(s)
+                .into_iter()
+                .filter(|p| query_terms.contains(p))
+                .count();
+            (h, idx)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut picked_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut budget_left = max_body;
+    if size(&sents[0]) + 2 <= max_body / 2 {
+        picked_indices.insert(0);
+        budget_left = budget_left.saturating_sub(size(&sents[0]) + 1);
+    }
+    for (hits, idx) in &scored {
+        if *hits == 0 {
+            break;
+        }
+        if picked_indices.contains(idx) {
+            continue;
+        }
+        let cost = size(&sents[*idx]) + 1;
+        if cost <= budget_left {
+            picked_indices.insert(*idx);
+            budget_left = budget_left.saturating_sub(cost);
+        } else if picked_indices.is_empty()
+            || (picked_indices.len() == 1 && picked_indices.contains(&0) && budget_left >= 48)
+        {
+            let sliced = crate::recall::excerpt(&sents[*idx], recent, budget_left);
+            let mut out = String::new();
+            if picked_indices.contains(&0) {
+                out.push_str(&sents[0]);
+                if *idx > 1 {
+                    out.push('…');
+                }
+            }
+            out.push_str(&sliced);
+            return Some((head(&out, max_body), total_hits));
+        }
+    }
+    if picked_indices.is_empty()
+        || (picked_indices.len() == 1 && picked_indices.contains(&0) && total_hits == 0)
+    {
+        for (idx, s) in sents.iter().enumerate() {
+            if picked_indices.contains(&idx) {
+                continue;
+            }
+            if size(s) + 2 <= budget_left {
+                picked_indices.insert(idx);
+                budget_left = budget_left.saturating_sub(size(s) + 1);
+            } else {
+                break;
+            }
+        }
+    }
+    if picked_indices.is_empty() {
+        return Some((crate::recall::excerpt(trimmed, recent, max_body), total_hits));
+    }
+    let mut out = String::new();
+    let mut prev_idx: Option<usize> = None;
+    for idx in &picked_indices {
+        if let Some(p) = prev_idx {
+            if *idx > p + 1 {
+                out.push('…');
+            }
+        } else if *idx > 0 {
+            out.push('…');
+        }
+        out.push_str(&sents[*idx]);
+        prev_idx = Some(*idx);
+    }
+    if picked_indices.iter().next_back().copied().unwrap_or(0) + 1 < sents.len()
+        && !out.ends_with('…')
+    {
+        out.push('…');
+    }
+    Some((head(&out, max_body), total_hits))
 }
 
 pub(crate) fn normalize_depth(raw: Option<&str>) -> &'static str {
@@ -453,6 +655,55 @@ pub fn build(input: &Value) -> Result<Value> {
         text(&template["era"]).to_owned(),
         "沿用当前世界资料",
     );
+    let pinned_cap = (cap / 5).min(1800);
+    let mut pinned_body = String::new();
+    let mut pinned_card_names: Vec<String> = Vec::new();
+    let mut included_card_indices: HashSet<usize> = HashSet::new();
+    let mut truncated_card_indices: HashSet<usize> = HashSet::new();
+    let mut truncated_card_names: Vec<String> = Vec::new();
+    for (idx, c) in list(&state["cards"])
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| card_kind(c) != "时代" && c["pinned"] == true)
+    {
+        let cname = card_name(c);
+        let ctext = text(&c["content"]).trim();
+        if cname.is_empty() || ctext.is_empty() {
+            continue;
+        }
+        let header = if pinned_body.is_empty() {
+            "\n【常驻世界规则与设定】（始终生效）"
+        } else {
+            ""
+        };
+        let prefix = format!("\n【{}】{cname}：", card_kind(c));
+        let entry = format!("{prefix}{ctext}");
+        let avail = pinned_cap.saturating_sub(size(&pinned_body) + size(header));
+        if size(&entry) <= avail {
+            pinned_body += header;
+            pinned_body += &entry;
+            included_card_indices.insert(idx);
+            pinned_card_names.push(cname.to_owned());
+        } else if avail > size(&prefix) + 60 {
+            let clipped = head(ctext, avail - size(&prefix) - 1);
+            pinned_body += header;
+            pinned_body += &format!("{prefix}{clipped}…");
+            included_card_indices.insert(idx);
+            truncated_card_indices.insert(idx);
+            truncated_card_names.push(cname.to_owned());
+            pinned_card_names.push(cname.to_owned());
+            break;
+        }
+    }
+    if !pinned_body.is_empty() {
+        pinned_body.push('\n');
+        add(
+            "pinnedCards",
+            "常驻设定卡",
+            pinned_body,
+            "玩家设为常驻的世界规则，固定在系统前缀以利缓存复用",
+        );
+    }
     add(
         "spec",
         "输出格式",
@@ -525,7 +776,12 @@ pub fn build(input: &Value) -> Result<Value> {
     };
     add("action", "玩家行动", action, "本次行动与幕后要求");
     let mut reference = input["reference"].clone();
-    let source = state.get("source").filter(|b| b.is_object());
+    let source_val = reference
+        .get("binding")
+        .filter(|b| b.is_object())
+        .or_else(|| state.get("source").filter(|b| b.is_object()))
+        .cloned();
+    let source = source_val.as_ref();
     let pos_title = reference["positionTitle"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -538,22 +794,8 @@ pub fn build(input: &Value) -> Result<Value> {
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or("");
-    let through_title = reference["throughTitle"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("");
     let instructions = source
         .map(|b| {
-            let through_label = if b["through"].is_null() {
-                "全书".to_owned()
-            } else {
-                let n = b["through"].as_u64().unwrap_or(0) + 1;
-                if through_title.is_empty() {
-                    format!("截至第{n}节")
-                } else {
-                    format!("截至第{n}节（{through_title}）")
-                }
-            };
             let pos_n = b["position"].as_u64().unwrap_or(0) + 1;
             let pos_label = if pos_title.is_empty() {
                 format!("第{pos_n}节")
@@ -561,7 +803,7 @@ pub fn build(input: &Value) -> Result<Value> {
                 format!("第{pos_n}节（{pos_title}）")
             };
             format!(
-                "\n【参考书籍】以下是外部资料，不是本局已发生的事实。本局实际剧情和玩家明确分支保留，AI自行写错不等于玩家改写；按相应时点理解身份与关系。摘要不能替代原文。\n参考范围：{through_label}；原著切入/近期参考锚点：{pos_label}（同人或长局实际进度以【当前】与上文为准）；未查到原文依据的原著专有细节不要硬编，用留白或主角尚不知晓自然带过，绝不在小说正文里解释“资料不足”或提及“原著节点”。\n玩家的原著用法：{}\n{}",
+                "\n【参考书籍】以下是外部资料，不是本局已发生的事实。本局实际剧情和玩家明确分支保留，AI自行写错不等于玩家改写；按相应时点理解身份与关系。摘要不能替代原文。\n参考范围：全书；原著切入/近期参考锚点：{pos_label}（同人或长局实际进度以【当前】与上文为准）；未查到原文依据的原著专有细节不要硬编，用留白或主角尚不知晓自然带过，绝不在小说正文里解释“资料不足”或提及“原著节点”。\n玩家的原著用法：{}\n{}",
                 text(&b["instructions"]),
                 if b["fanfic"] != true {
                     "只作背景参考，不强加原著剧情。"
@@ -591,8 +833,8 @@ pub fn build(input: &Value) -> Result<Value> {
         .map(|n| n as usize)
         .unwrap_or_else(|| match depth {
             "fast" => 128,
-            "standard" => crate::tools::catalog().iter().filter(|t| ["read_canon_notes","read_history"].contains(&t.name) || (state["source"].is_object() && ["list_sections","search_original","read_original"].contains(&t.name))).map(|t|t.function().to_string().encode_utf16().count()).sum::<usize>() + 128,
-            _ => crate::tools::catalog().iter().filter(|t| t.read_only && (state["source"].is_object() || !["list_sections","search_original","read_original","read_canon_facts","locate_original_event","prepare_reference_check"].contains(&t.name))).map(|t|t.function().to_string().encode_utf16().count()).sum::<usize>() + crate::skills::catalog_text().encode_utf16().count() + 128,
+            "standard" => crate::tools::catalog().iter().filter(|t| ["read_canon_notes","read_history"].contains(&t.name) || (source.is_some() && ["list_sections","search_original","read_original"].contains(&t.name))).map(|t|t.function().to_string().encode_utf16().count()).sum::<usize>() + 128,
+            _ => crate::tools::catalog().iter().filter(|t| t.read_only && (source.is_some() || !["list_sections","search_original","read_original","read_canon_facts","locate_original_event","prepare_reference_check"].contains(&t.name))).map(|t|t.function().to_string().encode_utf16().count()).sum::<usize>() + crate::skills::catalog_text().encode_utf16().count() + 128,
         });
     // Canon notes (D162, R31-P3): plot/timeline notes stay in the fixed system
     // prefix for prompt-cache stability, while per-turn matched person/setting/question
@@ -605,11 +847,12 @@ pub fn build(input: &Value) -> Result<Value> {
     let mut book_notes_only = String::new();
     let mut used_note_titles: Vec<String> = Vec::new();
     let mut has_book_notes = false;
+    let is_lookup_kind = matches!(text(&input["kind"]), "ask" | "correction");
     let is_dynamic_note = |n: &Value| matches!(text(&n["kind"]), "person" | "setting" | "question");
     let mut append_notes = |out: &mut String, items: Vec<&Value>, budget: usize, opened: &mut HashSet<bool>| {
         let total = items.len();
         for (idx, n) in items.into_iter().enumerate() {
-            let story = n["source"] == "story";
+            let story = n["source"] == "story" || text(&n["kind"]) == "story";
             let header = if opened.contains(&story) {
                 ""
             } else if story {
@@ -639,24 +882,61 @@ pub fn build(input: &Value) -> Result<Value> {
                     avail
                 };
                 if share > size(header) + 260 {
-                    let clipped = format!("{}\n", head(&block, share - size(header) - 1));
-                    *out += header;
-                    *out += &clipped;
-                    opened.insert(story);
-                    used_note_titles.push(title_str.to_owned());
-                    if !story {
-                        has_book_notes = true;
-                        book_notes_only += &clipped;
+                    if let Some(clipped) = clip_note_block(n, title_str, share - size(header), is_lookup_kind) {
+                        *out += header;
+                        *out += &clipped;
+                        opened.insert(story);
+                        used_note_titles.push(title_str.to_owned());
+                        if !story {
+                            has_book_notes = true;
+                            book_notes_only += &clipped;
+                        }
                     }
                 }
             }
         }
     };
-    let all_notes = list(&input["canonNotes"]);
+    let route_ids_opt: Option<HashSet<String>> = if input["historyOffset"].as_u64().unwrap_or(0) == 0 && !history.is_empty() {
+        Some(
+            history
+                .iter()
+                .filter_map(|n| n["id"].as_str().map(str::to_owned))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let normalized_notes: Vec<Value> = list(&input["canonNotes"])
+        .iter()
+        .map(|n| {
+            let is_story = n["source"] == "story" || text(&n["kind"]) == "story";
+            if is_story && n["progress"]["outlines"].is_array() {
+                let carried = n.get("originWorldId").is_some_and(|v| !v.is_null());
+                let (merged_content, outlines, prio) = crate::runtime_sources::merge_story_trailing_outlines(
+                    text(&n["content"]),
+                    &n["scope"],
+                    &n["progress"],
+                    n["outlines"].as_array().map(Vec::as_slice),
+                    n["priorityOrder"].as_array().map(Vec::as_slice),
+                    carried,
+                    route_ids_opt.as_ref(),
+                );
+                let mut cloned = n.clone();
+                cloned["content"] = merged_content.into();
+                cloned["outlines"] = Value::Array(outlines);
+                if let Some(po) = prio {
+                    cloned["priorityOrder"] = json!(po);
+                }
+                cloned
+            } else {
+                n.clone()
+            }
+        })
+        .collect();
     let (dyn_list, static_list): (Vec<&Value>, Vec<&Value>) =
-        all_notes.iter().partition(|n| is_dynamic_note(n));
+        normalized_notes.iter().partition(|n| is_dynamic_note(n));
     let (story_static, book_static): (Vec<&Value>, Vec<&Value>) =
-        static_list.into_iter().partition(|n| n["source"] == "story");
+        static_list.into_iter().partition(|n| n["source"] == "story" || text(&n["kind"]) == "story");
     let dyn_reserve = if dyn_list.is_empty() { 0 } else { (notes_room / 3).min(2000) };
     let static_budget = notes_room.saturating_sub(dyn_reserve);
     let mut static_opened = HashSet::new();
@@ -685,8 +965,18 @@ pub fn build(input: &Value) -> Result<Value> {
     let mut evidence = String::new();
     let mut fitted = vec![];
     for p in list(&reference["passages"]) {
+        let is_future_passage = !is_lookup_kind
+            && reference["ignorePosition"] != true
+            && source
+                .and_then(|b| b["position"].as_u64())
+                .is_some_and(|pos| p["section"].as_u64().is_some_and(|sec| sec > pos + 3));
+        let future_tag = if is_future_passage {
+            "（原著后文：此时尚未发生）"
+        } else {
+            ""
+        };
         let label = format!(
-            "\n[原著·{}·片段{}·{}]\n",
+            "\n[原著·{}·片段{}·{}{future_tag}]\n",
             text(&p["title"]),
             p["chunk"].as_u64().unwrap_or(0) + 1,
             if p["kind"] == "analysis" {
@@ -731,7 +1021,6 @@ pub fn build(input: &Value) -> Result<Value> {
         evidence += &format!("{label}{content}\n");
         fitted.push(item);
     }
-    let is_lookup_kind = matches!(text(&input["kind"]), "ask" | "correction");
     if source.is_some() && evidence.is_empty() {
         evidence = if depth == "deep" {
             if is_lookup_kind {
@@ -771,39 +1060,75 @@ pub fn build(input: &Value) -> Result<Value> {
     let older_room = if story_turns > 3 { crate::recall::RECALL_BUDGET.saturating_sub(size(&continuity)).min(room / 4) } else { 0 };
     room = room.saturating_sub(older_room);
     let mut cards = String::new();
+    let mut matched_card_names: Vec<String> = Vec::new();
+    let mut places_used: Vec<String> = Vec::new();
     // The protagonist's own abilities (“某某的本事”, upkeep-6) come first, named or not.
     let me = text(&state["protagonist"]["name"]).trim().to_owned();
-    let ability = |c: &&Value| { let n = text(&c["name"]).trim(); n == format!("{}的本事", if me.is_empty() { "主角" } else { me.as_str() }) || n == "主角的本事" };
-    let mut ordered: Vec<&Value> = list(&state["cards"]).iter().filter(|c| c["kind"] != "时代" && ability(c)).collect();
-    let mut related_cards: Vec<(&Value, usize)> = list(&state["cards"])
+    let ability = |c: &Value| { let n = card_name(c); n == format!("{}的本事", if me.is_empty() { "主角" } else { me.as_str() }) || n == "主角的本事" };
+    let mut ordered: Vec<(usize, &Value)> = list(&state["cards"])
         .iter()
-        .filter(|c| c["kind"] != "时代" && !ability(c))
-        .filter_map(|c| last_mention_pos(c, &recent).map(|pos| (c, pos)))
+        .enumerate()
+        .filter(|(_, c)| card_kind(c) != "时代" && c["pinned"] != true && ability(c))
         .collect();
-    related_cards.sort_by(|a, b| b.1.cmp(&a.1));
-    ordered.extend(related_cards.into_iter().map(|(c, _)| c));
-    for c in ordered {
-        let line = format!(
-            "\n【{}】{}：{}",
-            text(&c["kind"]),
-            text(&c["name"]),
-            text(&c["content"])
-        );
-        if size(&cards) + size(&line) <= 1500 && size(&line) <= room / 3 {
+    let mut related_cards: Vec<(usize, &Value, usize)> = list(&state["cards"])
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| card_kind(c) != "时代" && c["pinned"] != true && !ability(c))
+        .filter_map(|(idx, c)| last_mention_pos(c, &recent).map(|pos| (idx, c, pos)))
+        .collect();
+    related_cards.sort_by(|a, b| b.2.cmp(&a.2));
+    ordered.extend(related_cards.into_iter().map(|(idx, c, _)| (idx, c)));
+    for (idx, c) in ordered {
+        let cname = card_name(c);
+        let cbody = text(&c["content"]);
+        let prefix = format!("\n【{}】{cname}：", card_kind(c));
+        let line = format!("{prefix}{cbody}");
+        let cards_remain = 1500usize.saturating_sub(size(&cards));
+        let per_card_cap = (room / 3).min(850).min(cards_remain);
+        if size(&line) <= per_card_cap {
             cards += &line;
+            if !cname.is_empty() && !cbody.trim().is_empty() {
+                included_card_indices.insert(idx);
+            }
+            if !cname.is_empty() {
+                matched_card_names.push(cname.to_owned());
+            }
+        } else if per_card_cap > size(&prefix) + 60 {
+            let max_body = per_card_cap.min(560).saturating_sub(size(&prefix));
+            if let Some((excerpted, body_hits)) = excerpt_card_body(cbody, &recent, max_body) {
+                if cards_remain >= 700 || body_hits > 0 {
+                    cards += &format!("{prefix}{excerpted}");
+                    if !cname.is_empty() && !cbody.trim().is_empty() {
+                        included_card_indices.insert(idx);
+                        if excerpted.trim() != cbody.trim() {
+                            truncated_card_indices.insert(idx);
+                            if !truncated_card_names.iter().any(|s| s == cname) {
+                                truncated_card_names.push(cname.to_owned());
+                            }
+                        }
+                    }
+                    if !cname.is_empty() {
+                        matched_card_names.push(cname.to_owned());
+                    }
+                }
+            }
         }
     }
     for p in list(&state["places"])
         .iter()
         .filter(|p| p["id"] == state["placeId"] || mentioned(p, &recent))
     {
+        let pname = text(&p["name"]).trim();
         let line = format!(
             "\n【地点】{}：{}",
-            text(&p["name"]),
+            pname,
             text(&p["description"])
         );
         if size(&cards) + size(&line) <= 1500 && size(&line) <= room / 3 {
             cards += &line;
+            if !pname.is_empty() {
+                places_used.push(pname.to_owned());
+            }
         }
     }
     let mut facts = String::new();
@@ -862,32 +1187,54 @@ pub fn build(input: &Value) -> Result<Value> {
     layers.push(json!({"key":"cards","label":"相关设定与已更正事实","chars":size(&cards),"content":cards,"note":"相关资料优先，其他资料可通过只读工具读取"}));
     let chapters = list(&input["chapters"]);
     let recap_budget = 900.min(room / 5);
+    let mut older_chapter_title: Option<String> = None;
     let older = if recap_budget >= 180 && chapters.len() > 3 {
         let explicit_query = format!("{}\n{}", text(&input["text"]), text(&input["directorNote"]));
-        let chapter_query = if explicit_query.trim().is_empty() {
-            history
-                .iter()
-                .rev()
-                .find(|node| node["kind"] != "edit")
-                .map(|node| {
-                    format!(
-                        "{}\n{}",
-                        head(text(&node["actionText"]), 120),
-                        tail(text(&node["narrative"]), 360)
-                    )
-                })
-                .unwrap_or_default()
+        let scene_tail = history
+            .iter()
+            .rev()
+            .find(|node| node["kind"] != "edit")
+            .map(|node| {
+                format!(
+                    "{}\n{}",
+                    head(text(&node["actionText"]), 120),
+                    tail(text(&node["narrative"]), 360)
+                )
+            })
+            .unwrap_or_default();
+        let older_budget = (recap_budget * 2 / 5).max(recap_budget / 3);
+        let candidate = if explicit_query.trim().is_empty() {
+            crate::recall::related_chapter(
+                &chapters[..chapters.len() - 3],
+                &scene_tail,
+                older_budget - 8,
+            )
         } else {
-            head(&explicit_query, 480)
+            let trimmed_explicit = head(&explicit_query, 480);
+            crate::recall::related_chapter(
+                &chapters[..chapters.len() - 3],
+                &trimmed_explicit,
+                older_budget - 8,
+            )
+            .or_else(|| {
+                let combined_query = head(&format!("{explicit_query}\n{scene_tail}"), 540);
+                crate::recall::related_chapter(
+                    &chapters[..chapters.len() - 3],
+                    &combined_query,
+                    older_budget - 8,
+                )
+            })
         };
-        let older_budget = recap_budget / 3;
-        crate::recall::related_chapter(
-            &chapters[..chapters.len() - 3],
-            &chapter_query,
-            older_budget - 8,
-        )
-        .map(|line| head(&format!("\n较早相关章节：{line}"), older_budget))
-        .unwrap_or_default()
+        candidate
+            .map(|line| {
+                if let Some((t, _)) = line.split_once('：') {
+                    if !t.trim().is_empty() {
+                        older_chapter_title = Some(t.trim().to_owned());
+                    }
+                }
+                head(&format!("\n较早相关章节：{line}"), older_budget)
+            })
+            .unwrap_or_default()
     } else {
         String::new()
     };
@@ -919,6 +1266,7 @@ pub fn build(input: &Value) -> Result<Value> {
     }
     let mut pairs = vec![];
     let mut kept = BTreeSet::new();
+    let mut untruncated_kept = 0usize;
     if fit_count > 0 {
         let fit_start = total_story - fit_count;
         let start = if fit_start == 0 {
@@ -934,6 +1282,7 @@ pub fn build(input: &Value) -> Result<Value> {
                 stepped_start
             }
         };
+        untruncated_kept = total_story - start;
         for n in &story_nodes[start..] {
             let action = if n["kind"] == "opening" {
                 "（开场）"
@@ -962,19 +1311,33 @@ pub fn build(input: &Value) -> Result<Value> {
             kept.insert(n["id"].clone().to_string());
         }
     }
-    let recap_raw = chapters
+    let dropped_turns = (offset + total_story).saturating_sub(untruncated_kept);
+    let recap_entries: Vec<&Value> = chapters
         .iter()
         .rev()
         .filter(|c| !kept.contains(&c["firstNodeId"].clone().to_string()))
         .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let mut chapters_used: Vec<String> = recap_entries
+        .iter()
+        .map(|c| text(&c["title"]).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(ref ot) = older_chapter_title {
+        if !chapters_used.contains(ot) {
+            chapters_used.push(ot.clone());
+        }
+    }
+    let recap_raw = recap_entries
+        .iter()
         .map(|c| {
             // A passage in it was edited after it was summarized (D183).
             let note = if c["stale"] == true { "（正文改过，梗概待更新）" } else { "" };
             format!("{}：{}{note}", text(&c["title"]), text(&c["gist"]))
         })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
         .collect::<Vec<_>>()
         .join("\n");
     let recap_stable = head(&recap_raw, recap_budget.saturating_sub(size(&older)));
@@ -998,7 +1361,8 @@ pub fn build(input: &Value) -> Result<Value> {
     let mut messages = vec![];
     // Keep only turn-invariant layers in system; per-turn older chapter recall
     // and dynamic entity/question notes go into the trailing user turn (R31-P3).
-    let system = ["rules", "premise", "era", "canonNotes", "recap", "spec"]
+    // Pinned world-rule cards (`pinnedCards`) sit alongside `era` in the stable system prefix (R44 G5).
+    let system = ["rules", "premise", "era", "pinnedCards", "canonNotes", "recap", "spec"]
         .iter()
         .filter_map(|key| {
             if *key == "recap" {
@@ -1012,7 +1376,7 @@ pub fn build(input: &Value) -> Result<Value> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let compact_system = ["rules", "premise", "era", "canonNotes", "spec"].iter()
+    let compact_system = ["rules", "premise", "era", "pinnedCards", "canonNotes", "spec"].iter()
         .filter_map(|key| layers.iter().find(|layer| layer["key"] == *key).map(|layer| text(&layer["content"])))
         .collect::<Vec<_>>().join("\n");
     messages.push(json!({"role":"system","content":system,"compactContent":compact_system}));
@@ -1024,7 +1388,7 @@ pub fn build(input: &Value) -> Result<Value> {
     // relevant, the original, then the player's action last (D169).
     const ORDER: [&str; 12] = ["state", "essentials", "world", "canonNotesDynamic", "cards", "recall", "referenceRules", "reference", "directive", "modes", "notes", "action"];
     let rank = |l: &&Value| ORDER.iter().position(|k| *k == text(&l["key"])).unwrap_or(ORDER.len());
-    let mut ordered: Vec<&Value> = layers.iter().filter(|l| !["rules", "premise", "era", "canonNotes", "recap", "spec", "tools"].contains(&text(&l["key"]))).collect();
+    let mut ordered: Vec<&Value> = layers.iter().filter(|l| !["rules", "premise", "era", "pinnedCards", "canonNotes", "recap", "spec", "tools"].contains(&text(&l["key"]))).collect();
     ordered.sort_by_key(rank);
     let user_layers = || ordered.iter().copied();
     let mut user_parts: Vec<&str> = user_layers().map(|l| text(&l["content"])).collect();
@@ -1047,8 +1411,52 @@ pub fn build(input: &Value) -> Result<Value> {
     let message_chars: usize = messages.iter().map(|m| size(text(&m["content"])) + 8).sum();
     let chars = message_chars + overhead;
     layers.push(json!({"key":"tools","label":"工具与技能目录及消息包装","chars":overhead,"content":"按当前只读工具说明与技能目录预留，正式请求会优先精简可选资料。","note":"计入输入估算，必要内容完整保留"}));
+    let mut cards_used = pinned_card_names.clone();
+    for n in &matched_card_names {
+        if !cards_used.contains(n) {
+            cards_used.push(n.clone());
+        }
+    }
+    let people_used: Vec<String> = list(&state["people"])
+        .iter()
+        .filter(|p| mentioned(p, &recent))
+        .map(|p| text(&p["name"]).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let pins_used: Vec<String> = essentials.iter().map(|s| (*s).to_owned()).collect();
+    let valid_non_era_indices: Vec<usize> = list(&state["cards"])
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            card_kind(c) != "时代" && !card_name(c).is_empty() && !text(&c["content"]).trim().is_empty()
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    let omitted_cards = valid_non_era_indices
+        .iter()
+        .filter(|idx| !included_card_indices.contains(idx))
+        .count();
+    let truncated_cards = valid_non_era_indices
+        .iter()
+        .filter(|idx| truncated_card_indices.contains(idx))
+        .count();
+    let context_report = json!({
+        "pinnedCards": pinned_card_names,
+        "matchedCards": matched_card_names,
+        "cardsUsed": cards_used,
+        "omittedCards": omitted_cards,
+        "truncatedCards": truncated_cards,
+        "truncatedCardNames": truncated_card_names,
+        "droppedTurns": dropped_turns,
+        "places": places_used,
+        "people": people_used,
+        "chapters": chapters_used,
+        "pins": pins_used,
+        "notesUsed": used_note_titles,
+        "passages": reference["passages"],
+    });
     Ok(
-        json!({"messages":messages,"layers":layers,"reference":reference,"notesUsed":used_note_titles,"chars":chars,"budgetChars":cap,"budgetExceeded":chars>cap,"contextVersion":"writing-context-3"}),
+        json!({"messages":messages,"layers":layers,"reference":reference,"notesUsed":used_note_titles,"pinnedCards":pinned_card_names,"cardsUsed":cards_used,"contextReport":context_report,"chars":chars,"budgetChars":cap,"budgetExceeded":chars>cap,"contextVersion":"writing-context-3"}),
     )
 }
 
@@ -1415,6 +1823,263 @@ mod tests {
         assert!(!fin_user.contains("【挑战】"), "{fin_user}");
         assert!(!fin_sys.contains("\"beat\":"), "{fin_sys}");
         assert!(!fin_sys.contains("\"challenge\":"), "{fin_sys}");
+    }
+
+    #[test]
+    fn h1_long_story_plot_note_preserves_latest_chapters_and_honors_priority_order() {
+        // 1. Construct a >= 6,000-char `source: "story", kind: "plot", title: "主线梗概"` note spanning chapters 1..=30
+        let cn_chap = |n: usize| rules::calendar::cn_number(n as i64);
+        let mut chap_lines = Vec::new();
+        for ch in 1..=30 {
+            let label = format!("第{}章", cn_chap(ch));
+            let detail = if ch == 30 {
+                format!("{label}：玄武门雪夜终局定鼎，主角与同伴收拢全部暗桩线索，准备踏入内城。{}", "细节铺陈".repeat(42))
+            } else {
+                format!("{label}：主角在第{ch}阶段奔走长安坊市，追查旧案来龙去脉与各方势力动向。{}", "往事记录".repeat(42))
+            };
+            chap_lines.push(detail);
+        }
+        let plot_6000 = chap_lines.join("\n\n");
+        assert!(size(&plot_6000) >= 6000, "expected >= 6000 chars, got {}", size(&plot_6000));
+
+        // Default 12,000 budget, both solo and alongside a book plot note (40% story_share)
+        for with_book_note in [false, true] {
+            let mut i = input();
+            i["budgetChars"] = 12000.into();
+            i["depth"] = "standard".into();
+            i["reference"]["passages"] = json!([]);
+            let mut notes = vec![json!({
+                "source": "story",
+                "kind": "plot",
+                "title": "主线梗概",
+                "content": plot_6000,
+            })];
+            if with_book_note {
+                notes.push(json!({
+                    "source": "book",
+                    "kind": "plot",
+                    "title": "原著第一卷梗概",
+                    "content": "【部分札记】当前有缺口\n第1节：初入宗门。\n第2节：外门试炼。\n第15节：秘境夺魁关键伏笔。\n第30节：远行历练。".to_owned() + &"补白".repeat(900),
+                    "priorityOrder": [3, 2, 1, 4],
+                }));
+            }
+            i["canonNotes"] = Value::Array(notes);
+            let built = build(&i).unwrap();
+            let sys = built["messages"][0]["content"].as_str().unwrap();
+            assert!(
+                sys.contains("第三十章") && sys.contains("玄武门雪夜终局定鼎"),
+                "with_book_note={with_book_note}: latest chapter 30 must survive clipping, got:\n{sys}"
+            );
+            assert!(
+                !sys.contains("第一章："),
+                "with_book_note={with_book_note}: earliest chapter 1 should yield under 12000 budget"
+            );
+            let pos29 = sys.find("第二十九章").expect("chapter 29 kept");
+            let pos30 = sys.find("第三十章").expect("chapter 30 kept");
+            assert!(
+                pos29 < pos30,
+                "kept lines must be re-sorted into ascending chronological order: {pos29} vs {pos30}"
+            );
+            if with_book_note {
+                assert!(sys.contains("【部分札记】当前有缺口"), "leading partial-note notice must stay at top priority");
+                assert!(sys.contains("第15节：秘境夺魁关键伏笔"), "priorityOrder must keep highest-priority book note line");
+            }
+            let notes_layer = built["layers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["key"] == "canonNotes")
+                .unwrap();
+            assert!(notes_layer["chars"].as_u64().unwrap() <= 12000 / 5);
+        }
+
+        // 2. Single oversized line on story plot note slices tail so latest event stays
+        let mut single_line = input();
+        single_line["budgetChars"] = 12000.into();
+        single_line["canonNotes"] = json!([{
+            "source": "story",
+            "kind": "plot",
+            "title": "主线梗概",
+            "content": format!("{}末尾最新转折：朱雀街夜战告捷。", "早年琐碎铺垫".repeat(1200)),
+        }]);
+        let single_built = build(&single_line).unwrap();
+        let single_sys = single_built["messages"][0]["content"].as_str().unwrap();
+        assert!(single_sys.contains("末尾最新转折：朱雀街夜战告捷。"), "{single_sys}");
+    }
+
+    #[test]
+    fn g5_pinned_cards_live_in_system_prefix_and_long_matched_cards_are_excerpted() {
+        let mut i = input();
+        i["history"] = json!([
+            {"id": "n1", "kind": "turn", "actionText": "夜探", "narrative": "你潜入青云门后山，正打算摸去藏经阁第三层查阅典籍。"}
+        ]);
+        let long_rules = format!(
+            "青云门乃东洲正道魁首，立派千年。{}凡外门弟子私闯藏经阁第三层者，立废修为逐出山门。{}",
+            "外门晨钟暮鼓，按月发放辟谷丹与下品灵石。".repeat(32),
+            "内门每三年举行一次七脉会武，优胜者可入祖师祠堂参悟。".repeat(22),
+        );
+        assert!(size(&long_rules) >= 1200, "expected >= 1200 chars, got {}", size(&long_rules));
+
+        i["state"]["cards"] = json!([
+            {
+                "id": "pin1",
+                "kind": "设定",
+                "name": "九重天修炼体系",
+                "keys": [],
+                "pinned": true,
+                "content": "修行共分引气、筑基、金丹、元婴四境；未达筑基不可御剑飞行。"
+            },
+            {
+                "id": "long1",
+                "kind": "设定",
+                "name": "青云门门规",
+                "keys": ["青云门"],
+                "content": long_rules
+            }
+        ]);
+
+        let built = build(&i).unwrap();
+        let sys = built["messages"][0]["content"].as_str().unwrap();
+        let user = built["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+
+        // (a) Pinned card not mentioned in recent prose appears in stable system prefix & contextReport
+        assert!(sys.contains("【常驻世界规则与设定】"), "{sys}");
+        assert!(sys.contains("九重天修炼体系：修行共分引气、筑基、金丹、元婴四境"), "{sys}");
+        assert!(!user.contains("九重天修炼体系"), "pinned card must not duplicate into trailing user message: {user}");
+        assert_eq!(built["pinnedCards"], json!(["九重天修炼体系"]));
+        assert_eq!(built["contextReport"]["pinnedCards"], json!(["九重天修炼体系"]));
+        assert!(
+            built["contextReport"]["cardsUsed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "九重天修炼体系"),
+            "{}",
+            built["contextReport"]
+        );
+
+        // (b) 1,200-char matched card is excerpted by relevant sentences instead of being dropped
+        let cards_layer = built["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["key"] == "cards")
+            .unwrap();
+        let cards_content = cards_layer["content"].as_str().unwrap();
+        assert!(cards_content.contains("青云门门规："), "1200-char card must not be dropped: {cards_content}");
+        assert!(
+            cards_content.contains("凡外门弟子私闯藏经阁第三层者，立废修为逐出山门"),
+            "relevant sentence from 1200-char card must be excerpted: {cards_content}"
+        );
+        assert!(
+            size(cards_content) < 700,
+            "excerpted card should stay compact (< 700 chars), got {}",
+            size(cards_content)
+        );
+        assert!(
+            built["contextReport"]["cardsUsed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "青云门门规"),
+            "{}",
+            built["contextReport"]
+        );
+    }
+
+    #[test]
+    fn g6_early_chapter_summary_foreshadowing_recalled_at_chapter_40() {
+        let mut i = input();
+        i["historyOffset"] = 450.into();
+        let mut chapters = Vec::new();
+        for ch in 1..=39 {
+            let (gist, summary) = if ch == 3 {
+                (
+                    "主角在城外破庙避雨过夜。".to_owned(),
+                    "大雨倾盆之夜，主角在破庙神龛后歇脚。半夜听见两名灰衣僧密谈，提及前朝遗宝青鸾铜镜就藏在水月庵枯井第三块青砖后面，须以竹叶青烈酒浇淋方能显出暗格机关。天明雨歇后主角独自进城。".to_owned(),
+                )
+            } else {
+                (
+                    format!("第{ch}章日常游历坊市与客栈交涉。"),
+                    format!("主角在第{ch}章处理商队账目，拜访各坊掌柜打听行情，未有异状。"),
+                )
+            };
+            chapters.push(json!({
+                "id": format!("ch{ch}"),
+                "firstNodeId": format!("n_{ch}_a"),
+                "lastNodeId": format!("n_{ch}_z"),
+                "title": format!("第{ch}回"),
+                "gist": gist,
+                "summary": summary,
+            }));
+        }
+        i["chapters"] = Value::Array(chapters);
+        i["history"] = json!([
+            {"id": "n_40_1", "kind": "turn", "actionText": "入庵", "narrative": "你踏入荒废多年的后院，目光落在那口长满青苔的古井边。"}
+        ]);
+        i["text"] = "走到水月庵枯井旁，摸索青砖寻找青鸾铜镜".into();
+
+        let built = build(&i).unwrap();
+        let recap = built["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["key"] == "recap")
+            .unwrap();
+        let recap_text = recap["content"].as_str().unwrap();
+        let user = built["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+
+        assert!(
+            recap_text.contains("较早相关章节：第3回：")
+                && recap_text.contains("青鸾铜镜")
+                && recap_text.contains("竹叶青烈酒"),
+            "Chapter 3 summary foreshadowing sentence must be recalled at Chapter 40, got:\n{recap_text}"
+        );
+        assert!(user.contains("竹叶青烈酒"), "recalled summary sentence must appear in trailing user prompt:\n{user}");
+        assert!(recap["chars"].as_u64().unwrap() <= 900, "must remain within recap budget share");
+    }
+
+    #[test]
+    fn g4_future_reference_passages_are_marked_only_on_non_lookup_turns() {
+        let mut i = input();
+        i["state"]["source"] = json!({"bookId": "b", "instructions": "按进度", "through": null, "position": 20});
+        i["reference"] = json!({
+            "bookId": "b",
+            "passages": [
+                {"section": 21, "chunk": 40, "title": "第二十二章", "kind": "original", "text": "当前章节附近的描写。", "start": 0},
+                {"section": 85, "chunk": 170, "title": "第八十六章", "kind": "original", "text": "后期突破元婴境的描写。", "start": 0}
+            ]
+        });
+        let ordinary = build(&i).unwrap();
+        let ref_layer = ordinary["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["key"] == "reference")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(ref_layer.contains("[原著·第二十二章·片段41·原文]"), "{ref_layer}");
+        assert!(
+            ref_layer.contains("[原著·第八十六章·片段171·原文（原著后文：此时尚未发生）]"),
+            "{ref_layer}"
+        );
+
+        // Lookup (`ask`) or `ignorePosition: true` does NOT add the future-spoiler warning
+        let mut ask_in = i.clone();
+        ask_in["kind"] = "ask".into();
+        let ask_built = build(&ask_in).unwrap();
+        let ask_ref = ask_built["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["key"] == "reference")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!ask_ref.contains("原著后文：此时尚未发生"), "{ask_ref}");
     }
 }
 

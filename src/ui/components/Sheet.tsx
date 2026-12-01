@@ -31,23 +31,38 @@ export function Sheet({ title, onClose, dirty = false, children }: { title?: str
     clearTimeout(timer.current);
     clearTimeout(settleTimer.current);
   }, []);
+  const layerRef = useRef<HTMLDivElement>(null);
   const sheetRef = useRef<HTMLDivElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
   const dismiss = (flung = false) => {
     if (closing) return;
     if (!motionOn()) { latest.current(); return; }
+    // Release hit-testing synchronously before React's next commit so clicks right after
+    // Escape or backdrop tap immediately reach underlying topbar/page buttons.
+    if (layerRef.current) {
+      layerRef.current.classList.add("closing");
+      layerRef.current.style.pointerEvents = "none";
+    }
+    if (backdropRef.current) {
+      backdropRef.current.classList.add("closing");
+      backdropRef.current.style.pointerEvents = "none";
+    }
+    if (sheetRef.current) {
+      sheetRef.current.style.pointerEvents = "none";
+    }
     setClosing(true);
     const el = sheetRef.current;
     if (flung && el) {
       el.classList.add("flung");
       el.style.transform = "translateY(105%)";
-      if (backdropRef.current) { backdropRef.current.style.transition = "opacity 200ms ease-in"; backdropRef.current.style.opacity = "0"; }
+      if (backdropRef.current) { backdropRef.current.style.transition = "opacity var(--dur) var(--ease-in)"; backdropRef.current.style.opacity = "0"; }
       timer.current = setTimeout(() => latest.current(), 200);
       return;
     }
     timer.current = setTimeout(() => latest.current(), EXIT_MS);
   };
   const attemptClose = (flung = false) => {
+    if (closing) return;
     if (!dirty) { dismiss(flung); return; }
     if (asking.current) return;
     asking.current = true;
@@ -58,7 +73,7 @@ export function Sheet({ title, onClose, dirty = false, children }: { title?: str
   useBack(() => {
     attemptClose();
     return true;
-  });
+  }, !closing);
   // Pull the handle or the title down to close (R28 第二批): the sheet follows the finger,
   // and a long or quick pull lets it fall away; otherwise it springs back.
   const drag = useRef<{ y: number; dy: number; t: number } | null>(null);
@@ -116,11 +131,11 @@ export function Sheet({ title, onClose, dirty = false, children }: { title?: str
     },
   };
   return createPortal(
-    <div className={`sheet-layer${closing ? " closing" : ""}`}>
-      <div ref={backdropRef} className="backdrop" onClick={() => attemptClose()} />
-      <div ref={sheetRef} className="sheet" role="dialog" aria-label={title}>
+    <div ref={layerRef} className={`sheet-layer${closing ? " closing" : ""}`} style={closing ? { pointerEvents: "none" } : undefined}>
+      <div ref={backdropRef} className={`backdrop${closing ? " closing" : ""}`} style={closing ? { pointerEvents: "none" } : undefined} onClick={() => { if (!closing) attemptClose(); }} />
+      <div ref={sheetRef} className="sheet" style={closing ? { pointerEvents: "none" } : undefined} role="dialog" aria-label={title}>
         <div className="sheet-grab" {...grab}><div className="sheet-handle" /></div>
-        <button className="sheet-close" aria-label="关闭" onClick={() => attemptClose()}><Icon name="close" size={22} /></button>
+        <button className="sheet-close" aria-label="关闭" onClick={() => { if (!closing) attemptClose(); }}><Icon name="close" size={22} /></button>
         {title && <h2 {...grab}>{title}</h2>}
         {children}
       </div>

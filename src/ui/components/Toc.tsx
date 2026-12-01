@@ -178,7 +178,17 @@ export function TocSheet({ worldId, headId, lineId, state, clock, onJump, onBook
           onClose={() => setExcerptsOpen(false)}
         />
       )}
-      {exportOpen && <NovelExportSheet worldId={worldId} lineId={lineId} onClose={() => setExportOpen(false)} />}
+      {exportOpen && (
+        <NovelExportSheet
+          worldId={worldId}
+          lineId={lineId}
+          onClose={() => setExportOpen(false)}
+          onNavigateAway={() => {
+            setExportOpen(false);
+            onClose();
+          }}
+        />
+      )}
     </Sheet>
   );
 }

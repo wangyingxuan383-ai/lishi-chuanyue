@@ -1,8 +1,10 @@
 // Game session facade: native opening, turns, variants and recovery, plus
 // local edits, context previews and auxiliary writing jobs.
 import { depthBudget, depthOf, referenceReview } from "./depth";
+import { DEFAULT_CONTEXT_TOKENS, effectiveContextTokens, modelWindowTokensOf } from "./contextBudget";
+import { EPILOGUE_PROMPT_VERSION, epilogueMessages, parseEpilogueReply } from "./prompt/epilogue";
 import { isChosen, scopeNote, scopedMaterial, type SourceScope } from "./sources/scope";
-import { carryNotes, getNote, listStoryNotes, markNotesStale, newLocalNote, newNote, newStoryNote, noteOffRoute, noteReplyProblem, notesForTurn, restartOnRoute, runNote, saveNote, startNoteUpdate, type CanonNote, type NoteBrief } from "./sources/notes";
+import { carryNotes, commitCarrySeeds, getNote, listStoryNotes, markNotesStale, newLocalNote, newNote, newStoryNote, noteOffRoute, noteReplyProblem, notesForTurn, prepareCarrySnapshot, restartOnRoute, runNote, saveNote, startNoteUpdate, type CanonNote, type CarriedNoteSeed, type NoteBrief } from "./sources/notes";
 import { parseReviseEntry, parseReviseRules, reviseEntryMessages, reviseRulesMessages, type ReviseContext, type ReviseEntry, type ReviseEntryResult, type ReviseRules } from "./prompt/revise";
 import { validateContinuity, readContinuity } from "./continuity";
 import { formatDate } from "./calendar/date";
@@ -34,7 +36,7 @@ import { newId } from "./db/repo";
 import { challengeInputOf, newChallenge, newScript, scriptInputOf, type ChallengeInput, type ScriptInput } from "./modes";
 import { draftChallengeMessages, draftScriptMessages, parseChallengeDraft, parseScriptDraft, type DraftInput } from "./prompt/draft";
 import * as tree from "./tree";
-import { DEFAULT_SETTINGS, type ActionMode, type Chapter, type StoryNode, type WorldSettings, type WorldState } from "./types";
+import { DEFAULT_SETTINGS, type ActionMode, type Chapter, type StoryNode, type WorldEpilogue, type WorldSettings, type WorldState } from "./types";
 import { analysisJobs, ensureSourceChunkIndex, fitReference, getBookHeader, getBookOutline, readBookSection, referenceBlock, referenceContext, referenceEvidenceBlock, referenceInstructionsBlock, saveJob, SOURCE_PROMPT_VERSION } from "./sources/library";
 import { sourceAnalysisMessages, sourceAnalysisResult } from "./sources/analysis";
 import { validBinding, type SourceBinding, type AnalysisJob, type SourceBook } from "./sources/types";
@@ -287,7 +289,6 @@ export interface TurnHandle {
 interface UsageScope { worldId: string | null; nodeId: string | null; purpose: string }
 type CarriedEdit = Pick<StoryNode, "record" | "actionText"> & Partial<Pick<StoryNode, "id" | "directorNote">>;
 
-const DEFAULT_CONTEXT_TOKENS = 12_000;
 /** Helper tasks wait like passages do (D167): thinking models are slow to start. */
 const CODEX_TIMEOUT = DEFAULT_TIMEOUTS;
 /** A note reads up to 16 000 characters and writes up to 3 000. */
@@ -342,6 +343,7 @@ export class Game {
   /** Per world: the tail of the queue that turns and edits wait on, so nodes are never appended concurrently. */
   private queues = new Map<string, Promise<unknown>>();
   private chaptering = new Set<string>();
+  private concluding = new Map<string, Promise<WorldEpilogue>>();
   private background = new Set<Promise<void>>();
   private listeners = new Set<(worldId: string) => void>();
   private agentListeners = new Set<(worldId: string) => void>();
@@ -414,7 +416,7 @@ export class Game {
       handle.detach();
       await handle.done.catch(() => null);
       for (const fn of this.listeners) fn(worldId);
-      await this.autoStoryPlot(worldId).catch(() => {});
+      await this.autoStoryPlot(worldId, { background: true }).catch(() => {});
     })());
   }
 
@@ -432,7 +434,7 @@ export class Game {
     if (turn >= 0 && await markNotesStale(this.repo, worldId, turn)) for (const fn of this.listeners) fn(worldId);
   }
 
-  async autoStoryPlot(worldId: string): Promise<void> {
+  async autoStoryPlot(worldId: string, opts?: { background?: boolean }): Promise<void> {
     if (!this.llm || !(await this.repo.getSetting("autoStoryPlot", true))) return;
     const world = await this.repo.getWorld(worldId);
     if (!world || world.archived) return;
@@ -488,6 +490,38 @@ export class Game {
         }
       }
     } else if (note.status === "done" && (note.scope.to ?? -1) < end) {
+      // R44 H5: on background chapter completion, keep per-chapter detailed outlines up to date
+      // immediately (0 LLM requests) and run a full LLM plot-note merge every 2 new chapters
+      // (`-50%` background `autoStoryPlot` calls while keeping full plot coverage in recap + outlines).
+      if (opts?.background && note.content.trim() && note.scope.staleFrom === undefined && !offRoute) {
+        const prevTo = note.scope.to ?? -1;
+        const newChapters = chapters
+          .map((ch, idx) => ({
+            ch,
+            idx,
+            startTurn: Math.max(0, path.findIndex((n) => n.id === ch.firstNodeId)),
+            endTurn: path.findIndex((n) => n.id === ch.lastNodeId),
+          }))
+          .filter((x) => x.endTurn > prevTo);
+        if (newChapters.length === 1) {
+          const item = newChapters[0]!;
+          const existingOutlines = note.progress.outlines ?? [];
+          const outlineText = `第${item.idx + 1}回《${item.ch.title}》：${(item.ch.summary || item.ch.gist || "").trim()}`;
+          const filtered = existingOutlines.filter((o) => !(o.from === item.startTurn && o.to === item.endTurn));
+          const nextOutlines = [
+            ...filtered,
+            { batch: filtered.length, from: item.startTurn, to: item.endTurn, text: outlineText, toNode: item.ch.lastNodeId },
+          ];
+          note = {
+            ...note,
+            progress: { ...note.progress, outlines: nextOutlines },
+            updatedAt: new Date().toISOString(),
+          };
+          await saveNote(this.repo, note, true);
+          for (const fn of this.listeners) fn(worldId);
+          return;
+        }
+      }
       note = startNoteUpdate(note, end);
       await saveNote(this.repo, note, true);
     } else return;
@@ -539,6 +573,57 @@ export class Game {
   private requireLlm(): LlmConfig {
     if (!this.llm) throw new ChatError("no_secret");
     return this.llm;
+  }
+
+  /**
+   * Resolves effective context token budget (`R44 G1`):
+   * - Explicit positive `contextTokens` wins (`8000` "省一些", custom, etc.);
+   * - `0` or `undefined` ("跟着模型走") scales up to 1/8 of the model's context window
+   *   (capped at `60,000`), reading `contextWindowTokens` from `this.llm`, saved `profiles`,
+   *   or `agent:preferences` when available.
+   */
+  private async contextBudgetTokens(): Promise<number> {
+    if (!this.llm) return DEFAULT_CONTEXT_TOKENS;
+    if (typeof this.llm.contextTokens === "number" && Number.isFinite(this.llm.contextTokens) && this.llm.contextTokens > 0) {
+      return effectiveContextTokens(this.llm);
+    }
+    let windowTokens = modelWindowTokensOf(this.llm);
+    if (!windowTokens && this.llm.slot) {
+      const [profileRows, agentPrefs] = await Promise.all([
+        this.platform.sql.query("SELECT id, params_json, capabilities_json FROM profiles WHERE key_slot = ? LIMIT 1", [this.llm.slot]).catch(() => []),
+        this.repo.getSetting<Record<string, unknown> | null>("agent:preferences", null).catch(() => null),
+      ]);
+      const row = profileRows[0];
+      if (row) {
+        try {
+          const params = JSON.parse(String(row.params_json || "{}")) as Record<string, unknown>;
+          const caps = JSON.parse(String(row.capabilities_json || "{}")) as Record<string, unknown>;
+          windowTokens = modelWindowTokensOf({ params, extra: caps });
+        } catch { /* ignore malformed profile json */ }
+        if (!windowTokens && agentPrefs && agentPrefs.profileId === row.id && typeof agentPrefs.contextWindowTokens === "number") {
+          windowTokens = modelWindowTokensOf({ contextWindowTokens: agentPrefs.contextWindowTokens });
+        }
+      } else if (agentPrefs && typeof agentPrefs.contextWindowTokens === "number") {
+        windowTokens = modelWindowTokensOf({ contextWindowTokens: agentPrefs.contextWindowTokens });
+      }
+    }
+    return effectiveContextTokens({ ...this.llm, ...(windowTokens ? { contextWindowTokens: windowTokens } : {}) });
+  }
+
+  private async clearEpilogueIfOnLineInSerial(worldId: string, lineId?: string | null): Promise<void> {
+    if (!lineId) return;
+    const world = await this.repo.getWorld(worldId).catch(() => null);
+    const ep = world?.settings.epilogue;
+    if (!world || !ep) return;
+    if (!ep.lineId || ep.lineId === lineId) {
+      await this.repo.updateSettings(worldId, { epilogue: null });
+    }
+  }
+
+  /** Automatically lifts the `完` epilogue seal when play continues on that route (`R44 D4`). */
+  private async clearEpilogueIfOnLine(worldId: string, lineId?: string | null): Promise<void> {
+    if (!lineId) return;
+    await this.serial(worldId, () => this.clearEpilogueIfOnLineInSerial(worldId, lineId));
   }
 
   private nativeFailure(snapshot: ExecutionSnapshot, fallback: string): Extract<TurnEvent, { type: "failed" }> {
@@ -640,6 +725,7 @@ export class Game {
     return this.repo.usageStatement({
       worldId, nodeId, purpose, model: result?.servedBy ?? model,
       promptTokens: result?.usage?.promptTokens ?? null, completionTokens: result?.usage?.completionTokens ?? null,
+      cachedTokens: result?.usage?.cachedTokens ?? null,
       estimated: result?.usage?.promptTokens == null || result.usage.completionTokens == null,
       firstTokenMs: result?.firstTokenMs ?? null, totalMs: result?.totalMs ?? null, outcome,
     });
@@ -673,7 +759,7 @@ export class Game {
   private async withOpeningSources(messages: ChatMessage[], current: Partial<SetupDraft>, idea: string): Promise<ChatMessage[]> {
     if (!current.source) return messages;
     const openSource: SourceBinding = { ...current.source, through: null };
-    const budget = Math.round((this.llm?.contextTokens ?? DEFAULT_CONTEXT_TOKENS) / (await this.tokenRatio()).value);
+    const budget = Math.round((await this.contextBudgetTokens()) / (await this.tokenRatio()).value);
     const context = await referenceContext(this.repo, openSource, [idea, current.premise, current.identity, current.hint].filter(Boolean).join("\n"), Math.min(2400, Math.floor(budget / 4)));
     const instructions = referenceInstructionsBlock(context);
     const evidence = referenceEvidenceBlock(context);
@@ -702,7 +788,7 @@ export class Game {
 
   /** The room one request gives a chosen 资料范围 (D184): a quarter of the input budget (larger for 按原著纠错). */
   async scopeRoom(purpose?: string): Promise<number> {
-    const budget = Math.round((this.llm?.contextTokens ?? DEFAULT_CONTEXT_TOKENS) / (await this.tokenRatio()).value);
+    const budget = Math.round((await this.contextBudgetTokens()) / (await this.tokenRatio()).value);
     return Math.floor(purpose === "correction" ? (budget * 3) / 5 : budget / 4);
   }
 
@@ -847,15 +933,24 @@ export class Game {
     const setupLog = challenge?.limit && challenge.deadlineMinute === null ? [`期限“${challenge.limit}”无法换算，按不限时处理`] : [];
     const era = eraContext(pack?.id ?? null, initial);
     const depth = depthOf(settings);
-    const inputBudget = depthBudget(Math.round((this.llm?.contextTokens ?? DEFAULT_CONTEXT_TOKENS) / (await this.tokenRatio()).value), depth);
+    const inputBudget = depthBudget(Math.round((await this.contextBudgetTokens()) / (await this.tokenRatio()).value), depth);
     const openingQuery = [settings.premise, p.name, p.identity, input.opening.mode === "ai" ? input.opening.hint : ""].join("\n");
     // 资料范围 (D184): the opening may use only chosen notes or chapters.
     const quarter = Math.floor(inputBudget / 4);
     const scoped = isChosen(input.sourceScope) && initial.source ? await scopedMaterial(this.repo, initial.source, input.sourceScope, openingQuery, quarter) : null;
     const referenceCap = scoped?.whole ? quarter : Math.min(3000, quarter);
     const openingReference = fitReference(scoped ? scoped.reference : await referenceContext(this.repo, initial.source, openingQuery, quarter), referenceCap);
+    const preparedCarry = input.carry?.ids.length
+      ? await prepareCarrySnapshot(this.repo, input.carry, initial.source?.bookId ?? null)
+      : null;
+    const carryPlanMeta: (NonNullable<NewWorld["carry"]> & { snapshot?: CarriedNoteSeed[] }) | undefined = input.carry?.ids.length
+      ? {
+          ...input.carry,
+          snapshot: preparedCarry ? preparedCarry.map((e) => e.seed) : [],
+        }
+      : undefined;
     const openingNotes = [
-      ...(input.carry ? await this.carriedBriefs(input.carry, initial.source?.bookId ?? null) : []),
+      ...(preparedCarry ? preparedCarry.map((e) => e.brief) : []),
       ...(scoped ? scoped.notes : initial.source ? (await notesForTurn(this.repo, initial.source, "", [settings.premise, p.name, p.identity].join("\n")).catch(() => [])) : []),
     ];
     const notesBudget = scoped?.meta.mode === "notes" ? Math.max(3000, quarter) : 3000;
@@ -885,7 +980,7 @@ export class Game {
         promptVersion: PROMPT_VERSION, titlePolicy, depth, referenceReviewVersion: scoped?.meta.mode === "notes" ? undefined : referenceReview(depth, initial.source), budgetChars: inputBudget, startMoney: pack?.startMoney ?? 0,
         ...(scoped ? { sourceScope: scoped.meta } : {}),
         playerWritten: input.opening.mode === "player", ...(input.opening.mode === "player" ? { playerNarrative: input.opening.text.trim() } : {}),
-        ...(input.carry?.ids.length ? { carry: input.carry } : {}),
+        ...(carryPlanMeta ? { carry: carryPlanMeta } : {}),
         setup: { arrival: input.arrival, hint: input.opening.mode === "ai" ? input.opening.hint : "", organize: !pack && input.organize === true && !initial.source },
         ...(pack ? { openingTimeline: packTimeline(pack.timeline, era.clock).map((e) => ({ id: newId(), ...e })) } : {}),
         ...(!pack && input.organize === true && !initial.source ? { codexMessages: codexMessages({ mode: initial.era.mode, premise: settings.premise, protagonist: p, arrival: input.arrival }) } : {}),
@@ -898,20 +993,27 @@ export class Game {
       const result = snapshot.result as { nodeId?: string };
       const node = result.nodeId ? await this.repo.getNode(result.nodeId) : null;
       if (!node) throw new Error("开场提交结果不完整");
-      await this.finalizeOpeningCommit(worldId, input.carry);
+      await this.finalizeOpeningCommit(worldId, carryPlanMeta);
       onEvent({ type: "done", cursor: await tree.cursor(this.repo, worldId), node, chips: (node.meta.chips as Chip[]) ?? [] });
       return worldId;
     } catch (error) { onEvent(thrownFailure(error, false, "开场未能完成")); return null; }
   }
 
   /** Idempotently attaches carried notes, clears newgameDraft, and notifies shelf listeners when an opening commits (B04). */
-  private async finalizeOpeningCommit(worldId: string, carry?: NewWorld["carry"] | null): Promise<void> {
+  private async finalizeOpeningCommit(
+    worldId: string,
+    carry?: (NonNullable<NewWorld["carry"]> & { snapshot?: CarriedNoteSeed[] }) | null,
+  ): Promise<void> {
     if (carry?.ids.length) {
       const doneKey = `carriedDone:${worldId}`;
       if (!(await this.repo.getSetting<boolean>(doneKey, false))) {
-        const cursor = await tree.cursor(this.repo, worldId).catch(() => null);
-        const targetBookId = cursor ? (await this.repo.getState(cursor.head.id).catch(() => null))?.source?.bookId ?? null : null;
-        await carryNotes(this.repo, carry.ids, worldId, { worldId: carry.fromWorldId, title: carry.fromTitle }, targetBookId).catch(() => 0);
+        if (Array.isArray(carry.snapshot)) {
+          await commitCarrySeeds(this.repo, carry.snapshot, worldId).catch(() => 0);
+        } else {
+          const cursor = await tree.cursor(this.repo, worldId).catch(() => null);
+          const targetBookId = cursor ? (await this.repo.getState(cursor.head.id).catch(() => null))?.source?.bookId ?? null : null;
+          await carryNotes(this.repo, carry.ids, worldId, { worldId: carry.fromWorldId, title: carry.fromTitle }, targetBookId).catch(() => 0);
+        }
         await this.repo.setSetting(doneKey, true);
       }
     }
@@ -953,20 +1055,21 @@ export class Game {
 
   /** The notes a new story brings along, as the opening reads them (前作 background). */
   private async carriedBriefs(carry: NonNullable<NewWorld["carry"]>, targetBookId: string | null = null): Promise<NoteBrief[]> {
-    const briefs: NoteBrief[] = [];
-    for (const id of carry.ids) {
-      const note = await getNote(this.repo, id).catch(() => null);
-      if (!note || note.status !== "done" || !note.content.trim()) continue;
-      const origin = note.originTitle ?? carry.fromTitle;
-      const asStory = note.source === "story" || (note.worldId != null && targetBookId !== note.bookId);
-      briefs.push({ title: asStory ? `${note.title}（前作《${origin}》）` : note.title, kind: note.kind, content: note.content.slice(0, 2400), source: asStory ? "story" : "book" });
-    }
-    return briefs;
+    const entries = await prepareCarrySnapshot(this.repo, carry, targetBookId);
+    return entries.map((e) => e.brief);
   }
 
-  /** Notes of a story that can go with a new one (D177): its finished 本局札记 and its own book notes. */
+  /** Notes of a story that can go with a new one (D177): its finished 本局札记 (whose base route matches) and its own book notes. */
   async carryableNotes(worldId: string): Promise<CanonNote[]> {
-    const own = (await listStoryNotes(this.repo, worldId)).filter((n) => n.status === "done" && n.content.trim());
+    const rawOwn = (await listStoryNotes(this.repo, worldId)).filter((n) => n.status === "done" && n.content.trim());
+    const route = rawOwn.some((n) => !n.originWorldId && (n.progress.routeNode || n.scope.toNode))
+      ? await tree.cursor(this.repo, worldId).then((c) => this.repo.path(c.head.id)).then((p) => new Set(p.map((n) => n.id))).catch(() => null)
+      : null;
+    const own = rawOwn.filter((n) => {
+      if (n.originWorldId || !route) return true;
+      const baseAnchor = n.progress.routeNode ?? n.scope.toNode;
+      return !baseAnchor || route.has(baseAnchor);
+    });
     const rows = await this.platform.sql.query("SELECT id FROM canon_notes WHERE world_id=? AND status='done' AND content<>''", [worldId]);
     const book = (await Promise.all(rows.map((r) => getNote(this.repo, String(r.id))))).filter((n): n is CanonNote => !!n);
     return [...own, ...book];
@@ -980,10 +1083,11 @@ export class Game {
     const state = await this.repo.getState(opening.id);
     const me = state.protagonist;
     const setup = (opening.meta.setup ?? {}) as { arrival?: Arrival; hint?: string; organize?: boolean };
+    const { epilogue: _epilogue, ...cleanSettings } = world.settings;
     return {
       title: world.title, eraId: state.era.mode === "free" ? null : eraPack(world.eraId)?.id ?? null,
       source: state.source,
-      settings: { ...world.settings, mode: state.era.mode, clockStyle: state.era.clockStyle, heroPanel: me.panel },
+      settings: { ...cleanSettings, mode: state.era.mode, clockStyle: state.era.clockStyle, heroPanel: me.panel },
       protagonist: { name: me.name, gender: me.gender, age: me.age, identity: me.identity },
       arrival: setup.arrival ?? (me.origin ? "魂穿" : "不穿越"), origin: me.origin,
       opening: opening.meta.playerWritten ? { mode: "player", text: opening.narrative } : { mode: "ai", hint: setup.hint ?? "" },
@@ -1240,10 +1344,21 @@ export class Game {
       try {
         const execution = this.platform.execution;
         if (!execution) throw new Error("当前环境未连接原生执行核心");
-        const [run] = await this.platform.sql.query("SELECT json_extract(plan_json,'$.kind') AS kind, json_extract(plan_json,'$.meta.carry') AS carry_json FROM execution_runs WHERE id=?", [id]);
+        const [run] = await this.platform.sql.query(
+          "SELECT line_id, json_extract(plan_json,'$.lineId') AS plan_line_id, json_extract(plan_json,'$.kind') AS kind, json_extract(plan_json,'$.meta.carry') AS carry_json FROM execution_runs WHERE id=?",
+          [id],
+        );
+        const runLineId =
+          typeof run?.line_id === "string" && run.line_id
+            ? run.line_id
+            : typeof run?.plan_line_id === "string" && run.plan_line_id
+              ? run.plan_line_id
+              : undefined;
         const autoplay = run?.kind === "autoplay";
         const isOpening = run?.kind === "opening";
-        const openingCarry = isOpening && typeof run?.carry_json === "string" ? JSON.parse(run.carry_json) as NewWorld["carry"] : undefined;
+        const openingCarry = isOpening && typeof run?.carry_json === "string"
+          ? (JSON.parse(run.carry_json) as NonNullable<NewWorld["carry"]> & { snapshot?: CarriedNoteSeed[] })
+          : undefined;
         let after = 0;
         if (resume) {
           // Skip stale events from the previous failed/stopped attempt when resuming into a new attempt (including autoplay).
@@ -1284,16 +1399,26 @@ export class Game {
         const snapshot = await active.done;
         await deliveries;
         if (snapshot.status !== "committed") {
+          const draftSteps = Number((snapshot.draft as { steps?: unknown } | null)?.steps ?? 0);
+          const partialResult = snapshot.result as { lineId?: unknown } | null;
+          const partialLineId = (typeof partialResult?.lineId === "string" && partialResult.lineId) ? partialResult.lineId : runLineId;
+          if (draftSteps > 0 && partialLineId) {
+            await this.clearEpilogueIfOnLine(snapshot.worldId, partialLineId);
+            for (const fn of this.listeners) fn(snapshot.worldId);
+          }
           if (!detached) onEvent(this.nativeFailure(snapshot, "进度已保存"));
           return;
         }
-        const result = snapshot.result as { nodeId?: string }, node = result.nodeId ? await this.repo.getNode(result.nodeId) : null;
+        const result = snapshot.result as { nodeId?: string; lineId?: string }, node = result.nodeId ? await this.repo.getNode(result.nodeId) : null;
+        const resolvedLineId = (typeof result.lineId === "string" && result.lineId) ? result.lineId : runLineId;
         if (autoplay) {
-          const result = snapshot.result as { steps: number; reason: AutoplayStop };
-          if (!detached) onEvent({ type: "finished", steps: result.steps, reason: result.reason });
+          const apResult = snapshot.result as { steps: number; reason: AutoplayStop; lineId?: string };
+          if (apResult.steps > 0) await this.clearEpilogueIfOnLine(snapshot.worldId, resolvedLineId);
+          if (!detached) onEvent({ type: "finished", steps: apResult.steps, reason: apResult.reason });
         } else {
           if (!node) throw new Error("生成提交结果不完整");
           if (isOpening) await this.finalizeOpeningCommit(snapshot.worldId, openingCarry);
+          else if (node.kind === "turn") await this.clearEpilogueIfOnLine(snapshot.worldId, resolvedLineId);
           if (!detached) onEvent({ type: "done", cursor: await tree.cursor(this.repo, snapshot.worldId), node, chips: (node.meta.chips as Chip[]) ?? [] });
         }
         if (!isOpening) for (const fn of this.listeners) fn(snapshot.worldId);
@@ -1342,9 +1467,14 @@ export class Game {
         const chapterVersion = state.era.mode === "free" ? CHAPTER_FREE_PROMPT_VERSION : CHAPTER_PROMPT_VERSION;
         const futureTurn = { actionText: action.text, narrative: "{{NARRATIVE}}" };
         const nativeNotesUsed = (context as unknown as { notesUsed?: unknown }).notesUsed;
+        const nativePinnedCards = (context as unknown as { pinnedCards?: unknown }).pinnedCards;
+        const nativeCardsUsed = (context as unknown as { cardsUsed?: unknown }).cardsUsed;
+        const nativeContextReport = (context as unknown as { contextReport?: Record<string, unknown> }).contextReport;
         const notesUsed = Array.isArray(nativeNotesUsed)
           ? (nativeNotesUsed as string[])
           : input.canonNotes?.length ? fitNotes(input.canonNotes, notesRoom(input.budgetChars)).titles : [];
+        const pinnedCards = Array.isArray(nativePinnedCards) ? (nativePinnedCards as string[]) : [];
+        const cardsUsed = Array.isArray(nativeCardsUsed) ? (nativeCardsUsed as string[]) : [];
         const plan: RunPlan = {
           id: newId(), worldId, lineId: world.lineId, headId: world.head.id, baseId: base.id, kind: batch ? "autoplay" : kind,
           model: this.requireLlm(), ...this.fallbackFor(),
@@ -1361,8 +1491,11 @@ export class Game {
             promptVersion: PROMPT_VERSION, depth: input.depth, referenceReviewVersion: referenceReview(input.depth ?? "standard", turnSource ?? undefined), budgetChars: input.budgetChars, writingContext: { template, era: input.era, pins: input.pins ?? [], settings: world.settings, ...(batch ? { canonNotes: input.canonNotes ?? [] } : {}) }, ...(kind !== "turn" ? { targetId: target.id } : {}),
             ...(hint ? { rewriteHint: hint } : {}),
             textGuard: textGuard(path), textGuardAt: base.id,
-            // 参考了哪些札记 under the passage (R30 step 2).
+            // 参考了哪些札记 / 常驻与相关设定卡 under the passage (R30 step 2, R44 F3/G5).
             ...(notesUsed.length ? { notesUsed } : {}),
+            ...(pinnedCards.length ? { pinnedCards } : {}),
+            ...(cardsUsed.length ? { cardsUsed } : {}),
+            ...(nativeContextReport ? { contextReport: nativeContextReport } : {}),
             ...(batch ? {
               autoplayCount: batch.turns, autoplayPilot: "temporary-ai", autoplayBudgetVersion: "per-passage-1", autoplayPauseMs: this.autoplayPauseMs, upkeepEvery: UPKEEP_EVERY,
               upkeepVersion: state.era.mode === "free" ? UPKEEP_FREE_PROMPT_VERSION : UPKEEP_PROMPT_VERSION,
@@ -1400,16 +1533,19 @@ export class Game {
         if (batch) {
           const result = snapshot.result as { steps?: number; reason?: AutoplayStop } | null;
           const draft = snapshot.draft as { steps?: number } | null;
+          const stepsDone = result?.steps ?? draft?.steps ?? 0;
+          if (stepsDone > 0) await this.clearEpilogueIfOnLineInSerial(worldId, world.lineId);
           if (snapshot.status !== "committed" && !detached) onEvent(this.nativeFailure(snapshot, "连播进度已保存"));
-          batch.onFinished(result?.steps ?? draft?.steps ?? 0, result?.reason ?? (stopped ? "stopped" : "failed"));
+          batch.onFinished(stepsDone, result?.reason ?? (stopped ? "stopped" : "failed"));
           for (const fn of this.listeners) fn(worldId);
-          this.inBackground(this.autoStoryPlot(worldId).catch(() => {}));
+          this.inBackground(this.autoStoryPlot(worldId, { background: true }).catch(() => {}));
           return;
         }
         if (snapshot.status !== "committed") { onEvent(this.nativeFailure(snapshot, "进度已保存，可以稍后恢复")); return; }
         const result = snapshot.result as { nodeId?: string };
         const node = result.nodeId ? await this.repo.getNode(result.nodeId) : null;
         if (!node) throw new Error("生成提交结果不完整");
+        if (kind === "turn" || kind === "continue" || kind === "variant") await this.clearEpilogueIfOnLineInSerial(worldId, world.lineId);
         if (!detached) onEvent({ type: "done", cursor: await tree.cursor(this.repo, worldId), node, chips: (node.meta.chips as Chip[]) ?? [] });
         for (const fn of this.listeners) fn(worldId);
         this.followMaintenance(snapshot.id, worldId);
@@ -1569,7 +1705,7 @@ export class Game {
         const source = resolveRevisionSource(targetState, current, latest)!;
         const openSource: SourceBinding = { ...source, through: null };
         const state = { ...(structuredClone(baseline) as WorldState), source }, era = eraContext(world.eraId, state);
-        const budget = Math.round((this.llm?.contextTokens ?? DEFAULT_CONTEXT_TOKENS) / (await this.tokenRatio()).value);
+        const budget = Math.round((await this.contextBudgetTokens()) / (await this.tokenRatio()).value);
         const focus = anchor.original.slice(request.range.start, request.range.end);
         const surrounding = anchor.original.slice(Math.max(0, request.range.start - 700), request.range.start) + "\n【选中范围之后】" + anchor.original.slice(request.range.end, request.range.end + 700);
         const relevant = `${focus}\n${surrounding}\n${request.hint}`;
@@ -1584,10 +1720,10 @@ export class Game {
           ? scoped.reference ?? { bookId: openSource.bookId, title: "", binding: { ...openSource }, passages: [], status: "insufficient" as const, reason: "no_match" as const }
           : await referenceContext(this.repo, openSource, query, sourceRoom, undefined, { ignorePosition: true });
         if (!found) throw new WritingError("参考书籍不存在，请重新绑定");
-        const reference = fitReference(found, sourceRoom)!;
+        const reference = fitReference(found, sourceRoom, { ignorePosition: true })!;
         const notes = canonNotesBlock(scoped
           ? scoped.notes
-          : await notesForTurn(this.repo, openSource, anchor.worldId, `${focus}\n${request.hint}`, { allChapters: true }).catch(() => []), scoped ? Math.floor(sourceRoom / 2) : notesRoom(budget));
+          : await notesForTurn(this.repo, openSource, anchor.worldId, `${focus}\n${request.hint}`, { allChapters: true, people: peoplePool }).catch(() => []), scoped ? Math.floor(sourceRoom / 2) : notesRoom(budget));
         const focusedState = { ...state, people: state.people.filter((p) => [p.name, ...p.aliases].some((name) => name && relevant.includes(name))) };
         const question = (/[？?]|是什么|为什么|是谁|哪里|哪儿|哪个|多少|怎么回事|有没有/.test(request.hint) ? "\n【这是一个问题】玩家想知道答案；照原文回答，正文与原著一致就不用改。" : "")
           + (scoped ? scopeNote(scoped.meta) : "");
@@ -1825,11 +1961,12 @@ export class Game {
    */
   private async appendEdit(worldId: string, patch: TurnRecord, summary: string, meta: Record<string, unknown> = {}, expectedHeadId?: string, expected?: { lineId: string; settingsJson: string }): Promise<tree.Cursor | { rejected: string }> {
     const c = await tree.cursor(this.repo, worldId);
-    if (expected && (c.line.id !== expected.lineId || c.head.id !== expectedHeadId)) return { rejected: "故事已变化，请重新整理设定集。" };
+    if (expected && c.line.id !== expected.lineId) return { rejected: "故事已变化，请重新整理设定集。" };
     let guardHeadId = expectedHeadId;
     if (expectedHeadId && c.head.id !== expectedHeadId) {
       const path = await this.repo.path(c.head.id);
       if (!headFollowsUpkeep(path, expectedHeadId, c.head.id)) {
+        if (expected) return { rejected: "故事已变化，请重新整理设定集。" };
         throw new Error("故事已变化，请重新打开后再保存。");
       }
       guardHeadId = c.head.id;
@@ -1859,6 +1996,168 @@ export class Game {
   /** A new turn after the current head. */
   play(worldId: string, action: PlayerAction, onEvent: (e: TurnEvent) => void): TurnHandle {
     return this.nativeTurn(worldId, action, "turn", null, onEvent);
+  }
+
+  /** 过些日子 (`mode: "skip"`): advances time until the span ends or something requires the player's decision. */
+  timeskip(worldId: string, text: string, onEvent: (e: TurnEvent) => void, directorNote?: string | null): TurnHandle {
+    return this.play(worldId, { mode: "skip", text, directorNote }, onEvent);
+  }
+
+  /**
+   * Undoes the head passage or player edit (`R44 F5`), automatically stepping over any
+   * trailing AI background upkeep edit nodes (`kind === "edit" && meta.upkeep === true`)
+   * so one undo always undoes the actual turn/edit beneath them.
+   */
+  async undo(worldId: string): Promise<{ cursor: tree.Cursor; undone: StoryNode | null; skippedUpkeep: number }> {
+    return this.serial(worldId, async () => {
+      let c = await tree.cursor(this.repo, worldId);
+      let skippedUpkeep = 0;
+      while (c.head.kind === "edit" && c.head.meta.upkeep === true && c.head.parentId) {
+        c = await tree.undo(this.repo, c);
+        skippedUpkeep++;
+      }
+      if (!c.head.parentId) return { cursor: c, undone: null, skippedUpkeep };
+      const undone = c.head;
+      c = await tree.undo(this.repo, c);
+      for (const fn of this.listeners) fn(worldId);
+      return { cursor: c, undone, skippedUpkeep };
+    });
+  }
+
+  /**
+   * Redoes the next step on the current line (`R44 F5`), automatically advancing through
+   * any AI background upkeep edit nodes attached to that turn so upkeep cards are not stranded.
+   */
+  async redo(worldId: string): Promise<tree.Cursor> {
+    return this.serial(worldId, async () => {
+      let c = await tree.cursor(this.repo, worldId);
+      const before = c.head.id;
+      c = await tree.redo(this.repo, c);
+      if (c.head.id !== before) {
+        while (c.head.lastChildId) {
+          const next = await this.repo.getNode(c.head.lastChildId);
+          if (!next || next.parentId !== c.head.id || next.worldId !== worldId) break;
+          if (next.kind !== "edit" || next.meta.upkeep !== true) break;
+          c = await tree.redo(this.repo, c);
+        }
+        for (const fn of this.listeners) fn(worldId);
+      }
+      return c;
+    });
+  }
+
+  /** Switches the active world line cleanly inside the world's serial queue (`R44 F5`). */
+  async switchLine(worldId: string, lineId: string): Promise<tree.Cursor> {
+    return this.serial(worldId, async () => {
+      const c = await tree.switchLine(this.repo, worldId, lineId);
+      for (const fn of this.listeners) fn(worldId);
+      return c;
+    });
+  }
+
+  /**
+   * 写完这一局 (`R44 D4`): generates a 300–600 char 史书列传 / 卷末结语 epilogue from existing
+   * chapter summaries and `lifeSummary`, logs usage under `purpose: "epilogue"`, and saves
+   * `WorldEpilogue` on `world.settings.epilogue` without locking further play.
+   */
+  async concludeWorld(worldId: string): Promise<WorldEpilogue> {
+    const inflight = this.concluding.get(worldId);
+    if (inflight) return inflight;
+    const job = this.concludeWorldOnce(worldId).finally(() => {
+      if (this.concluding.get(worldId) === job) this.concluding.delete(worldId);
+    });
+    this.concluding.set(worldId, job);
+    return job;
+  }
+
+  private async concludeWorldOnce(worldId: string): Promise<WorldEpilogue> {
+    this.requireLlm();
+    const world = await this.repo.getWorld(worldId);
+    if (!world || world.archived) throw new Error("故事不存在或已归档，请重新打开故事后再写结语。");
+    const cursor = await tree.cursor(this.repo, worldId);
+    const [state, path, chapters] = await Promise.all([
+      this.repo.getState(cursor.head.id),
+      this.repo.path(cursor.head.id),
+      this.repo.chaptersOnPath(worldId, cursor.head.id),
+    ]);
+    const messages = epilogueMessages({ world, state, chapters, recentNodes: path });
+    const result = await this.call(messages, {
+      usage: { worldId, nodeId: cursor.head.id, purpose: "epilogue" },
+      timeouts: DEFAULT_TIMEOUTS,
+      outputTokens: 4096,
+    });
+    const ok = helperReplyAvailable(result);
+    let parsed: { text: string; seal: string } | null = null;
+    if (ok) {
+      try {
+        parsed = parseEpilogueReply(result.text, "完");
+      } catch {
+        parsed = null;
+      }
+    }
+    const modelName = result.servedBy ?? this.llm?.model ?? "";
+    await this.platform.sql.batch([
+      this.usage(worldId, cursor.head.id, "epilogue", result, parsed ? "ok" : "no_record", modelName),
+    ]);
+    if (!parsed) {
+      throw new Error("这次没能写出完整的结语，请稍后再试。");
+    }
+    const createdAt = new Date().toISOString();
+    // The player can leave the sheet, keep playing, switch routes, or withdraw a
+    // seal while the helper replies; background `~maintain` appending an `upkeep`
+    // edit node on the same route is tolerated and advances `headId` to that edit.
+    return await this.serial(worldId, async () => {
+      const currentLine = await this.repo.getLine(cursor.line.id);
+      let headStillMatches = false;
+      if (currentLine && currentLine.worldId === worldId && !currentLine.deletedAt && !currentLine.archived) {
+        if (currentLine.nodeId === cursor.head.id) {
+          headStillMatches = true;
+        } else {
+          const livePath = await this.repo.path(currentLine.nodeId);
+          const anchorIdx = livePath.findIndex((n) => n.id === cursor.head.id);
+          headStillMatches =
+            anchorIdx >= 0 &&
+            livePath.slice(anchorIdx + 1).every((n) => n.kind === "edit" && Boolean(n.meta?.upkeep));
+        }
+      }
+      if (!headStillMatches || !currentLine) {
+        throw new Error("故事或结语已有变化，请按现在的进度重新写结语。");
+      }
+      const targetHeadId = currentLine.nodeId;
+      const epilogue: WorldEpilogue = {
+        text: parsed.text,
+        seal: parsed.seal || "完",
+        headId: targetHeadId,
+        lineId: cursor.line.id,
+        createdAt,
+        model: modelName || null,
+        promptVersion: EPILOGUE_PROMPT_VERSION,
+      };
+      const serialized = JSON.stringify(epilogue);
+      await this.platform.sql.batch([{
+        sql: `UPDATE worlds SET settings_json=json_set(COALESCE(settings_json,'{}'),'$.epilogue',json(?)), updated_at=?
+          WHERE id=? AND archived=0 AND current_line_id=?
+            AND json_extract(settings_json,'$.epilogue') IS ?
+            AND EXISTS(SELECT 1 FROM lines WHERE id=? AND world_id=? AND node_id=? AND deleted_at IS NULL AND archived=0)`,
+        params: [serialized, epilogue.createdAt, worldId, cursor.line.id,
+          world.settings.epilogue ? JSON.stringify(world.settings.epilogue) : null,
+          cursor.line.id, worldId, targetHeadId],
+      }]);
+      const saved = (await this.repo.getWorld(worldId))?.settings.epilogue;
+      if (JSON.stringify(saved) !== serialized) throw new Error("故事或结语已有变化，请按现在的进度重新写结语。");
+      for (const fn of this.listeners) fn(worldId);
+      return epilogue;
+    });
+  }
+
+  /** Withdraws the `完` epilogue seal on `worldId` (`R44 D4`). */
+  async clearWorldEpilogue(worldId: string): Promise<void> {
+    await this.serial(worldId, async () => {
+      const world = await this.repo.getWorld(worldId);
+      if (!world) return;
+      await this.repo.updateSettings(worldId, { epilogue: null });
+      for (const fn of this.listeners) fn(worldId);
+    });
   }
 
   /** Another version of the head turn, optionally with a direction ("写短一点"). */
@@ -1908,7 +2207,7 @@ export class Game {
     const ratio = await this.tokenRatio();
     const { path, pins, chapters } = await this.repo.promptHistory(worldId, base.id);
     const depth = depthOf(world.settings);
-    const budgetChars = depthBudget(Math.round((this.llm?.contextTokens ?? DEFAULT_CONTEXT_TOKENS) / ratio.value), depth);
+    const budgetChars = depthBudget(Math.round((await this.contextBudgetTokens()) / ratio.value), depth);
     const binding = sourceOverride === undefined ? state.source : sourceOverride;
     const openBinding = binding ? { ...binding, through: null } : binding;
     const reference = await referenceContext(this.repo, openBinding, {
@@ -1917,7 +2216,18 @@ export class Game {
       entities: [state.protagonist, ...state.people.slice(-6)].map(({ name, aliases }) => ({ name, aliases })),
       place: state.places.find((p) => p.id === state.placeId)?.name,
     }, Math.floor(budgetChars / 4));
-    const canonNotes = await notesForTurn(this.repo, openBinding, worldId, [path.slice(-3).map((n) => n.narrative).join("\n"), action.text, action.directorNote ?? ""].join("\n")).catch(() => []);
+    const lastStoryNode = [...path].reverse().find((n) => n.kind !== "edit");
+    const lastRecordPeople = (lastStoryNode?.record as { people?: { name?: string }[] } | null)?.people;
+    const activePeople = Array.isArray(lastRecordPeople)
+      ? lastRecordPeople.map((p) => (typeof p?.name === "string" ? p.name.trim() : "")).filter(Boolean)
+      : [];
+    const canonNotes = await notesForTurn(
+      this.repo,
+      openBinding,
+      worldId,
+      [path.slice(-3).map((n) => n.narrative).join("\n"), action.text, action.directorNote ?? ""].join("\n"),
+      { people: state.people, activePeople },
+    ).catch(() => []);
     return {
       reference, canonNotes, continuity: await readContinuity(this.repo, worldId, base.id).catch(() => undefined),
       era: eraContext(world.eraId, state), settings: world.settings, protagonistName: state.protagonist.name,
@@ -1972,13 +2282,13 @@ export class Game {
       }
     }
     const followUpChars = followUps.reduce((n, m) => n + m.content.length, 0);
-    const askBudget = Math.round((this.llm?.contextTokens ?? DEFAULT_CONTEXT_TOKENS) / (await this.tokenRatio()).value);
+    const askBudget = Math.round((await this.contextBudgetTokens()) / (await this.tokenRatio()).value);
     const askQuery = { text: queryText, entities: [state.protagonist, ...state.people].map(({ name, aliases }) => ({ name, aliases })) };
     const openSource = state.source ? { ...state.source, through: null } : state.source;
     // 资料范围 (D184): only the chosen notes (no lookups in the book) or chapters; auto searches full book + relevant notes.
     const scoped = isChosen(scope) ? await scopedMaterial(this.repo, openSource, scope, askQuery, Math.floor(askBudget / 4), { worldId }) : null;
     let reference = scoped ? scoped.reference : await referenceContext(this.repo, openSource, askQuery, Math.floor(askBudget / 4), undefined, { ignorePosition: true });
-    const autoNotes = scoped ? [] : await notesForTurn(this.repo, openSource, worldId, queryText, { allChapters: true }).catch(() => []);
+    const autoNotes = scoped ? [] : await notesForTurn(this.repo, openSource, worldId, queryText, { allChapters: true, people: state.people }).catch(() => []);
     // The chosen (or auto-matched) notes go in after history fitting, counted in the budget.
     const chosenNotes = scoped?.notes.length
       ? canonNotesBlock(scoped.notes, Math.floor(askBudget / 4))

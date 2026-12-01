@@ -43,9 +43,10 @@ export interface NovelExportSheetProps {
   lineId?: string;
   worldTitle?: string;
   onClose: () => void;
+  onNavigateAway?: () => void;
 }
 
-export function NovelExportSheet({ worldId, lineId, worldTitle, onClose }: NovelExportSheetProps) {
+export function NovelExportSheet({ worldId, lineId, worldTitle, onClose, onNavigateAway }: NovelExportSheetProps) {
   const { game, push, toast } = useApp();
   const [format, setFormat] = useState<ExportFormat>("epub");
   const [includePreface, setIncludePreface] = useState(true);
@@ -275,7 +276,7 @@ export function NovelExportSheet({ worldId, lineId, worldTitle, onClose }: Novel
             className="ghost grow"
             disabled={!book || busy}
             onClick={() => {
-              onClose();
+              (onNavigateAway ?? onClose)();
               push({ name: "reader", worldId, lineId });
             }}
           >

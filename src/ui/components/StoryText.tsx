@@ -1,8 +1,11 @@
 import { memo } from "react";
 import { cleanNovelLine, parseNovelProseBlocks } from "../../engine/text/proseClean";
+import { segmentParagraphEntities, type EntityHit, type EntityMatcher } from "../screens/play/entityMatcher";
 // Narrative paragraphs; the date line of an opening is emphasised. While a
 // passage streams, each sentence fades in as it starts (UX_CN 3: "writing",
 // not a jittering cursor); the motion setting turns the fade off in CSS.
+// R44 D1: In completed passages (!streaming), known character names/aliases
+// and codex card keys (>= 2 chars, first occurrence per paragraph) can be tapped.
 
 const DATE_LINE = (p: string) => p.length < 40 && /[载年]/.test(p) && /[时日]/.test(p) && !/[“”"]/.test(p);
 const STREAM_HR_RE = /^[\s\u3000]*(?:-{3,}|\*{3,}|_{3,})[\s\u3000]*$/;
@@ -18,9 +21,22 @@ function Streamed({ text }: { text: string }) {
   return <>{sentences(text).map((s, i) => <span key={i} className="sent">{s}</span>)}</>;
 }
 
-export const StoryText = memo(function StoryText({ text, streaming = false, emphasizeDate = true }: { text: string; streaming?: boolean; emphasizeDate?: boolean }) {
+export const StoryText = memo(function StoryText({
+  text,
+  streaming = false,
+  emphasizeDate = true,
+  entityMatcher = null,
+  onInspectEntity,
+}: {
+  text: string;
+  streaming?: boolean;
+  emphasizeDate?: boolean;
+  entityMatcher?: EntityMatcher | null;
+  onInspectEntity?: (hit: EntityHit) => void;
+}) {
   if (!streaming) {
     const blocks = parseNovelProseBlocks(text);
+    const canLookup = Boolean(entityMatcher && onInspectEntity);
     return (
       <div className="story-text">
         {blocks.map((b, i) => {
@@ -30,9 +46,45 @@ export const StoryText = memo(function StoryText({ text, streaming = false, emph
           const p = b.text;
           const dateLine = emphasizeDate && DATE_LINE(p);
           const body = dateLine ? p.trim() : p;
-          return dateLine
-            ? <p key={i} className="date-line">{body}</p>
-            : <p key={i}>{body}</p>;
+          if (dateLine) {
+            return <p key={i} className="date-line">{body}</p>;
+          }
+          if (!canLookup || !entityMatcher || !onInspectEntity) {
+            return <p key={i}>{body}</p>;
+          }
+          const segments = segmentParagraphEntities(body, entityMatcher);
+          if (segments.length === 1 && typeof segments[0] === "string") {
+            return <p key={i}>{body}</p>;
+          }
+          return (
+            <p key={i}>
+              {segments.map((seg, j) =>
+                typeof seg === "string" ? (
+                  seg
+                ) : (
+                  <span
+                    key={`${seg.kind}:${seg.id}:${j}`}
+                    role="button"
+                    tabIndex={0}
+                    className="entity-term"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onInspectEntity(seg);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onInspectEntity(seg);
+                      }
+                    }}
+                  >
+                    {seg.matchedText}
+                  </span>
+                ),
+              )}
+            </p>
+          );
         })}
       </div>
     );

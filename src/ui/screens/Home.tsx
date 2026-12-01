@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import { LazyBoundary, lazyWithRetry } from "../app/lazyWithRetry";
 import { archiveProblems, exportWorldFile, importWorld, replaceWorldWithBackup } from "../../engine/archive";
 import { nowOf } from "../../engine/calendar/clock";
 import { worldClock } from "../../engine/era";
@@ -12,7 +14,7 @@ import {
 } from "../../engine/reader/shelf";
 import type { Repo } from "../../engine/db/repo";
 import type { World } from "../../engine/types";
-import { useApp } from "../app/context";
+import { useApp, type Reading } from "../app/context";
 import { localFind } from "../app/localFind";
 import { openWithFlourish } from "../app/motion";
 import { newer } from "../app/update";
@@ -25,12 +27,19 @@ import { NovelExportSheet } from "../components/NovelExportSheet";
 import { MenuSheet } from "../components/Sheet";
 import { UpdateSheet } from "../components/UpdateSheet";
 import { WhatsNewNotice } from "../components/WhatsNew";
-import { HomeLibrary } from "./home/HomeLibrary";
 import { HomeScene } from "./home/HomeScene";
 import { HomeShelf } from "./home/HomeShelf";
 import type { WorldCard } from "./home/types";
 import { fromSetup } from "./openingDraft";
 import * as PlayModule from "./Play";
+import "../styles/r44-screens.css";
+
+const loadHomeLibrary = () => import("./home/HomeLibrary").then((m) => ({ default: m.HomeLibrary }));
+const HomeLibrary = lazyWithRetry(loadHomeLibrary);
+
+const dropPlayCache = (id?: string) => {
+  PlayModule.invalidatePlayViewCache?.(id);
+};
 
 const QUOTE_PAIRS: Record<string, string> = { "“": "”", "「": "」", "『": "』", "‘": "’" };
 const CLOSING_QUOTES = new Set(Object.values(QUOTE_PAIRS));
@@ -247,6 +256,8 @@ export default function Home() {
   const [exportFor, setExportFor] = useState<WorldCard | null>(null);
   const [excerptsTarget, setExcerptsTarget] = useState<{ worldId?: string | null; bookId?: string | null } | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
+  const worldsHostRef = useRef<HTMLDivElement | null>(null);
+  const [sealSyncSeq, setSealSyncSeq] = useState(0);
 
   const exporting = useRef(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
@@ -285,7 +296,7 @@ export default function Home() {
       game.repo.listWorldCardInputs(),
       game.repo.deletedWorlds(),
     ]);
-    const out: WorldCard[] = inputs.map(({ world, protagonistName, time, era: stateEra, turns, last }) => {
+    const out: WorldCard[] = inputs.map(({ world, protagonistName, time, era: stateEra, turns, last, epilogueActive }) => {
       const now = nowOf(worldClock(world.eraId, { time, era: stateEra }), time.elapsedMinutes);
       const clock = now.text;
       const free = world.settings.mode === "free" || stateEra.mode === "free";
@@ -297,6 +308,7 @@ export default function Home() {
         hour: now.hour,
         turns,
         seal: free ? undefined : dynastyMark(clock),
+        epilogueActive,
       };
     });
     cache.cards = out;
@@ -311,6 +323,9 @@ export default function Home() {
 
   useEffect(() => {
     void loadAll();
+    const idleTimer = window.setTimeout(() => {
+      void loadHomeLibrary().catch(() => {});
+    }, 800);
     const onLibraryChanged = () => {
       void loadLibrary();
     };
@@ -318,9 +333,14 @@ export default function Home() {
     const off = game.subscribe(() => {
       void loadWorlds();
     });
+    const offAgent = game.onAgentChange(() => {
+      void loadWorlds();
+    });
     return () => {
+      window.clearTimeout(idleTimer);
       window.removeEventListener("lishi:library-changed", onLibraryChanged);
       off();
+      offAgent();
     };
   }, [game, loadAll, loadLibrary, loadWorlds]);
 
@@ -354,7 +374,7 @@ export default function Home() {
       const world = (file as { world: { id: string; title: string } }).world;
       if (await game.repo.getWorld(world.id)) { setIncoming({ file, title: world.title }); return; }
       await importWorld(game.repo, file, "replace");
-      (PlayModule as { invalidatePlayViewCache?: () => void }).invalidatePlayViewCache?.();
+      dropPlayCache(world.id);
       toast(`已导入“${world.title}”`);
       await loadWorlds();
     } catch (error) {
@@ -372,11 +392,13 @@ export default function Home() {
     importingRef.current = true;
     setImporting(true);
     try {
+      const incomingWorldId = (pending.file as { world?: { id?: string } })?.world?.id;
       if (mode === "replace") {
         await replaceWorldWithBackup(game.platform, game.repo, pending.file);
-        (PlayModule as { invalidatePlayViewCache?: () => void }).invalidatePlayViewCache?.();
+        dropPlayCache(incomingWorldId);
       } else {
-        await importWorld(game.repo, pending.file, "new");
+        const createdId = await importWorld(game.repo, pending.file, "new");
+        dropPlayCache(typeof createdId === "string" ? createdId : incomingWorldId);
       }
       toast(mode === "new" ? "已另存为新的世界" : `已覆盖“${pending.title}”`);
       await loadWorlds();
@@ -530,16 +552,23 @@ export default function Home() {
 
         {isLibrary ? (
           <>
-            <HomeLibrary
-              items={libraryItems}
-              stats={readingStats}
-              totalHighlights={totalHighlights}
-              worlds={cards}
-              onReload={loadLibrary}
-              onOpenExcerpts={(bookId) => {
-                setExcerptsTarget({ worldId: null, bookId });
-              }}
-            />
+            <LazyBoundary
+              variant="sheet"
+              resetKey={reading.homeTab}
+              onDismiss={() => switchSpace("stories")}
+              fallback={<ShelfSkeleton />}
+            >
+              <HomeLibrary
+                items={libraryItems}
+                stats={readingStats}
+                totalHighlights={totalHighlights}
+                worlds={cards}
+                onReload={loadLibrary}
+                onOpenExcerpts={(bookId) => {
+                  setExcerptsTarget({ worldId: null, bookId });
+                }}
+              />
+            </LazyBoundary>
             <div className="row wrap home-links">
               <button className="ghost" onClick={() => setExcerptsTarget({ worldId: null, bookId: null })}>
                 佳句摘录簿
@@ -642,24 +671,36 @@ export default function Home() {
             )}
 
             {shownCards && shownCards.length > 0 && (
-              reading.home === "shelf" ? (
-                <HomeShelf
+              <div
+                ref={worldsHostRef}
+                className="home-worlds-host"
+                onClick={() => setSealSyncSeq((n) => n + 1)}
+              >
+                {reading.home === "shelf" ? (
+                  <HomeShelf
+                    cards={shownCards}
+                    writing={writing}
+                    onOpen={openCard}
+                    onMenu={setMenuFor}
+                    onNew={start}
+                    newStory={newStory}
+                  />
+                ) : (
+                  <HomeScene
+                    cards={shownCards}
+                    writing={writing}
+                    onOpen={openCard}
+                    onMenu={setMenuFor}
+                    newStory={newStory}
+                  />
+                )}
+                <WorldEpilogueSeals
+                  hostRef={worldsHostRef}
                   cards={shownCards}
-                  writing={writing}
-                  onOpen={openCard}
-                  onMenu={setMenuFor}
-                  onNew={start}
-                  newStory={newStory}
+                  view={reading.home}
+                  syncKey={sealSyncSeq}
                 />
-              ) : (
-                <HomeScene
-                  cards={shownCards}
-                  writing={writing}
-                  onOpen={openCard}
-                  onMenu={setMenuFor}
-                  newStory={newStory}
-                />
-              )
+              </div>
             )}
 
             {cards && cards.length > 0 && shownCards && shownCards.length === 0 && newStory}
@@ -679,6 +720,7 @@ export default function Home() {
                         className="ghost"
                         onClick={async () => {
                           await game.repo.restoreWorld(w.id);
+                          dropPlayCache(w.id);
                           toast(`已恢复“${w.title}”`);
                           void loadWorlds();
                         }}
@@ -690,6 +732,7 @@ export default function Home() {
                         onClick={async () => {
                           if (!await ask({ title: `彻底删除“${w.title}”？`, message: "所有路线和存档都会删掉，不能恢复。", confirm: "彻底删除", danger: true })) return;
                           await game.repo.deleteWorld(w.id);
+                          dropPlayCache(w.id);
                           void loadWorlds();
                         }}
                       >
@@ -764,6 +807,7 @@ export default function Home() {
                 const title = await askName({ title: "给这个故事改名", initial: menuFor.world.title });
                 if (!title) return;
                 await game.repo.renameWorld(menuFor.world.id, title);
+                dropPlayCache(menuFor.world.id);
                 toast("已改名");
                 void loadWorlds();
               },
@@ -778,9 +822,14 @@ export default function Home() {
                 const { id, title } = menuFor.world;
                 try {
                   await game.repo.trashWorld(id);
+                  dropPlayCache(id);
                   toast(`已删除“${title}”，30 天内可以在“最近删除”里恢复`, {
                     label: "撤销",
-                    run: () => void game.repo.restoreWorld(id).then(() => loadWorlds()),
+                    run: () =>
+                      void game.repo.restoreWorld(id).then(() => {
+                        dropPlayCache(id);
+                        return loadWorlds();
+                      }),
                   });
                 } catch {
                   toast("没删掉，请再试一次");
@@ -818,5 +867,163 @@ export default function Home() {
         />
       )}
     </div>
+  );
+}
+
+/** Stamps a classic cinnabar "完" seal onto every completed world card across both 画卷 and 书阁 views (R44 D4). */
+function WorldEpilogueSeals({
+  hostRef,
+  cards,
+  view,
+  syncKey,
+}: {
+  hostRef: RefObject<HTMLDivElement | null>;
+  cards: WorldCard[];
+  view: Reading["home"];
+  syncKey: number;
+}) {
+  const [targets, setTargets] = useState<Array<{ worldId: string; sealText: string; host: HTMLElement; size: number }>>([]);
+
+  useLayoutEffect(() => {
+    const root = hostRef.current;
+    if (!root) {
+      setTargets((prev) => (prev.length ? [] : prev));
+      return;
+    }
+    const sealed = cards.filter((c) => {
+      const ep = c.world.settings.epilogue;
+      if (!ep?.text) return false;
+      if (typeof c.epilogueActive === "boolean") return c.epilogueActive;
+      return !ep.lineId || ep.lineId === c.world.currentLineId;
+    });
+    if (!sealed.length) {
+      setTargets((prev) => (prev.length ? [] : prev));
+      return;
+    }
+
+    const syncAnchors = () => {
+      const currentRoot = hostRef.current;
+      if (!currentRoot) {
+        setTargets((prev) => (prev.length ? [] : prev));
+        return;
+      }
+      const nodes = currentRoot.querySelectorAll<HTMLElement>("[data-world-id], [data-world-card-id]");
+      const byId = new Map<string, HTMLElement>();
+      for (const el of nodes) {
+        const id = el.getAttribute("data-world-id") ?? el.getAttribute("data-world-card-id");
+        if (id && !byId.has(id)) byId.set(id, el);
+      }
+      const next: Array<{ worldId: string; sealText: string; host: HTMLElement; size: number }> = [];
+      for (const card of sealed) {
+        const epilogue = card.world.settings.epilogue;
+        if (!epilogue) continue;
+        const cardEl = byId.get(card.world.id);
+        if (!cardEl) continue;
+        let host = cardEl;
+        let size = 24;
+        if (cardEl.classList.contains("home-scene")) {
+          host = cardEl.querySelector<HTMLElement>(".scene-book") ?? cardEl;
+          size = 28;
+        } else if (cardEl.classList.contains("strip-open")) {
+          host = cardEl.querySelector<HTMLElement>(".strip-cover-wrap") ?? cardEl;
+          size = 24;
+        } else if (cardEl.classList.contains("shelf-book")) {
+          host = cardEl;
+          size = cardEl.classList.contains("featured") ? 26 : 20;
+        }
+        next.push({
+          worldId: card.world.id,
+          sealText: epilogue.seal || "完",
+          host,
+          size,
+        });
+      }
+      setTargets((prev) => {
+        if (
+          prev.length === next.length &&
+          prev.every(
+            (p, idx) =>
+              p.worldId === next[idx]!.worldId &&
+              p.sealText === next[idx]!.sealText &&
+              p.host === next[idx]!.host &&
+              p.size === next[idx]!.size,
+          )
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+
+    syncAnchors();
+
+    if (typeof MutationObserver === "undefined") return;
+
+    let rafId: number | null = null;
+    const scheduleSync = () => {
+      if (rafId !== null) return;
+      const raf =
+        typeof requestAnimationFrame === "function"
+          ? requestAnimationFrame
+          : (cb: FrameRequestCallback) => window.setTimeout(() => cb(0), 16);
+      rafId = raf(() => {
+        rafId = null;
+        syncAnchors();
+      });
+    };
+
+    const isOnlySealPortalMutation = (records: MutationRecord[]) =>
+      records.length > 0 &&
+      records.every((rec) => {
+        const touched = [...rec.addedNodes, ...rec.removedNodes];
+        return (
+          touched.length > 0 &&
+          touched.every(
+            (n) =>
+              typeof HTMLElement !== "undefined" &&
+              n instanceof HTMLElement &&
+              n.classList.contains("home-epilogue-seal-wrap"),
+          )
+        );
+      });
+
+    const mo = new MutationObserver((records) => {
+      if (isOnlySealPortalMutation(records)) return;
+      scheduleSync();
+    });
+    mo.observe(root, { childList: true, subtree: true });
+
+    return () => {
+      mo.disconnect();
+      if (rafId !== null) {
+        if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(rafId);
+        } else {
+          clearTimeout(rafId);
+        }
+        rafId = null;
+      }
+    };
+  }, [hostRef, cards, view, syncKey]);
+
+  return (
+    <>
+      {targets.map(({ worldId, sealText, host, size }) =>
+        createPortal(
+          <span className="home-epilogue-seal-wrap">
+            <CinnabarSeal
+              text={sealText}
+              variant="yin"
+              size={size}
+              tilt={-6}
+              label="已完结"
+              className="home-epilogue-seal"
+            />
+          </span>,
+          host,
+          `epilogue-seal-${worldId}`,
+        ),
+      )}
+    </>
   );
 }

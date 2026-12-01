@@ -1,9 +1,12 @@
 // Exit motion and compositor transitions: overlays play a short closing animation
 // before removal. With reduced motion (system setting or 阅读设置 → 动效 off)
 // everything settles at once.
+import { getPlatform } from "../../platform";
 
 /** How long a closing overlay stays on screen; matches --dur-fast in base.css plus a frame. */
 export const EXIT_MS = 170;
+
+export type UiHapticKind = "choice" | "send" | "seal" | "boundary" | "longPress";
 
 /** rich / simple / off; the system's "reduce motion" always means off. */
 export function motionLevel(): "rich" | "simple" | "off" {
@@ -32,8 +35,33 @@ export function buzz(platform: { system: { haptic(): Promise<boolean> } }): void
   void platform.system.haptic().catch(() => false);
 }
 
+/**
+ * Semantic light haptic cue for choice taps, sending actions, milestone seals,
+ * paginator boundaries, and long presses. Fires only on Android when haptics
+ * are enabled in 阅读设置 (`data-haptics !== "off"`).
+ */
+export function triggerUiHaptic(_kind: UiHapticKind = "choice"): void {
+  if (!(typeof document !== "undefined" && document.documentElement.dataset.haptics !== "off")) return;
+  void getPlatform()
+    .then((p) => {
+      if (p.name === "android") return p.system.haptic();
+      return false;
+    })
+    .catch(() => {});
+}
+
 /** Ink ripples on buttons at 华丽: one listener for the whole app. Never clips 3D/scene hosts. */
 const RIPPLE = "button.primary, .choice, .tool-btn, .send-btn, .sheet-menu button, .world-open:not(.scene-hit), .mode-option, .settings-entry, .new-story, .theme-card, .style-card";
+
+interface RippleHostState {
+  count: number;
+  prevOverflow: string;
+  prevPosition: string;
+  changedPosition: boolean;
+}
+
+const rippleHosts = new WeakMap<HTMLElement, RippleHostState>();
+
 export function installRipples(): () => void {
   const onDown = (e: PointerEvent) => {
     if (motionLevel() !== "rich" || e.button !== 0) return;
@@ -46,19 +74,38 @@ export function installRipples(): () => void {
     dot.style.width = dot.style.height = `${size}px`;
     dot.style.left = `${e.clientX - rect.left - size / 2}px`;
     dot.style.top = `${e.clientY - rect.top - size / 2}px`;
-    const computed = getComputedStyle(target);
-    const restorePos = computed.position === "static";
-    const prevOverflow = target.style.overflow;
-    if (restorePos) target.style.position = "relative";
-    target.style.overflow = "hidden";
+    let hostState = rippleHosts.get(target);
+    if (!hostState || hostState.count === 0) {
+      const computed = getComputedStyle(target);
+      const changedPosition = computed.position === "static";
+      hostState = {
+        count: 0,
+        prevOverflow: target.style.overflow,
+        prevPosition: target.style.position,
+        changedPosition,
+      };
+      rippleHosts.set(target, hostState);
+      if (changedPosition) target.style.position = "relative";
+      target.style.overflow = "hidden";
+    }
+    hostState.count += 1;
     target.appendChild(dot);
-    dot.addEventListener("animationend", () => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
       dot.remove();
-      if (!target.querySelector(".ripple")) {
-        target.style.overflow = prevOverflow;
-        if (restorePos) target.style.position = "";
+      const cur = rippleHosts.get(target);
+      if (!cur) return;
+      cur.count = Math.max(0, cur.count - 1);
+      if (cur.count === 0 && !target.querySelector(".ripple")) {
+        target.style.overflow = cur.prevOverflow;
+        if (cur.changedPosition) target.style.position = cur.prevPosition;
+        rippleHosts.delete(target);
       }
-    }, { once: true });
+    };
+    dot.addEventListener("animationend", finish, { once: true });
+    dot.addEventListener("animationcancel", finish, { once: true });
     if (target.classList.contains("send-btn")) {
       target.classList.remove("fired"); void target.offsetWidth; target.classList.add("fired");
     }
@@ -67,7 +114,11 @@ export function installRipples(): () => void {
   return () => document.removeEventListener("pointerdown", onDown);
 }
 
-type ViewTransitionDocument = Document & { startViewTransition?: (update: () => void) => { finished: Promise<void> } };
+type ViewTransitionDocument = Document & { startViewTransition?: (update: () => void) => {
+  ready?: Promise<void>;
+  updateCallbackDone?: Promise<void>;
+  finished: Promise<void>;
+} };
 /**
  * Runs a navigation inside a View Transition at 华丽 (where the WebView has the
  * API); otherwise just runs it. `prepare` can name shared elements in the new page.
@@ -84,11 +135,14 @@ export function withViewTransition(direction: "push" | "pop", update: () => void
   root.dataset.vt = direction;
   try {
     const vt = doc.startViewTransition(() => { update(); prepare?.(); });
+    // These promises can reject even when their properties were never accessed.
+    void vt.ready?.catch(() => {});
+    void vt.updateCallbackDone?.catch(() => {});
     void vt.finished.finally(() => {
       delete root.dataset.vt;
       delete root.dataset.bookOpen;
       document.querySelectorAll<HTMLElement>("[data-vt-named]").forEach((el) => { el.style.viewTransitionName = ""; delete el.dataset.vtNamed; });
-    });
+    }).catch(() => {}); // A skipped or timed-out animation must not leave an unhandled rejection.
   } catch {
     delete root.dataset.vt;
     delete root.dataset.bookOpen;

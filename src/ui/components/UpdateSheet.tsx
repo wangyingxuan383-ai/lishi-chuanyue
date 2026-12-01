@@ -1,7 +1,7 @@
 // In-app update: the new version's notes, then download → verify →
 // install on Android. On Windows, prefers direct installer (.msi / -setup.exe)
 // while cleanly showing release notes when only an Android .apk is published.
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { Repo } from "../../engine/db/repo";
 import { type Platform, type UpdatePackageStatus } from "../../platform";
@@ -304,6 +304,7 @@ export function UpdateSheet({ release, onClose }: { release: ReleaseInfo; onClos
     install,
   } = useUpdateSheetController({ repo: game.repo, platform, release, toast });
   const [autoUpdate, setAutoUpdate] = useState(false);
+  const autoUpdateReq = useRef(0);
 
   useEffect(() => {
     void game.repo.getSetting<boolean>("autoUpdate", false).then((v) => setAutoUpdate(v === true)).catch(() => {});
@@ -412,10 +413,23 @@ export function UpdateSheet({ release, onClose }: { release: ReleaseInfo; onClos
   }
 
   const toggleAutoUpdate = (next: boolean) => {
+    const prev = autoUpdate;
+    const seq = ++autoUpdateReq.current;
     setAutoUpdate(next);
-    void game.repo.setSetting("autoUpdate", next).then(() => {
-      if (next) void store.autoPrepare().catch(() => {});
-    });
+    void game.repo.setSetting("autoUpdate", next).then(
+      () => {
+        if (seq === autoUpdateReq.current && next) {
+          void store.autoPrepare().catch(() => {});
+        }
+      },
+      (err: unknown) => {
+        if (seq === autoUpdateReq.current) {
+          setAutoUpdate(prev);
+        }
+        const raw = err instanceof Error ? err.message.trim() : "";
+        toast(raw && /[\u4e00-\u9fff]/.test(raw) ? raw : "没能保存自动更新设置，请稍后再试");
+      },
+    );
   };
 
   return <Sheet title={`新版本 ${release.version}`} onClose={onClose}>

@@ -637,25 +637,178 @@ fn window(text: &str, keys: &Keys, cap: usize) -> (String, usize, usize) {
     best.unwrap_or_else(|| slice(text, 0, cap))
 }
 
+/// Merges route-valid unmerged trailing `progress.outlines` (`from > scope_to`, where `scope_to`
+/// defaults to `-1` when unset) onto an active `story` note (`H5` even-chapter gap before the
+/// 2-chapter LLM merge runs). Returns `(merged_content, outlines, updated_priority_order)`.
+pub(crate) fn merge_story_trailing_outlines(
+    content: &str,
+    scope: &Value,
+    progress: &Value,
+    existing_outlines: Option<&[Value]>,
+    existing_priority_order: Option<&[Value]>,
+    carried: bool,
+    route_nodes: Option<&HashSet<String>>,
+) -> (String, Vec<Value>, Option<Vec<usize>>) {
+    let scope_to = scope.get("to").and_then(Value::as_i64).unwrap_or(-1);
+    let mut outlines: Vec<Value> = existing_outlines.map(|s| s.to_vec()).unwrap_or_default();
+    let mut seen: HashSet<(i64, i64, String)> = outlines
+        .iter()
+        .filter_map(|o| {
+            let from = o.get("from").and_then(Value::as_i64)?;
+            let to = o.get("to").and_then(Value::as_i64).unwrap_or(from);
+            let txt = o.get("text").and_then(Value::as_str)?.trim().to_owned();
+            (!txt.is_empty()).then_some((from, to, txt))
+        })
+        .collect();
+    let mut candidates: Vec<(i64, i64, i64, &Value, String)> = progress["outlines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| {
+            let from = o.get("from").and_then(Value::as_i64)?;
+            if from <= scope_to {
+                return None;
+            }
+            let to = o.get("to").and_then(Value::as_i64).unwrap_or(from);
+            let batch = o.get("batch").and_then(Value::as_i64).unwrap_or(0);
+            let txt = o.get("text").and_then(Value::as_str)?.trim().to_owned();
+            if txt.is_empty() {
+                return None;
+            }
+            let to_node = o
+                .get("toNode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if !carried {
+                if let Some(anchor) = to_node {
+                    if route_nodes.is_some_and(|r| !r.contains(anchor)) {
+                        return None;
+                    }
+                }
+            }
+            Some((from, to, batch, o, txt))
+        })
+        .collect();
+    candidates.sort_by_key(|(from, to, batch, _, _)| (*from, *to, *batch));
+
+    let base_lines: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut merged_content = content.trim_end().to_owned();
+    let mut appended_any = false;
+    for (from, to, _, raw_outline, txt) in candidates {
+        if !seen.insert((from, to, txt.clone())) {
+            continue;
+        }
+        outlines.push(raw_outline.clone());
+        if !merged_content.contains(&txt) {
+            if !merged_content.is_empty() {
+                merged_content.push('\n');
+            }
+            merged_content.push_str(&txt);
+            appended_any = true;
+        }
+    }
+
+    let updated_prio = if appended_any {
+        let final_lines: Vec<&str> = merged_content
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let added_start = base_lines.len().min(final_lines.len());
+        let has_notice = final_lines
+            .first()
+            .is_some_and(|l| l.starts_with("【部分札记】"));
+        let mut order: Vec<usize> = Vec::with_capacity(final_lines.len());
+        let mut used_idx = BTreeSet::new();
+        if has_notice {
+            used_idx.insert(0);
+            order.push(0);
+        }
+        for idx in (added_start..final_lines.len()).rev() {
+            if used_idx.insert(idx) {
+                order.push(idx);
+            }
+        }
+        if let Some(prev) = existing_priority_order {
+            for v in prev.iter().filter_map(Value::as_u64).map(|n| n as usize) {
+                if v < final_lines.len() && used_idx.insert(v) {
+                    order.push(v);
+                }
+            }
+        }
+        for idx in (0..final_lines.len()).rev() {
+            if used_idx.insert(idx) {
+                order.push(idx);
+            }
+        }
+        Some(order)
+    } else {
+        existing_priority_order.map(|prev| {
+            prev.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| n as usize)
+                .collect()
+        })
+    };
+
+    (merged_content, outlines, updated_prio)
+}
+
 /// Notes guide writing but never enter `excerpts`, so reading one is not reading the original.
 pub fn read_notes(db: &Connection, plan: &RunPlan, query: &str) -> Result<Value> {
     let book = plan.reading_source()["bookId"].as_str();
+    let mut route_nodes = HashSet::new();
+    if !plan.world_id.is_empty() && !plan.head_id.is_empty() {
+        let mut route_stmt = db.prepare(
+            "WITH RECURSIVE route(id,parent_id) AS (
+                SELECT id,parent_id FROM nodes WHERE world_id=?1 AND id=?2
+                UNION SELECT n.id,n.parent_id FROM nodes n JOIN route r ON n.id=r.parent_id WHERE n.world_id=?1
+             ) SELECT id FROM route",
+        )?;
+        for id in route_stmt.query_map(params![plan.world_id, plan.head_id], |r| r.get::<_, String>(0))? {
+            route_nodes.insert(id?);
+        }
+    }
     let mut statement = db.prepare(
         "WITH RECURSIVE route(id,parent_id) AS (
             SELECT id,parent_id FROM nodes WHERE world_id=?2 AND id=?3
             UNION SELECT n.id,n.parent_id FROM nodes n JOIN route r ON n.id=r.parent_id WHERE n.world_id=?2
          )
-         SELECT id,kind,title,scope_json,content,refs_json,world_id,'book' AS source,0 AS stale,updated_at
+         SELECT id,kind,title,scope_json,content,refs_json,world_id,'book' AS source,0 AS stale,'{}' AS progress_json,NULL AS origin_world_id,updated_at
          FROM canon_notes WHERE book_id=?1 AND active=1 AND status='done' AND TRIM(content)<>'' AND (world_id IS NULL OR world_id=?2)
          UNION ALL
-         SELECT id,kind,title,scope_json,content,refs_json,world_id,'story',json_extract(scope_json,'$.staleFrom') IS NOT NULL,updated_at
-         FROM story_notes WHERE world_id=?2 AND active=1 AND status='done' AND TRIM(content)<>''
+         SELECT id,kind,title,scope_json,content,refs_json,world_id,'story',json_extract(scope_json,'$.staleFrom') IS NOT NULL,progress_json,origin_world_id,updated_at
+         FROM story_notes WHERE world_id=?2 AND active=1 AND status='done'
+         AND (TRIM(content)<>'' OR (json_valid(progress_json) AND COALESCE(json_array_length(progress_json,'$.outlines'),0)>0))
          AND (origin_world_id IS NOT NULL OR COALESCE(json_extract(progress_json,'$.routeNode'),json_extract(scope_json,'$.toNode'),'') IN ('',?3)
               OR EXISTS (SELECT 1 FROM route WHERE route.id=COALESCE(json_extract(progress_json,'$.routeNode'),json_extract(scope_json,'$.toNode'))))
+         AND (origin_world_id IS NOT NULL OR NOT EXISTS (
+              SELECT 1 FROM json_each(progress_json,'$.outlines') AS outline
+              WHERE COALESCE(json_extract(outline.value,'$.toNode'),'')<>''
+                AND NOT EXISTS (SELECT 1 FROM route WHERE route.id=json_extract(outline.value,'$.toNode'))))
          ORDER BY updated_at DESC, id"
     )?;
     let rows = statement
-        .query_map(params![book, plan.world_id, plan.head_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, String>(7)?, r.get::<_, bool>(8)?)))?
+        .query_map(params![book, plan.world_id, plan.head_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, bool>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, Option<String>>(10)?,
+            ))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let query = query.trim();
     let words: Vec<&str> = query.split(|c: char| c.is_whitespace() || "，、,；;。".contains(c)).filter(|w| !w.is_empty()).collect();
@@ -672,17 +825,45 @@ pub fn read_notes(db: &Connection, plan: &RunPlan, query: &str) -> Result<Value>
     let story_only_scope = source_mode == Some("story");
     let book_only_scope =
         source_mode == Some("book") || (source_mode == Some("chapters") && !agent_scoped);
-    let rows: Vec<_> = rows.into_iter().filter(|(id,kind,_,scope,_,refs,world,source,_)| {
-        if let Some(ids) = &chosen {
-            if !ids.contains(id) { return false; }
-            // In notes mode, `range` bounds original-text lookups only; never drop chosen story or empty-ref notes.
-            return source == "story"
-                || note_within_scope(kind,scope,refs,through,world.as_deref()==Some(plan.world_id.as_str()));
+    let rows: Vec<_> = rows.into_iter().filter_map(|(id,kind,title,scope,raw_content,refs,world,source,stale,progress_raw,origin_world_id)| {
+        let passes = if let Some(ids) = &chosen {
+            if !ids.contains(&id) {
+                false
+            } else {
+                // In notes mode, `range` bounds original-text lookups only; never drop chosen story or empty-ref notes.
+                source == "story"
+                    || note_within_scope(&kind,&scope,&refs,through,world.as_deref()==Some(plan.world_id.as_str()))
+            }
+        } else if source == "story" {
+            !book_only_scope
+        } else if story_only_scope {
+            false
+        } else {
+            note_within_scope(&kind,&scope,&refs,through,world.as_deref()==Some(plan.world_id.as_str()))
+                && range.is_none_or(|(from, to)| note_within_range(&kind,&scope,&refs,from,to))
+        };
+        if !passes {
+            return None;
         }
-        if source == "story" { return !book_only_scope; }
-        if story_only_scope { return false; }
-        note_within_scope(kind,scope,refs,through,world.as_deref()==Some(plan.world_id.as_str()))
-            && range.is_none_or(|(from, to)| note_within_range(kind,scope,refs,from,to))
+        let (content, outlines, priority_order) = if source == "story" {
+            let scope_val: Value = serde_json::from_str(&scope).unwrap_or_default();
+            let progress_val: Value = serde_json::from_str(&progress_raw).unwrap_or_default();
+            merge_story_trailing_outlines(
+                &raw_content,
+                &scope_val,
+                &progress_val,
+                None,
+                None,
+                origin_world_id.is_some(),
+                Some(&route_nodes),
+            )
+        } else {
+            (raw_content.clone(), Vec::new(), None)
+        };
+        if content.trim().is_empty() {
+            return None;
+        }
+        Some((id, kind, title, scope, raw_content, content, source, stale, outlines, priority_order))
     }).collect();
     let total = rows.len();
     let mut scored_rows: Vec<_> = rows
@@ -693,7 +874,7 @@ pub fn read_notes(db: &Connection, plan: &RunPlan, query: &str) -> Result<Value>
                 return Some((1u32, order, row));
             }
             let title_lower = row.2.to_lowercase();
-            let hay_lower = format!("{}\n{}\n{}", row.2, row.3, row.4).to_lowercase();
+            let hay_lower = format!("{}\n{}\n{}", row.2, row.3, row.5).to_lowercase();
             let mut score = 0u32;
             for w in &words {
                 let wl = w.to_lowercase();
@@ -718,15 +899,45 @@ pub fn read_notes(db: &Connection, plan: &RunPlan, query: &str) -> Result<Value>
     }
     let mut remaining = budget(plan);
     let mut notes = vec![];
-    for (_, _, (id, kind, title, _scope, content, _, _, source, stale)) in scored_rows {
+    for (_, _, (id, kind, title, _scope, raw_content, content, source, stale, outlines, priority_order)) in scored_rows {
         // An empty query lists what exists; a query returns the notes themselves (or focused excerpts).
-        let body = if query.is_empty() { slice(&content, 0, 160).0 } else { content.clone() };
-        let value = json!({"id":id,"kind":kind,"title":title,"content":body,"source":source,"stale":stale,"partial":units(&body) < units(&content)});
+        // When a story note has unmerged trailing chapter outlines (H5), preserve them in `body` even on empty query!
+        let body = if query.is_empty() {
+            if source == "story" && !outlines.is_empty() && units(&content) > 160 {
+                let trailing_text: Vec<&str> = outlines
+                    .iter()
+                    .filter_map(|o| o["text"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .collect();
+                let head_part = slice(&raw_content, 0, 160).0;
+                if head_part.trim().is_empty() {
+                    slice(&trailing_text.join("\n"), 0, 480).0
+                } else {
+                    format!("{}\n{}", head_part.trim_end(), slice(&trailing_text.join("\n"), 0, 480).0)
+                }
+            } else {
+                slice(&content, 0, 160).0
+            }
+        } else {
+            content.clone()
+        };
+        let mut value = json!({"id":id,"kind":kind,"title":title,"content":body,"source":source,"stale":stale,"partial":units(&body) < units(&content)});
+        if source == "story" {
+            value["outlines"] = Value::Array(outlines.clone());
+            if let Some(ref po) = priority_order {
+                value["priorityOrder"] = json!(po);
+            }
+        }
         let size = cost(&value);
         if size > remaining {
             if remaining > 400 {
                 let (excerpt_body, _, _) = window(&content, &keys, remaining - 200);
-                let excerpt = json!({"id":id,"kind":kind,"title":title,"content":excerpt_body,"source":source,"stale":stale,"partial":true});
+                let mut excerpt = json!({"id":id,"kind":kind,"title":title,"content":excerpt_body,"source":source,"stale":stale,"partial":true});
+                if source == "story" {
+                    excerpt["outlines"] = Value::Array(outlines);
+                    if let Some(po) = priority_order {
+                        excerpt["priorityOrder"] = json!(po);
+                    }
+                }
                 let excerpt_size = cost(&excerpt);
                 if excerpt_size <= remaining {
                     remaining -= excerpt_size;
@@ -1727,6 +1938,9 @@ mod tests {
         let chosen_ids: Vec<&str> = chosen_reads["notes"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap()).collect();
         assert!(chosen_ids.contains(&"b") && chosen_ids.contains(&"q") && chosen_ids.contains(&"s"), "{chosen_reads}");
         assert!(!chosen_ids.contains(&"c"), "past through must stay excluded: {chosen_reads}");
+        db.execute("UPDATE story_notes SET progress_json=? WHERE id='s'", [json!({"outlines":[{"batch":0,"from":1,"to":1,"text":"另一条路线的细纲","toNode":"off-route"}]}).to_string()]).unwrap();
+        let after_outline = read_notes(&db, &plan, "青铜钥匙").unwrap();
+        assert!(!after_outline["notes"].as_array().unwrap().iter().any(|n| n["id"] == "s"), "off-route pending outline must not be offered: {after_outline}");
         plan.state["source"]["through"] = Value::Null;
         // A range of chapters reads only the notes about those chapters.
         plan.meta["sourceScope"] = json!({"mode":"chapters","from":4,"to":6});

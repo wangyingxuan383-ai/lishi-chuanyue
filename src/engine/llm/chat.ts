@@ -2,6 +2,7 @@
 // Parsing is deliberately lenient: unknown fields are ignored, and a single
 // non-streamed JSON body (some relays ignore `stream`) is accepted too.
 import type { Json, Platform, StreamErrorKind, StreamEvent } from "../../platform";
+import { extractCachedTokens } from "../usage";
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
@@ -36,6 +37,15 @@ export interface ToolCallDelta {
 export interface ChatUsage {
   promptTokens: number | null;
   completionTokens: number | null;
+  cachedTokens?: number | null;
+}
+
+export type ChatErrorKind = StreamErrorKind | "empty" | "invalid_stream" | "refused" | "auth" | "quota";
+
+export interface ChunkStreamError {
+  kind: ChatErrorKind;
+  status?: number;
+  message: string;
 }
 
 export interface ChunkDelta {
@@ -44,8 +54,82 @@ export interface ChunkDelta {
   finishReason: string | null;
   usage: ChatUsage | null;
   failed?: boolean;
+  streamError?: ChunkStreamError;
   /** Present only when this payload includes supported tool-call fragments. */
   toolCalls?: ToolCallDelta[];
+}
+
+/** Classifies an in-band SSE `error` payload so deterministic refusals/auth/quota/400 errors are not retried as transient `"stream"` drops (R43 A10). */
+export function classifyChunkError(rawError: unknown): ChunkStreamError {
+  const obj = rawError && typeof rawError === "object" && !Array.isArray(rawError)
+    ? (rawError as Record<string, unknown>)
+    : null;
+  const rawCode = obj?.code;
+  const rawStatus =
+    typeof obj?.status === "number"
+      ? obj.status
+      : typeof rawCode === "number"
+        ? rawCode
+        : typeof rawCode === "string" && /^\d{3}$/.test(rawCode.trim())
+          ? Number(rawCode.trim())
+          : undefined;
+  const status = rawStatus !== undefined && Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599
+    ? rawStatus
+    : undefined;
+  const codeStr = typeof rawCode === "string" ? rawCode.trim().toLowerCase() : "";
+  const typeStr = typeof obj?.type === "string" ? obj.type.trim().toLowerCase() : "";
+  const msgStr = (typeof rawError === "string" ? rawError : typeof obj?.message === "string" ? obj.message : "").trim();
+  const combined = `${codeStr} ${typeStr} ${msgStr}`.toLowerCase();
+
+  if (
+    /content[_ -]?filter|content[_ -]?policy|moderation|safety|prohibited|recitation|data_inspection_failed|input_text_sensitive|output_text_sensitive|sensitive[_ -]?words?|敏感|内容安全|违规|审核/.test(
+      combined,
+    )
+  ) {
+    return { kind: "refused", ...(status !== undefined ? { status } : {}), message: msgStr || "AI 服务因内容安全策略中断了回复" };
+  }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    /invalid[_ -]?api[_ -]?key|authentication[_ -]?error|permission[_ -]?error|unauthorized|forbidden|api[_ -]?key[_ -]?invalid/.test(
+      combined,
+    )
+  ) {
+    return { kind: "auth", status: status ?? 401, message: msgStr || "API Key 无效或没有权限" };
+  }
+
+  const isRateLimit =
+    status === 429 &&
+    !/insufficient[_ -]?quota|billing|arrears|balance|余额不足|欠费/.test(combined);
+  if (
+    !isRateLimit &&
+    (status === 402 ||
+      /insufficient[_ -]?quota|billing[_ -]?hard[_ -]?limit|billing[_ -]?not[_ -]?active|billing|arrears|insufficient[_ -]?balance|余额不足|欠费/.test(
+        combined,
+      ))
+  ) {
+    return { kind: "quota", status: status ?? 402, message: msgStr || "服务额度不足或账户欠费" };
+  }
+
+  if (
+    status === 400 ||
+    status === 404 ||
+    status === 413 ||
+    status === 422 ||
+    typeStr === "invalid_request_error" ||
+    codeStr === "invalid_request_error" ||
+    codeStr === "model_not_found" ||
+    CONTEXT_WINDOW_MARKERS.some((marker) => combined.includes(marker))
+  ) {
+    return { kind: "http", status: status ?? 400, message: msgStr || "AI 服务没有接受这次请求" };
+  }
+
+  return {
+    kind: "stream",
+    ...(status !== undefined ? { status } : {}),
+    message: msgStr || "AI 服务在回复途中返回了错误",
+  };
 }
 
 /** Extracts what we need from one `data:` payload; null when it is not JSON. */
@@ -61,10 +145,17 @@ export function parseChunk(data: string): ChunkDelta | null {
   const part = choice?.delta ?? choice?.message ?? {};
   const text = (v: unknown) => (typeof v === "string" ? v : "");
   const tokens = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
-  const usage = value.usage && typeof value.usage === "object" && !Array.isArray(value.usage)
+  const rawUsage = value.usage && typeof value.usage === "object" && !Array.isArray(value.usage) ? value.usage : null;
+  const promptTokens = rawUsage ? tokens(rawUsage.prompt_tokens) : null;
+  const rawCached = rawUsage ? extractCachedTokens(rawUsage) : null;
+  const cachedTokens = rawCached !== null
+    ? (promptTokens !== null ? Math.min(promptTokens, rawCached) : rawCached)
+    : null;
+  const usage: ChatUsage | null = rawUsage
     ? {
-        promptTokens: tokens(value.usage.prompt_tokens),
-        completionTokens: tokens(value.usage.completion_tokens),
+        promptTokens,
+        completionTokens: tokens(rawUsage.completion_tokens),
+        ...(cachedTokens !== null ? { cachedTokens } : {}),
       }
     : null;
   const toolCalls: ToolCallDelta[] = Array.isArray(part.tool_calls) ? part.tool_calls.flatMap((call: unknown, position: number) => {
@@ -83,7 +174,7 @@ export function parseChunk(data: string): ChunkDelta | null {
     reasoning: text(part.reasoning_content) || text(part.reasoning),
     finishReason: text(part.refusal).trim() ? "content_filter" : typeof choice?.finish_reason === "string" ? choice.finish_reason : null,
     usage,
-    ...(value.error != null ? { failed: true } : {}),
+    ...(value.error != null ? { failed: true, streamError: classifyChunkError(value.error) } : {}),
     ...(toolCalls.length ? { toolCalls } : {}),
   };
 }
@@ -108,7 +199,7 @@ export interface ChatResult {
 
 export class ChatError extends Error {
   constructor(
-    readonly kind: StreamErrorKind | "empty" | "invalid_stream",
+    readonly kind: ChatErrorKind,
     readonly status?: number,
     readonly partial = "",
     detail?: string,
@@ -310,7 +401,15 @@ export function streamChat(platform: Platform, request: ChatRequest, callbacks: 
       if (!chunk) return;
       if (chunk.failed) {
         ended = true;
-        fail(new ChatError("stream", undefined, text || (calls.size ? "[tool]" : ""), "AI 服务在回复途中返回了错误"));
+        const classified = chunk.streamError ?? { kind: "stream" as const, message: "AI 服务在回复途中返回了错误" };
+        fail(
+          new ChatError(
+            classified.kind,
+            classified.status,
+            text || (calls.size ? "[tool]" : ""),
+            classified.message,
+          ),
+        );
         return;
       }
       if (chunk.reasoning && !text && !thinking) {
@@ -343,10 +442,18 @@ export function streamChat(platform: Platform, request: ChatRequest, callbacks: 
         calls.set(delta.index, call);
       }
       if (finishReason !== "content_filter") finishReason = chunk.finishReason ?? finishReason;
-      if (chunk.usage) usage = {
-        promptTokens: chunk.usage.promptTokens ?? usage?.promptTokens ?? null,
-        completionTokens: chunk.usage.completionTokens ?? usage?.completionTokens ?? null,
-      };
+      if (chunk.usage) {
+        const nextPrompt = chunk.usage.promptTokens ?? usage?.promptTokens ?? null;
+        const rawCached = chunk.usage.cachedTokens ?? usage?.cachedTokens;
+        const nextCached = rawCached !== undefined && rawCached !== null
+          ? (nextPrompt !== null ? Math.min(nextPrompt, rawCached) : rawCached)
+          : undefined;
+        usage = {
+          promptTokens: nextPrompt,
+          completionTokens: chunk.usage.completionTokens ?? usage?.completionTokens ?? null,
+          ...(nextCached !== undefined ? { cachedTokens: nextCached } : {}),
+        };
+      }
     } else if (event.type === "done") {
       ended = true;
       if (rawText) {

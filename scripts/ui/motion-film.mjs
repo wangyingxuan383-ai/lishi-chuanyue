@@ -10,7 +10,8 @@ import { launchBrowser } from "./browser.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const origin = "http://127.0.0.1:1421";
-const [style = "scroll", theme = "paper"] = process.argv.slice(2);
+const [style = "scroll", theme = "paper", motion = "rich"] = process.argv.slice(2);
+const prefix = motion === "rich" ? `${style}-${theme}` : `${style}-${theme}-${motion}`;
 const out = path.join(root, "output/playwright/motion-film");
 fs.mkdirSync(out, { recursive: true });
 const marker = await (await fetch(`${origin}/__ui-isolation`)).json();
@@ -32,11 +33,11 @@ await cdp.send("Animation.enable");
 async function look(home) {
   await page.goto(`${origin}/`, { waitUntil: "domcontentloaded", timeout: 180_000 });
   await page.waitForFunction(() => window.__lishi?.game, null, { timeout: 180_000 });
-  await page.evaluate(async ({ style, theme, home }) => {
+  await page.evaluate(async ({ style, theme, home, motion }) => {
     const repo = window.__lishi.game.repo;
-    await repo.setSetting("reading", { ...(await repo.getSetting("reading", {})), style, theme, motion: "rich", home });
+    await repo.setSetting("reading", { ...(await repo.getSetting("reading", {})), style, theme, motion, home });
     localStorage.setItem("lishi.style", style); localStorage.setItem("lishi.theme", theme);
-  }, { style, theme, home });
+  }, { style, theme, home, motion });
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.locator(".world-open:visible, .shelf-book:visible").first().waitFor();
   await page.waitForTimeout(2000);
@@ -48,7 +49,7 @@ async function film(name, act) {
   await act();
   const start = Date.now();
   for (let i = 0; i < FRAMES; i++) {
-    const file = path.join(out, `${style}-${theme}-${name}-${String(i).padStart(2, "0")}.png`);
+    const file = path.join(out, `${prefix}-${name}-${String(i).padStart(2, "0")}.png`);
     await page.screenshot({ path: file, scale: "css" });
     frames.push(file);
     const next = start + (i + 1) * STEP * SLOW;
@@ -60,7 +61,7 @@ async function film(name, act) {
   await sheet.setViewportSize({ width: 7 * 200, height: Math.ceil(FRAMES / 7) * 450 });
   await sheet.setContent(`<body style="margin:0;background:#222;display:grid;grid-template-columns:repeat(7,200px);font:12px sans-serif;color:#ddd">${frames.map((f, i) => `<figure style="margin:0;position:relative"><img src="data:image/png;base64,${fs.readFileSync(f).toString("base64")}" style="width:200px;height:434px;object-fit:cover;display:block"><figcaption style="position:absolute;top:4px;left:4px;background:#000a;padding:1px 4px">${i * STEP} ms</figcaption></figure>`).join("")}</body>`);
   await sheet.waitForTimeout(500);
-  await sheet.screenshot({ path: path.join(out, `${style}-${theme}-${name}.png`), fullPage: true });
+  await sheet.screenshot({ path: path.join(out, `${prefix}-${name}.png`), fullPage: true });
   await sheet.close();
   for (const f of frames) fs.rmSync(f);
   console.log(name);

@@ -376,20 +376,85 @@ pub(crate) fn get_persona_db(db: &Connection, raw_id: &str) -> Result<Option<Val
     Ok(BUILTINS.iter().find(|b| b.id == id).map(builtin_value))
 }
 
+fn derive_historical_persona_name(fallback_title: Option<&str>) -> String {
+    if let Some(raw) = fallback_title.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(inner) = raw
+            .strip_prefix('与')
+            .and_then(|s| s.strip_suffix("的对话"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return inner.to_owned();
+        }
+        if raw != "新对话" && raw != "Agent 助手" {
+            return raw.chars().take(24).collect();
+        }
+    }
+    "历史角色".to_owned()
+}
+
+pub(crate) fn extract_persona_bound_line_id(persona: &Value, world_id: &str) -> Option<String> {
+    if world_id.is_empty() {
+        return None;
+    }
+    let source_world = persona["sourceWorldId"].as_str().filter(|s| !s.is_empty());
+    if let Some(sw) = source_world {
+        if sw != world_id {
+            return None;
+        }
+    }
+    if let Some(explicit) = persona
+        .get("boundLineId")
+        .or_else(|| persona["metadata"].get("boundLineId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let pid = persona["id"].as_str().unwrap_or("");
+        if source_world == Some(world_id) || pid.starts_with(&format!("npc:{world_id}:")) {
+            return Some(explicit.to_owned());
+        }
+    }
+    let pid = persona["id"].as_str().unwrap_or("");
+    let parts: Vec<&str> = pid.split(':').collect();
+    if parts.len() >= 4 && parts[0] == "npc" && parts[1] == world_id && !parts[2].is_empty() {
+        return Some(parts[2].to_owned());
+    }
+    None
+}
+
 pub(crate) fn resolve_persona_db(
     db: &Connection,
     raw_id: &str,
     snapshot: Option<&Value>,
 ) -> Result<Value> {
+    resolve_persona_for_session_db(db, raw_id, snapshot, None)
+}
+
+pub(crate) fn resolve_persona_for_session_db(
+    db: &Connection,
+    raw_id: &str,
+    snapshot: Option<&Value>,
+    fallback_title: Option<&str>,
+) -> Result<Value> {
     let id = normalize_persona_id(raw_id);
     if let Some(found) = get_persona_db(db, id)? {
         return Ok(found);
     }
-    if let Some(snap) = snapshot.filter(|v| v.is_object() && v["name"].is_string()) {
-        return Ok(json!({
+    if let Some(snap) = snapshot.filter(|v| {
+        v.is_object()
+            && v["name"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+    }) {
+        let bound_line_id = snap["boundLineId"].as_str().filter(|s| !s.is_empty());
+        let mut metadata = json!({});
+        if let Some(lid) = bound_line_id {
+            metadata["boundLineId"] = lid.into();
+        }
+        let mut out = json!({
             "id": id,
-            "name": snap["name"].as_str().unwrap_or("已删除人格"),
-            "avatar": snap["avatar"].as_str().unwrap_or("伴"),
+            "name": snap["name"].as_str().unwrap_or("历史角色"),
+            "avatar": snap["avatar"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("伴"),
             "tagline": snap["tagline"].as_str().unwrap_or(""),
             "roleKind": snap["roleKind"].as_str().unwrap_or("assistant"),
             "systemPrompt": snap["systemPrompt"].as_str().unwrap_or("请自然友好地与用户对话。"),
@@ -398,6 +463,49 @@ pub(crate) fn resolve_persona_db(
             "styleNotes": snap["styleNotes"].as_str().unwrap_or(""),
             "memoryScope": snap["memoryScope"].as_str().unwrap_or("persona"),
             "pureRoleplay": snap["pureRoleplay"].as_bool().unwrap_or(false),
+            "sourceWorldId": snap.get("sourceWorldId").filter(|v| v.is_string()).cloned().unwrap_or(Value::Null),
+            "sourcePersonId": Value::Null,
+            "sourceHeadId": Value::Null,
+            "sortOrder": 999,
+            "builtin": false,
+            "customized": false,
+            "metadata": metadata,
+            "createdAt": BUILTIN_EPOCH,
+            "updatedAt": BUILTIN_EPOCH,
+        });
+        if let Some(lid) = bound_line_id {
+            out["boundLineId"] = lid.into();
+        }
+        return Ok(out);
+    }
+    if !is_builtin_persona_id(id) {
+        let hist_name = derive_historical_persona_name(fallback_title);
+        let avatar = if hist_name == "历史角色" {
+            "伴".to_owned()
+        } else {
+            hist_name
+                .chars()
+                .next()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "伴".to_owned())
+        };
+        let role_kind = if id.starts_with("npc:") {
+            "npc"
+        } else {
+            "roleplay"
+        };
+        return Ok(json!({
+            "id": id,
+            "name": hist_name,
+            "avatar": avatar,
+            "tagline": "已删除的历史人格",
+            "roleKind": role_kind,
+            "systemPrompt": format!("你是「{hist_name}」，请延续此前对话中的身份与语气自然回应。"),
+            "greeting": "",
+            "starters": [],
+            "styleNotes": "",
+            "memoryScope": "persona",
+            "pureRoleplay": true,
             "sourceWorldId": Value::Null,
             "sourcePersonId": Value::Null,
             "sourceHeadId": Value::Null,
@@ -413,6 +521,12 @@ pub(crate) fn resolve_persona_db(
 }
 
 fn persona_snapshot(persona: &Value) -> Value {
+    let bound_line_id = persona
+        .get("boundLineId")
+        .or_else(|| persona["metadata"].get("boundLineId"))
+        .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+        .cloned()
+        .unwrap_or(Value::Null);
     json!({
         "name": persona["name"],
         "avatar": persona["avatar"],
@@ -422,6 +536,8 @@ fn persona_snapshot(persona: &Value) -> Value {
         "styleNotes": persona["styleNotes"],
         "memoryScope": persona["memoryScope"],
         "pureRoleplay": persona["pureRoleplay"],
+        "sourceWorldId": persona.get("sourceWorldId").cloned().unwrap_or(Value::Null),
+        "boundLineId": bound_line_id,
     })
 }
 
@@ -996,11 +1112,12 @@ pub(crate) fn load_pi_tasks_summary(
 }
 
 pub(crate) fn next_message_seq_tx(tx: &Transaction<'_>, session_id: &str) -> Result<i64> {
-    Ok(tx.query_row(
-        "SELECT COALESCE(MAX(seq), 0) + 1 FROM companion_messages WHERE session_id=?1",
+    let max_seq: Option<i64> = tx.query_row(
+        "SELECT MAX(seq) FROM companion_messages WHERE session_id=?1",
         [session_id],
         |r| r.get(0),
-    )?)
+    )?;
+    Ok(max_seq.unwrap_or(0).saturating_add(1))
 }
 
 pub(crate) fn heal_orphan_streaming_db(
@@ -1234,6 +1351,31 @@ impl CompanionStore {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::maintenance::guard(&tx)?;
         ensure_schema_db(&tx)?;
+        if !is_builtin_persona_id(id) {
+            if let Some(existing) = get_persona_db(&tx, id)? {
+                let snap = persona_snapshot(&existing);
+                let sess_rows: Vec<(String, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, metadata_json FROM companion_sessions WHERE persona_id=?1",
+                    )?;
+                    let mapped = stmt
+                        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    mapped
+                };
+                for (sid, raw_meta) in sess_rows {
+                    let mut meta = parse_json_or(&raw_meta, json!({}));
+                    if !meta.is_object() {
+                        meta = json!({});
+                    }
+                    meta["personaSnapshot"] = snap.clone();
+                    tx.execute(
+                        "UPDATE companion_sessions SET metadata_json=?1 WHERE id=?2",
+                        params![meta.to_string(), sid],
+                    )?;
+                }
+            }
+        }
         let removed = tx.execute("DELETE FROM companion_personas WHERE id=?1", [id])?;
         if is_builtin_persona_id(id) {
             tx.commit()?;
@@ -1509,7 +1651,8 @@ impl CompanionStore {
                         book_scope_json,pi_session_id,active_leaf_id,summary_text,summary_up_to_msg_id,
                         pinned,archived,metadata_json,created_at,updated_at
                  FROM companion_sessions
-                 WHERE (?1=1 OR archived=0) AND (?2 IS NULL OR bound_world_id=?2)",
+                 WHERE (?1=1 OR archived=0) AND (?2 IS NULL OR bound_world_id=?2)
+                 ORDER BY pinned DESC, updated_at DESC, id ASC",
             )?;
             let rows = stmt
                 .query_map(params![i64::from(include_archived), world_filter], read_session_row)?
@@ -1523,7 +1666,8 @@ impl CompanionStore {
                 "SELECT p.id,p.world_id,p.line_id,p.title,p.created_at,p.updated_at
                  FROM pi_sessions p
                  WHERE (?1 IS NULL OR p.world_id=?1)
-                   AND NOT EXISTS (SELECT 1 FROM companion_sessions c WHERE c.pi_session_id=p.id)",
+                   AND NOT EXISTS (SELECT 1 FROM companion_sessions c WHERE c.pi_session_id=p.id)
+                 ORDER BY p.updated_at DESC, p.id ASC",
             )?;
             let legacy_rows = stmt
                 .query_map([world_filter], |r| {
@@ -1564,6 +1708,21 @@ impl CompanionStore {
         }
 
         if !q_lower.is_empty() {
+            let persona_names: HashMap<String, String> = list_personas_db(&db)?
+                .into_iter()
+                .filter_map(|p| {
+                    let pid = p["id"].as_str()?.to_owned();
+                    let pname = p["name"].as_str()?.to_lowercase();
+                    Some((pid, pname))
+                })
+                .collect();
+            let has_pi_tasks = table_exists(&db, "pi_tasks").unwrap_or(false);
+            let mut msg_stmt =
+                db.prepare("SELECT content FROM companion_messages WHERE session_id=?1")?;
+            let mut pi_stmt = has_pi_tasks
+                .then(|| db.prepare("SELECT text FROM pi_tasks WHERE session_id=?1"))
+                .transpose()?;
+
             items.retain(|s| {
                 if s["title"]
                     .as_str()
@@ -1573,24 +1732,55 @@ impl CompanionStore {
                 {
                     return true;
                 }
+                let pid = s["personaId"].as_str().unwrap_or("");
+                if persona_names
+                    .get(pid)
+                    .is_some_and(|n| n.contains(&q_lower))
+                {
+                    return true;
+                }
+                if s["metadata"]["personaSnapshot"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.to_lowercase().contains(&q_lower))
+                {
+                    return true;
+                }
+                if s["summaryText"]
+                    .as_str()
+                    .is_some_and(|st| st.to_lowercase().contains(&q_lower))
+                {
+                    return true;
+                }
                 let sid = s["id"].as_str().unwrap_or("");
-                if let Some(pi_id) = sid.strip_prefix("pi:") {
-                    if table_exists(&db, "pi_tasks").unwrap_or(false) {
-                        return db
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM pi_tasks WHERE session_id=?1 AND instr(lower(text), ?2)>0)",
-                                params![pi_id, q_lower],
-                                |r| r.get::<_, bool>(0),
-                            )
-                            .unwrap_or(false);
+                if !sid.starts_with("pi:") {
+                    let msg_hit = msg_stmt
+                        .query_map([sid], |r| r.get::<_, String>(0))
+                        .map(|rows| {
+                            rows.filter_map(|r| r.ok())
+                                .any(|c| c.to_lowercase().contains(&q_lower))
+                        })
+                        .unwrap_or(false);
+                    if msg_hit {
+                        return true;
                     }
                 }
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM companion_messages WHERE session_id=?1 AND instr(lower(content), ?2)>0)",
-                    params![sid, q_lower],
-                    |r| r.get::<_, bool>(0),
-                )
-                .unwrap_or(false)
+                let linked_pi = sid
+                    .strip_prefix("pi:")
+                    .or_else(|| s["piSessionId"].as_str())
+                    .filter(|p| !p.is_empty());
+                if let (Some(pi_id), Some(stmt)) = (linked_pi, pi_stmt.as_mut()) {
+                    let pi_hit = stmt
+                        .query_map([pi_id], |r| r.get::<_, String>(0))
+                        .map(|rows| {
+                            rows.filter_map(|r| r.ok())
+                                .any(|t| t.to_lowercase().contains(&q_lower))
+                        })
+                        .unwrap_or(false);
+                    if pi_hit {
+                        return true;
+                    }
+                }
+                false
             });
         }
 
@@ -1599,10 +1789,18 @@ impl CompanionStore {
             let pb = b["pinned"].as_bool().unwrap_or(false);
             pb.cmp(&pa)
                 .then_with(|| {
-                    b["updatedAt"]
-                        .as_str()
-                        .unwrap_or("")
-                        .cmp(a["updatedAt"].as_str().unwrap_or(""))
+                    let ua = a["updatedAt"].as_str().unwrap_or("");
+                    let ub = b["updatedAt"].as_str().unwrap_or("");
+                    let ta = chrono::DateTime::parse_from_rfc3339(ua)
+                        .ok()
+                        .map(|d| d.timestamp_millis());
+                    let tb = chrono::DateTime::parse_from_rfc3339(ub)
+                        .ok()
+                        .map(|d| d.timestamp_millis());
+                    match (tb, ta) {
+                        (Some(mb), Some(ma)) if mb != ma => mb.cmp(&ma),
+                        _ => ub.cmp(ua),
+                    }
                 })
                 .then_with(|| {
                     a["id"]
@@ -1644,10 +1842,11 @@ impl CompanionStore {
         let active_run_id = active_run_for(&real_id);
         let _ = heal_orphan_streaming_db(&mut db, &real_id, active_run_id.as_deref());
         let mut session = get_session_db(&db, &real_id)?.unwrap_or(initial_session);
-        let persona = resolve_persona_db(
+        let persona = resolve_persona_for_session_db(
             &db,
             session["personaId"].as_str().unwrap_or(DEFAULT_PERSONA_ID),
             session["metadata"].get("personaSnapshot"),
+            session["title"].as_str(),
         )?;
         let all = load_session_messages_db(&db, &real_id)?;
         let (resolved_leaf, messages) =
@@ -1681,10 +1880,11 @@ impl CompanionStore {
         let db = self.0.lock()?;
         let mut session = get_session_db(&db, id)?.ok_or_else(|| invalid("找不到这段伴聊会话"))?;
         let real_id = session["id"].as_str().unwrap_or(id).to_owned();
-        let persona = resolve_persona_db(
+        let persona = resolve_persona_for_session_db(
             &db,
             session["personaId"].as_str().unwrap_or(DEFAULT_PERSONA_ID),
             session["metadata"].get("personaSnapshot"),
+            session["title"].as_str(),
         )?;
         let all = load_session_messages_db(&db, &real_id)?;
         let (resolved_leaf, messages) =
@@ -1741,6 +1941,10 @@ impl CompanionStore {
         crate::maintenance::guard(&tx)?;
         ensure_schema_db(&tx)?;
         let persona = resolve_persona_db(&tx, persona_id, None)?;
+        let effective_bound_line_id: Option<String> = match bound_line_id {
+            Some(explicit) => Some(explicit.to_owned()),
+            None => bound_world_id.and_then(|wid| extract_persona_bound_line_id(&persona, wid)),
+        };
         let default_title = format!("与{}的对话", persona["name"].as_str().unwrap_or("灵犀"));
         let title: String = input["title"]
             .as_str()
@@ -1769,7 +1973,7 @@ impl CompanionStore {
                 persona_id,
                 active_gear,
                 bound_world_id,
-                bound_line_id,
+                effective_bound_line_id.as_deref(),
                 bound_book_id,
                 book_scope_json,
                 pi_session_id,
@@ -1871,7 +2075,7 @@ impl CompanionStore {
                 Some(target) => {
                     let all = load_session_messages_db(&tx, &id)?;
                     resolve_subtree_leaf(&all, target)
-                        .unwrap_or_else(|| target.to_owned())
+                        .ok_or_else(|| invalid("目标消息不属于当前会话"))?
                         .into()
                 }
                 None => Value::Null,
@@ -2189,10 +2393,20 @@ impl CompanionStore {
                 [&real_sid],
                 |r| r.get(0),
             )?;
-            let mut parent = cur_leaf;
-            let mut seq = next_message_seq_tx(&tx, &real_sid)? - 1;
+            let mut parent = match cur_leaf {
+                Some(leaf) => {
+                    let valid: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM companion_messages WHERE id=?1 AND session_id=?2)",
+                        params![leaf, real_sid],
+                        |r| r.get(0),
+                    )?;
+                    valid.then_some(leaf)
+                }
+                None => None,
+            };
+            let mut seq = next_message_seq_tx(&tx, &real_sid)?.saturating_sub(1);
             for (role, content, gear, citations) in raw_messages {
-                seq += 1;
+                seq = seq.saturating_add(1);
                 let mid = new_id();
                 tx.execute(
                     "INSERT INTO companion_messages(
@@ -2544,5 +2758,169 @@ mod tests {
         let t2_dead = direct.iter().find(|x| x["id"] == "t2").unwrap();
         assert_eq!(t2_dead["status"], "interrupted");
         assert_eq!(t2_dead["execution"]["attemptId"], attempt2);
+    }
+
+    #[test]
+    fn r44_e13_e19_e20_e23_e24_store_fixes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migration::migrate(&mut conn, None).unwrap();
+        let store = CompanionStore(Store(Arc::new(Mutex::new(conn))));
+        store.initialize().unwrap();
+
+        // 1. E13: Cross-session parentId & activeLeafId are rejected cleanly:
+        let s_a = store
+            .create_session(&json!({"title": "会话甲"}))
+            .unwrap()["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let s_b = store
+            .create_session(&json!({"title": "会话乙"}))
+            .unwrap()["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let foreign_msg = store
+            .append_message(&s_b, &json!({"role": "user", "content": "乙会话消息"}))
+            .unwrap()["message"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(store
+            .append_message(
+                &s_a,
+                &json!({"role": "user", "content": "跨会话挂接", "parentId": foreign_msg}),
+            )
+            .is_err());
+        assert!(store
+            .update_session(&json!({"id": s_a, "activeLeafId": foreign_msg}))
+            .is_err());
+
+        // 2. E19 & E24: Deleting a custom/NPC persona preserves latest snapshot & boundLineId, never mislabeling as 灵犀:
+        store
+            .save_persona(&json!({
+                "id": "npc:w1:l2:p1",
+                "name": "柳如是",
+                "avatar": "柳",
+                "roleKind": "npc",
+                "systemPrompt": "你是柳如是。",
+                "sourceWorldId": "w1",
+                "boundLineId": "l2",
+            }))
+            .unwrap();
+        let npc_sess = store
+            .create_session(&json!({
+                "personaId": "npc:w1:l2:p1",
+                "boundWorldId": "w1",
+            }))
+            .unwrap();
+        assert_eq!(npc_sess["session"]["boundLineId"], "l2");
+        let npc_sid = npc_sess["session"]["id"].as_str().unwrap().to_owned();
+
+        // Rename custom persona before deleting: delete_persona backfills latest snapshot onto sessions.
+        store
+            .save_persona(&json!({
+                "id": "npc:w1:l2:p1",
+                "name": "河东君",
+                "avatar": "河",
+                "roleKind": "npc",
+                "systemPrompt": "你是河东君。",
+                "sourceWorldId": "w1",
+                "boundLineId": "l2",
+            }))
+            .unwrap();
+        store.delete_persona("npc:w1:l2:p1").unwrap();
+        let detail_after_del = store.get_session_detail(&npc_sid).unwrap();
+        assert_eq!(detail_after_del["persona"]["name"], "河东君");
+        assert_ne!(detail_after_del["persona"]["name"], "灵犀");
+        assert_eq!(detail_after_del["persona"]["boundLineId"], "l2");
+
+        // Legacy session with missing snapshot still derives historical speaker name from title rather than 灵犀:
+        {
+            let db = store.0.lock().unwrap();
+            db.execute(
+                "INSERT INTO companion_sessions(id,title,persona_id,active_gear,pinned,archived,metadata_json,created_at,updated_at)
+                 VALUES('legacy-custom','与裴旻的对话','custom:peimin','chat',0,0,'{}','2026-11-30T01:00:00Z','2026-11-30T01:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        let legacy_detail = store.get_session_detail("legacy-custom").unwrap();
+        assert_eq!(legacy_detail["persona"]["name"], "裴旻");
+
+        // 3. E20 & E23: Non-ASCII Unicode case-insensitive search + RFC3339 chronological sorting:
+        let s_cyr = store
+            .create_session(&json!({"title": "Московские записки"}))
+            .unwrap()["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        store
+            .append_message(
+                &s_cyr,
+                &json!({"role": "assistant", "content": "ДОБРЫЙ ВЕЧЕР, ПУТНИК!"}),
+            )
+            .unwrap();
+        let s_grk = store
+            .create_session(&json!({"title": "ΑΘΗΝΑΪΚΗ ΝΥΧΤΑ"}))
+            .unwrap()["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let s_lat = store
+            .create_session(&json!({"title": "Émile et Übermensch"}))
+            .unwrap()["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        {
+            let db = store.0.lock().unwrap();
+            // Earlier sections create sessions using the wall clock. Keep their
+            // dates outside this fixed chronological-order fixture.
+            db.execute("UPDATE companion_sessions SET updated_at='2000-01-01T00:00:00Z'", []).unwrap();
+            db.execute(
+                "UPDATE companion_sessions SET updated_at='2026-11-30T09:00:00Z' WHERE id=?1",
+                [&s_cyr],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE companion_sessions SET updated_at='2026-11-30T17:30:00+08:00' WHERE id=?1",
+                [&s_grk],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE companion_sessions SET updated_at='2026-11-30T10:00:00Z' WHERE id=?1",
+                [&s_lat],
+            )
+            .unwrap();
+        }
+        let listed = store.list_sessions(None, false, "", 0, 20).unwrap();
+        let top3: Vec<&str> = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(3)
+            .map(|x| x["id"].as_str().unwrap())
+            .collect();
+        // 10:00Z > 17:30+08:00 (09:30Z) > 09:00Z
+        assert_eq!(top3, vec![s_lat.as_str(), s_grk.as_str(), s_cyr.as_str()]);
+
+        let cyr_hit = store
+            .list_sessions(None, false, "добрый вечер", 0, 20)
+            .unwrap();
+        assert_eq!(cyr_hit["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(cyr_hit["sessions"][0]["id"], s_cyr);
+
+        let grk_hit = store
+            .list_sessions(None, false, "αθηναϊκη", 0, 20)
+            .unwrap();
+        assert_eq!(grk_hit["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(grk_hit["sessions"][0]["id"], s_grk);
+
+        let lat_hit = store
+            .list_sessions(None, false, "émile et übermensch", 0, 20)
+            .unwrap();
+        assert_eq!(lat_hit["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(lat_hit["sessions"][0]["id"], s_lat);
     }
 }

@@ -5,7 +5,7 @@
 // enforces it on every lookup.
 import type { Repo } from "../db/repo";
 import { ensureSourceChunkIndex, matchWindow, passageLabel, queryTerms, referenceContext } from "./library";
-import { getNote, listNotes, listStoryNotes, noteBriefTitle, noteOffRoute, noteWithinScope, routeIds, type CanonNote, type NoteBrief } from "./notes";
+import { getNote, listNotes, listStoryNotes, noteBriefTitle, noteExcerptWithPriority, noteOffRoute, noteWithinScope, parseChineseChapterNum, routeIds, type CanonNote, type NoteBrief } from "./notes";
 import type { ReferenceContext, ReferencePassage, ReferenceQuery, SourceBinding } from "./types";
 
 export type SourceScope =
@@ -36,47 +36,16 @@ export const chapterLabel = (section: number, title?: string) => {
       : raw.slice(0, 24);
   return !t
     ? `第 ${section + 1} 节`
-    : /^(?:第\s*[0-9零〇一二两三四五六七八九十百千万]+\s*[章回节卷集部篇话幕折页]|(?:序章|序言|楔子|尾声|后记|前言|引子)|chapter\s+\d+)/i.test(t) || /\b第\s*\d+\s*页$/.test(t) || /·\s*第\s*\d+\s*页$/.test(t)
+    : /^(?:第\s*[0-9零〇一二两三四五六七八九十百千万]+\s*[章回节卷集部篇话幕折页]|(?:序章|序言|楔子|尾声|后记|前言|引子)|chapter\s+\d+)/i.test(t) || /第\s*[0-9零〇一二两三四五六七八九十百千万]+\s*页$/.test(t) || /·\s*第\s*\d+\s*页$/.test(t)
       ? t
       : `第 ${section + 1} 节 · ${t}`;
 };
 export const chapterWords = (r: ScopeRange) => r.from === r.to ? `第 ${r.from + 1} 节` : `第 ${r.from + 1}～${r.to + 1} 节`;
 
-const CN_DIGITS: Record<string, number> = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
-const CN_UNITS: Record<string, number> = { 十: 10, 百: 100, 千: 1000, 万: 10000 };
-
-/** Parse Arabic digits or standard Chinese numerals (e.g. “三十五” → 35, “零” → 0, “一百零八” → 108). */
+/** Parse Arabic digits, standard Chinese numerals, or positional Chinese numerals (e.g. “三十五” → 35, “零” → 0, “一百零八” → 108, “一〇五” → 105). */
 export function parseChapterNumeral(raw: string): number | null {
   const s = raw.trim().replace(/^第\s*/, "").replace(/\s*[章回节卷集部篇话幕折页]$/, "").trim();
-  if (!s) return null;
-  if (/^\d+$/.test(s)) {
-    const n = Number(s);
-    return Number.isSafeInteger(n) && n >= 0 ? n : null;
-  }
-  if (s === "零" || s === "〇") return 0;
-  let total = 0, section = 0, current = 0, hasDigit = false;
-  for (const ch of s) {
-    if (ch in CN_DIGITS) {
-      current = CN_DIGITS[ch];
-      hasDigit = true;
-    } else if (ch in CN_UNITS) {
-      const unit = CN_UNITS[ch];
-      if (unit === 10000) {
-        section = (section + current) * unit;
-        total += section;
-        section = 0;
-        current = 0;
-      } else {
-        section += (current === 0 && !hasDigit && unit === 10 ? 1 : current === 0 && unit === 10 ? 1 : current) * unit;
-        current = 0;
-      }
-      hasDigit = true;
-    } else {
-      return null;
-    }
-  }
-  const value = total + section + current;
-  return hasDigit && value > 0 ? value : null;
+  return parseChineseChapterNum(s, true);
 }
 
 /** Chapter numbers explicitly stated in a section title; volume numbers (卷/部/篇/集) are ignored when a chapter number is present. */
@@ -180,7 +149,7 @@ export function wholeChapterFits(chapters: BookChapter[], range: ScopeRange, roo
 }
 
 async function availableNotes(repo: Repo, notes: CanonNote[], binding: SourceBinding | null | undefined, worldId: string | null): Promise<CanonNote[]> {
-  const route = worldId && notes.some((n) => n.source === "story" && n.worldId === worldId && (n.scope.toNode || n.progress.routeNode))
+  const route = worldId && notes.some((n) => n.source === "story" && n.worldId === worldId && (n.scope.toNode || n.progress.routeNode || n.progress.outlines?.some((o) => o.toNode)))
     ? await routeIds(repo, worldId) : null;
   return notes.filter((n) => {
     if (n.status !== "done" || !n.active || !n.content.trim()) return false;
@@ -248,11 +217,30 @@ async function scopedNotes(repo: Repo, noteIds: string[], query: string | Refere
   const keys = queryTerms(query, "");
   const titles = notes.map(noteBriefTitle);
   if (titles.some((title) => share - title.length - 24 < 1)) throw new Error("选中的札记太多，请少选几份再试。");
+  const queryText = typeof query === "string"
+    ? query
+    : [
+        query.text,
+        query.rewriteHint,
+        query.directorNote,
+        query.place,
+        ...(query.entities?.flatMap((e) => [e.name, ...(e.aliases ?? [])]) ?? []),
+      ]
+        .filter(Boolean)
+        .join(" ");
   const briefs = notes.map((n, index): NoteBrief => {
     const title = titles[index];
     const limit = share - title.length - 24;
     const content = n.content.length > limit ? matchWindow(n.content, keys, limit).text : n.content;
-    return { title, kind: n.kind, content, source: n.source === "story" ? "story" : "book" };
+    const { priorityOrder } = noteExcerptWithPriority(
+      content,
+      n.source === "story" ? Infinity : (binding?.position ?? 0),
+      queryText,
+      n.source === "story",
+      true,
+      content.length,
+    );
+    return { title, kind: n.kind, content, source: n.source === "story" ? "story" : "book", priorityOrder };
   });
   return { briefs, notes };
 }

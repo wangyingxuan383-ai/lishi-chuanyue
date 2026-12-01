@@ -222,6 +222,7 @@ export function PersonaSheet({
     if (!boundWorldId) {
       setStoryPeople([]);
       setEffectiveLineId(null);
+      setLoadingPeople(false);
       return;
     }
     let live = true;
@@ -302,7 +303,7 @@ export function PersonaSheet({
         sourceWorldId: form.sourceWorldId ?? null,
         sourcePersonId: form.sourcePersonId ?? null,
         sourceHeadId: form.sourceHeadId ?? null,
-        ...(form.kept?.metadata ? { metadata: form.kept.metadata } : {}),
+        metadata: { ...(form.kept?.metadata ?? {}), userEdited: true },
         ...(form.kept?.boundLineId ? { boundLineId: form.kept.boundLineId } : {}),
         ...(typeof form.kept?.sortOrder === "number" ? { sortOrder: form.kept.sortOrder } : {}),
         builtin: false,

@@ -1267,13 +1267,26 @@ fn apply_cards(s: &mut Value, record: &Value, log: &mut Vec<String>) {
             if !text(&raw["source"]).is_empty() {
                 card["source"] = raw["source"].clone();
             }
+            if text(&card["kind"]) != "时代" && raw["by"] != "AI" {
+                if let Some(pinned) = raw.get("pinned").and_then(Value::as_bool) {
+                    if pinned {
+                        card["pinned"] = json!(true);
+                    } else if let Some(obj) = card.as_object_mut() {
+                        obj.remove("pinned");
+                    }
+                }
+            }
             continue;
         }
         let (Some(kind), Some(name)) = (kind, name.filter(|n| !n.is_empty())) else {
             log.push(format!("卡片缺少种类或名称：{}", raw));
             continue;
         };
-        cards.push(json!({"id":id(),"kind":kind,"name":name,"keys":clean_names(strings(&raw["keys"]),name),"content":text(&raw["content"]).trim(),"source":raw.get("source").cloned().unwrap_or(json!("玩家"))}));
+        let mut new_card = json!({"id":id(),"kind":kind,"name":name,"keys":clean_names(strings(&raw["keys"]),name),"content":text(&raw["content"]).trim(),"source":raw.get("source").cloned().unwrap_or(json!("玩家"))});
+        if kind != "时代" && raw["by"] != "AI" && raw.get("pinned").and_then(Value::as_bool) == Some(true) {
+            new_card["pinned"] = json!(true);
+        }
+        cards.push(new_card);
     }
     s["cards"] = json!(cards);
 }
@@ -1545,5 +1558,64 @@ fn apply_modes(
         c["endedMinute"] = c["deadlineMinute"].clone();
         c["outcome"] = json!("期限已到");
         chip(chips, "⚑ 挑战失败：期限已到", "loss");
+    }
+}
+
+#[cfg(test)]
+mod pinned_card_tests {
+    use super::*;
+
+    #[test]
+    fn player_can_toggle_pinned_while_ai_upkeep_never_forces_and_preserves_pinned() {
+        let state = json!({
+            "time": {"elapsedMinutes": 0},
+            "era": {"mode": "free", "clockStyle": "elapsed"},
+            "protagonist": {"name": "沈舟", "stats": {"money": 0, "health": 80, "energy": 80}, "items": [], "statuses": []},
+            "people": [],
+            "places": [],
+            "goals": [],
+            "cards": [
+                {"id": "c1", "kind": "设定", "name": "门规", "keys": [], "content": "不得私斗", "source": "AI"}
+            ]
+        });
+
+        // 1. AI upkeep cannot force `pinned: true` on an unpinned card
+        let ai_try = apply_record(
+            &state,
+            &json!({"cards": [{"id": "c1", "by": "AI", "pinned": true, "content": "不得私斗，违者面壁"}]}),
+            &json!({"advanceTime": false}),
+        )
+        .unwrap();
+        assert!(ai_try["state"]["cards"][0].get("pinned").is_none());
+        assert_eq!(ai_try["state"]["cards"][0]["content"], "不得私斗，违者面壁");
+
+        // 2. Player can set `pinned: true` even when no other field changed
+        let pinned_on = apply_record(
+            &ai_try["state"],
+            &json!({"cards": [{"id": "c1", "pinned": true}]}),
+            &json!({"advanceTime": false}),
+        )
+        .unwrap();
+        assert_ne!(pinned_on["state"], ai_try["state"]);
+        assert_eq!(pinned_on["state"]["cards"][0]["pinned"], json!(true));
+
+        // 3. AI upkeep updating content/keys preserves existing `pinned: true` even if AI sends `pinned: false`
+        let ai_update = apply_record(
+            &pinned_on["state"],
+            &json!({"cards": [{"id": "c1", "by": "AI", "pinned": false, "keys": ["戒律"], "content": "不得私斗，违者废功"}]}),
+            &json!({"advanceTime": false}),
+        )
+        .unwrap();
+        assert_eq!(ai_update["state"]["cards"][0]["pinned"], json!(true));
+        assert_eq!(ai_update["state"]["cards"][0]["content"], "不得私斗，违者废功");
+
+        // 4. Player can clear `pinned: false` cleanly
+        let pinned_off = apply_record(
+            &ai_update["state"],
+            &json!({"cards": [{"id": "c1", "pinned": false}]}),
+            &json!({"advanceTime": false}),
+        )
+        .unwrap();
+        assert!(pinned_off["state"]["cards"][0].get("pinned").is_none());
     }
 }

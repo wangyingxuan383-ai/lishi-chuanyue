@@ -330,3 +330,49 @@ fn restore_fence_rejects_old_queued_save_and_preserves_matching_pi_context() {
     store.query("INSERT INTO t VALUES(5)",vec![]).unwrap();
     assert!(store.restore(&backup).is_err());assert_eq!(values(&store),vec![json!(5)]);
 }
+
+#[test]
+fn c8_interrupted_backup_leftovers_are_counted_and_cleaned_on_reopen_preserving_formal_backups() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = app_store(directory.path());
+    store.query("INSERT INTO t VALUES (42)", vec![]).unwrap();
+    let formal = store.backup("manual").unwrap();
+    let backups = directory.path().join("backups");
+
+    let base_inventory = store.backup_inventory().unwrap();
+    assert_eq!(base_inventory.items.len(), 1);
+    let formal_bytes = base_inventory.total_bytes;
+
+    // Simulate process killed mid-backup: leftover `.backup-*` stage dir (with database + pi sidecar),
+    // `.backup-zip-*` partial archive, legacy `.tmp*` NamedTempFile, plus an unrelated user file that must stay.
+    let killed_stage = backups.join(".backup-killed99");
+    let killed_pi = killed_stage.join("game.pi");
+    fs::create_dir_all(&killed_pi).unwrap();
+    fs::write(killed_stage.join("game.sqlite"), vec![b's'; 4096]).unwrap();
+    fs::write(killed_pi.join("manifest.json"), vec![b'm'; 512]).unwrap();
+    let killed_zip = backups.join(".backup-zip-killed99");
+    fs::write(&killed_zip, vec![b'z'; 2048]).unwrap();
+    let killed_legacy_tmp = backups.join(".tmpAbCdEf");
+    fs::write(&killed_legacy_tmp, vec![b't'; 1024]).unwrap();
+    let untouched_note = backups.join("keep-notes.txt");
+    fs::write(&untouched_note, b"keep").unwrap();
+
+    let expected_orphan = 4096 + 512 + 2048 + 1024;
+    let during = store.backup_inventory().unwrap();
+    assert_eq!(during.items.len(), 1);
+    assert_eq!(during.total_bytes, formal_bytes + expected_orphan);
+
+    drop(store);
+    let reopened = SqlStore::open(directory.path().into()).unwrap();
+    assert!(!killed_stage.exists());
+    assert!(!killed_zip.exists());
+    assert!(!killed_legacy_tmp.exists());
+    assert!(untouched_note.is_file());
+    assert!(backups.join(&formal).is_file());
+
+    let after = reopened.backup_inventory().unwrap();
+    assert_eq!(after.items.len(), 1);
+    assert_eq!(after.items[0].name, formal);
+    assert_eq!(after.total_bytes, formal_bytes);
+    assert_eq!(values(&reopened), vec![json!(42)]);
+}

@@ -1,7 +1,7 @@
 // 这一回合的变化 (R28 第二批, D160): what changed after a passage, as one quiet
 // line under it instead of a row of boxes. Tapping it opens the full list,
-// grouped, with a way to the character panel. The engine's labels are kept as
-// they are (the TS and Rust rules share them); only how they look changes here.
+// grouped, with a way to the character panel.
+// R44 F3: Appends a subtle "参考了 N 项" button when context references exist.
 import { useEffect, useState } from "react";
 import type { Chip } from "../../../engine/state/apply";
 import { Icon, type IconName } from "../../components/Icon";
@@ -47,25 +47,83 @@ function CountUp({ text }: { text: string }) {
 const SHOWN = 3;
 
 /** `extra`: an action shown in the sheet, such as 改回 for the book position (D178). */
-export function TurnChanges({ chips, onPanel, fresh, extra, notes, onNotes }: { chips: Chip[]; onPanel?: (tab?: Tab) => void; fresh?: boolean; extra?: { label: string; run: () => void };
-  /** 参考了哪些札记 for this passage (R30 step 2). */ notes?: string[]; onNotes?: () => void }) {
+export function TurnChanges({
+  chips,
+  onPanel,
+  fresh,
+  extra,
+  notes,
+  onNotes,
+  refCount = 0,
+  onOpenRefs,
+}: {
+  chips: Chip[];
+  onPanel?: (tab?: Tab) => void;
+  fresh?: boolean;
+  extra?: { label: string; run: () => void };
+  /** 参考了哪些札记 for this passage (R30 step 2). */
+  notes?: string[];
+  onNotes?: () => void;
+  /** R44 F3: total referenced items count when a context report exists on the passage. */
+  refCount?: number;
+  onOpenRefs?: () => void;
+}) {
   const [open, setOpen] = useState(false);
-  if (!chips?.length) return null;
-  const shown = chips.slice(0, SHOWN), rest = chips.length - shown.length;
+  const hasChips = Boolean(chips?.length);
+  const hasRefs = Boolean(refCount > 0 && onOpenRefs);
+  if (!hasChips && !hasRefs) return null;
+
+  const shown = hasChips ? chips.slice(0, SHOWN) : [];
+  const rest = hasChips ? chips.length - shown.length : 0;
   const grouped = new Map<string, { icon: IconName; tab?: Tab; chips: Chip[] }>();
-  for (const chip of chips) {
-    const g = groupOf(chip.text);
-    if (!grouped.has(g.name)) grouped.set(g.name, { icon: g.icon, tab: g.tab, chips: [] });
-    grouped.get(g.name)!.chips.push(chip);
+  if (hasChips) {
+    for (const chip of chips) {
+      const g = groupOf(chip.text);
+      if (!grouped.has(g.name)) grouped.set(g.name, { icon: g.icon, tab: g.tab, chips: [] });
+      grouped.get(g.name)!.chips.push(chip);
+    }
   }
+
+  const changesBtn = hasChips ? (
+    <button
+      className="turn-changes"
+      aria-label={`这一回合的变化，共 ${chips.length} 项`}
+      onClick={(e) => {
+        e.stopPropagation();
+        setOpen(true);
+      }}
+    >
+      {shown.map((c, i) => (
+        <span key={i} className={`change ${c.tone}`}>
+          {fresh && (c.tone === "gain" || c.tone === "loss") ? <CountUp text={chipLabel(c.text)} /> : chipLabel(c.text)}
+        </span>
+      ))}
+      {rest > 0 && <span className="change more">另 {rest} 项</span>}
+      <Icon name="forward" size={14} />
+    </button>
+  ) : null;
+
   return (
     <>
-      <button className="turn-changes" aria-label={`这一回合的变化，共 ${chips.length} 项`} onClick={(e) => { e.stopPropagation(); setOpen(true); }}>
-        {shown.map((c, i) => <span key={i} className={`change ${c.tone}`}>{fresh && (c.tone === "gain" || c.tone === "loss") ? <CountUp text={chipLabel(c.text)} /> : chipLabel(c.text)}</span>)}
-        {rest > 0 && <span className="change more">另 {rest} 项</span>}
-        <Icon name="forward" size={14} />
-      </button>
-      {open && (
+      {hasRefs ? (
+        <div className="turn-meta-bar">
+          {changesBtn}
+          <button
+            type="button"
+            className="turn-refs-btn"
+            aria-label={`参考了 ${refCount} 项`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenRefs!();
+            }}
+          >
+            <span>参考了 {refCount} 项</span>
+          </button>
+        </div>
+      ) : (
+        changesBtn
+      )}
+      {open && hasChips && (
         <Sheet title="这一回合的变化" onClose={() => setOpen(false)}>
           <div className="changes-sheet">
             {[...grouped].map(([name, g]) => (

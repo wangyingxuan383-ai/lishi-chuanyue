@@ -153,8 +153,20 @@ impl Accumulator {
         if delta["refusal"].as_str().is_some_and(|reason| !reason.trim().is_empty()) {
             self.result.finish_reason = Some("refusal".into());
         }
-        if value["usage"].is_object() {
-            self.result.usage = Some(value["usage"].clone());
+        if let Some(incoming) = value["usage"].as_object() {
+            let mut merged = self
+                .result
+                .usage
+                .as_ref()
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for (k, v) in incoming {
+                if !v.is_null() {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            self.result.usage = Some(normalize_usage(&Value::Object(merged)));
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
             for (i, call) in calls.iter().enumerate() {
@@ -187,6 +199,9 @@ impl Accumulator {
         content.map(str::to_owned)
     }
     pub fn finish(mut self) -> Result<Completion> {
+        if let Some(u) = self.result.usage.as_ref() {
+            self.result.usage = Some(normalize_usage(u));
+        }
         self.result.tool_calls = self.calls.into_values().collect();
         if self.invalid {
             // A transient provider failure, not a broken setup: the run retries it once (D164).
@@ -236,6 +251,27 @@ impl Accumulator {
         }
         Ok(self.result)
     }
+}
+
+/// Normalizes cached input tokens across OpenAI-compatible (`prompt_tokens_details.cached_tokens`,
+/// `input_tokens_details.cached_tokens`), Anthropic/relay (`cache_read_input_tokens`),
+/// DeepSeek (`prompt_cache_hit_tokens`), Gemini (`cachedContentTokenCount`), and flat
+/// `cached_tokens` into `usage["cached_tokens"]` without losing existing fields (R44 G3).
+pub fn normalize_usage(raw: &Value) -> Value {
+    let Some(mut obj) = raw.as_object().cloned() else {
+        return raw.clone();
+    };
+    let cached = raw["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .or_else(|| raw["input_tokens_details"]["cached_tokens"].as_u64())
+        .or_else(|| raw["cache_read_input_tokens"].as_u64())
+        .or_else(|| raw["prompt_cache_hit_tokens"].as_u64())
+        .or_else(|| raw["cachedContentTokenCount"].as_u64())
+        .or_else(|| raw["cached_tokens"].as_u64());
+    if let Some(cached) = cached {
+        obj.insert("cached_tokens".into(), json!(cached));
+    }
+    Value::Object(obj)
 }
 
 pub fn assistant_message(reply: &Completion) -> Value {
@@ -793,5 +829,54 @@ mod tests {
         assert_eq!(next_max_tokens_stepdown(4096), Some(2048));
         assert_eq!(next_max_tokens_stepdown(2048), Some(1024));
         assert_eq!(next_max_tokens_stepdown(1024), None);
+    }
+
+    #[test]
+    fn g3_normalizes_cached_tokens_across_openai_anthropic_deepseek_and_flat_shapes() {
+        for (label, usage_payload, expected_cached) in [
+            (
+                "openai",
+                json!({"prompt_tokens": 5000, "completion_tokens": 320, "prompt_tokens_details": {"cached_tokens": 4096, "audio_tokens": 0}}),
+                Some(4096u64),
+            ),
+            (
+                "anthropic_relay",
+                json!({"prompt_tokens": 4800, "completion_tokens": 250, "cache_read_input_tokens": 3600, "cache_creation_input_tokens": 200}),
+                Some(3600u64),
+            ),
+            (
+                "deepseek",
+                json!({"prompt_tokens": 6000, "completion_tokens": 410, "prompt_cache_hit_tokens": 5120, "prompt_cache_miss_tokens": 880}),
+                Some(5120u64),
+            ),
+            (
+                "flat_zero",
+                json!({"prompt_tokens": 1200, "completion_tokens": 180, "cached_tokens": 0}),
+                Some(0u64),
+            ),
+            (
+                "unreported",
+                json!({"prompt_tokens": 1200, "completion_tokens": 180}),
+                None,
+            ),
+        ] {
+            let mut acc = Accumulator::default();
+            acc.push(r#"{"choices":[{"delta":{"content":"春雪初霁。"}}]}"#);
+            acc.push(&json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":usage_payload}).to_string());
+            let done = acc.finish().unwrap();
+            let u = done.usage.as_ref().expect("usage present");
+            assert_eq!(u["prompt_tokens"], usage_payload["prompt_tokens"], "{label}");
+            assert_eq!(u["completion_tokens"], usage_payload["completion_tokens"], "{label}");
+            assert_eq!(u["cached_tokens"].as_u64(), expected_cached, "{label}: {u}");
+            if label == "openai" {
+                assert_eq!(u["prompt_tokens_details"]["cached_tokens"], 4096);
+            } else if label == "anthropic_relay" {
+                assert_eq!(u["cache_read_input_tokens"], 3600);
+                assert_eq!(u["cache_creation_input_tokens"], 200);
+            } else if label == "deepseek" {
+                assert_eq!(u["prompt_cache_hit_tokens"], 5120);
+                assert_eq!(u["prompt_cache_miss_tokens"], 880);
+            }
+        }
     }
 }

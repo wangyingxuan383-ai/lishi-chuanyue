@@ -879,9 +879,42 @@ export interface ResolvedNovelProgressPosition {
   sectionIndex: number;
   entryPage: number;
   entrySelector: string | null;
+  fallbackSelector: string | null;
   paragraphIndex: number | null;
   scrollRatio: number;
   scrollAction: PendingScrollAction;
+}
+
+export interface ResolvedBookProgressPosition {
+  entryPage: number;
+  fallbackSelector: string | null;
+  entryRatio: number;
+  paragraphIndex: number | null;
+  scrollAction: PendingScrollAction;
+}
+
+export function resolveBookSavedPosition(
+  paragraphs: string[],
+  saved: Pick<ReaderProgress, "sectionIndex" | "pageIndex" | "scrollRatio" | "anchorText">,
+  startSec: number,
+): ResolvedBookProgressPosition {
+  const cleanAnchor = saved.anchorText.trim();
+  let anchorParaIdx: number | null = null;
+  if (cleanAnchor && paragraphs.length > 0) {
+    const hit = paragraphs.findIndex((p) => hasTextSnippet(p, cleanAnchor));
+    if (hit >= 0) anchorParaIdx = hit;
+  }
+  return {
+    entryPage: saved.pageIndex,
+    fallbackSelector: anchorParaIdx !== null ? `[data-para-index="${anchorParaIdx}"]` : null,
+    entryRatio: saved.scrollRatio,
+    paragraphIndex: anchorParaIdx,
+    scrollAction: {
+      section: startSec,
+      kind: "ratio",
+      ratio: saved.scrollRatio,
+    },
+  };
 }
 
 /**
@@ -958,6 +991,7 @@ export function resolveWorldNovelSavedPosition(
           sectionIndex: resolvedSec,
           entryPage: 0,
           entrySelector: `[data-para-index="${anchorParaIdx}"]`,
+          fallbackSelector: `[data-para-index="${anchorParaIdx}"]`,
           paragraphIndex: anchorParaIdx,
           scrollRatio: approxRatio,
           scrollAction: {
@@ -975,6 +1009,7 @@ export function resolveWorldNovelSavedPosition(
     sectionIndex: resolvedSec,
     entryPage: saved.pageIndex,
     entrySelector: null,
+    fallbackSelector: anchorParaIdx !== null ? `[data-para-index="${anchorParaIdx}"]` : null,
     paragraphIndex: anchorParaIdx,
     scrollRatio: saved.scrollRatio,
     scrollAction: {
@@ -1116,6 +1151,8 @@ export default function ReaderScreen({
         ? `[data-node-id="${safeCssEscape(initialNodeId)}"]`
         : null,
   );
+  const [entryFallbackSelector, setEntryFallbackSelector] = useState<string | null>(null);
+  const [entryRatio, setEntryRatio] = useState<number | null>(null);
   const [pendingFlashPara, setPendingFlashPara] = useState<number | null>(
     initialParagraph !== undefined ? initialParagraph : null,
   );
@@ -1364,6 +1401,8 @@ export default function ReaderScreen({
           if (initialParagraph !== undefined) {
             setEntryPage(0);
             setEntrySelector(`[data-para-index="${initialParagraph}"]`);
+            setEntryFallbackSelector(null);
+            setEntryRatio(null);
             setPendingFlashPara(initialParagraph);
             pendingScrollActionRef.current = {
               section: startSec,
@@ -1373,14 +1412,19 @@ export default function ReaderScreen({
             };
             setJumpNonce((n) => n + 1);
           } else if (saved && initialSection === undefined && saved.sectionIndex === startSec) {
-            setEntryPage(saved.pageIndex);
+            const restored = resolveBookSavedPosition(firstChapter?.paragraphs ?? [], saved, startSec);
+            setEntryPage(restored.entryPage);
+            setEntrySelector(null);
+            setEntryFallbackSelector(restored.fallbackSelector);
+            setEntryRatio(restored.entryRatio);
+            if (restored.paragraphIndex !== null) {
+              lastVisibleParaRef.current = restored.paragraphIndex;
+            }
             setScrollRatio(saved.scrollRatio);
-            pendingScrollActionRef.current = {
-              section: startSec,
-              kind: "ratio",
-              ratio: saved.scrollRatio,
-            };
+            pendingScrollActionRef.current = restored.scrollAction;
           } else {
+            setEntryFallbackSelector(null);
+            setEntryRatio(null);
             setScrollRatio(0);
             pendingScrollActionRef.current = { section: startSec, kind: "top" };
           }
@@ -1481,6 +1525,8 @@ export default function ReaderScreen({
             setSectionIndex(restored.sectionIndex);
             setEntryPage(restored.entryPage);
             setEntrySelector(restored.entrySelector);
+            setEntryFallbackSelector(restored.fallbackSelector);
+            setEntryRatio(restored.scrollRatio);
             if (restored.paragraphIndex !== null) {
               lastVisibleParaRef.current = restored.paragraphIndex;
             }
@@ -1492,6 +1538,8 @@ export default function ReaderScreen({
           } else {
             const startSec = Math.max(0, Math.min(built.sections.length - 1, initialSection ?? 0));
             setSectionIndex(startSec);
+            setEntryFallbackSelector(null);
+            setEntryRatio(null);
             setScrollRatio(0);
             pendingScrollActionRef.current = { section: startSec, kind: "top" };
           }
@@ -1958,6 +2006,8 @@ export default function ReaderScreen({
         opts?.selector ??
         (opts?.paraIndex !== undefined ? `[data-para-index="${opts.paraIndex}"]` : null);
       setEntrySelector(nextSelector);
+      setEntryFallbackSelector(null);
+      setEntryRatio(opts?.scrollRatio ?? null);
       lastVisibleParaRef.current = opts?.paraIndex ?? 0;
       if (opts?.paraIndex !== undefined) setPendingFlashPara(opts.paraIndex);
 
@@ -2611,94 +2661,80 @@ export default function ReaderScreen({
     [toc, tocFilter],
   );
 
-  const proseBody = currentSection && (
-    <div
-      className="reader-prose"
-      ref={proseRef}
-      onMouseDown={(e) => {
-        if (e.button === 0) mouseSelectingRef.current = true;
-      }}
-      onMouseUp={() => {
-        mouseSelectingRef.current = false;
-        checkTextSelection();
-      }}
-      onTouchEnd={() => setTimeout(checkTextSelection, 60)}
-      onTouchCancel={() => setTimeout(checkTextSelection, 80)}
-    >
-      <TitleCartouche
-        title={currentSection.title}
-        subtitle={currentSection.subtitle}
-        seal={currentSection.seal}
-      />
-      {currentSection.paragraphs.map((para, pIdx) => {
-        if (para.kind === "divider") {
+  const speakingParaIndex = tts.status !== "idle" ? tts.speakingIndex : -1;
+  const selectedParaIndex = selection?.paragraphIndex ?? -1;
+
+  // R44 C4: Memoize chapter prose DOM so high-frequency auto-read progress ticks, scrollRatio updates,
+  // slider scrubbing, bezel brightness drags, and HUD toggles do not re-render all chapter paragraphs.
+  const proseBody = useMemo(() => {
+    if (!currentSection) return null;
+    return (
+      <div
+        className="reader-prose"
+        ref={proseRef}
+        onMouseDown={(e) => {
+          if (e.button === 0) mouseSelectingRef.current = true;
+        }}
+        onMouseUp={() => {
+          mouseSelectingRef.current = false;
+          checkTextSelection();
+        }}
+        onTouchEnd={() => setTimeout(checkTextSelection, 60)}
+        onTouchCancel={() => setTimeout(checkTextSelection, 80)}
+      >
+        <TitleCartouche
+          title={currentSection.title}
+          subtitle={currentSection.subtitle}
+          seal={currentSection.seal}
+        />
+        {currentSection.paragraphs.map((para, pIdx) => {
+          if (para.kind === "divider") {
+            return (
+              <div key={pIdx} data-para-index={pIdx} data-node-id={para.nodeId ?? undefined}>
+                <ChapterOrnament label={para.text} />
+              </div>
+            );
+          }
+          const paraHighlights = filterParagraphHighlights(
+            sectionHighlights,
+            para,
+            pIdx,
+            currentSection.paragraphs,
+            targetType,
+            effectiveLineId,
+          );
+          const notesWithText = paraHighlights
+            .map((h) => sectionHighlights.find((orig) => orig.id === h.id) ?? h)
+            .filter(
+              (h) =>
+                Boolean(h.note.trim()) &&
+                isTailParagraphOfHighlight(
+                  h,
+                  pIdx,
+                  currentSection.paragraphs,
+                  targetType,
+                  effectiveLineId,
+                ),
+            );
+          const isSpeaking = speakingParaIndex === pIdx;
+          const isSelected = selectedParaIndex === pIdx;
+          const paraClassName = para.isColophon
+            ? `reader-colophon${isSpeaking ? " is-speaking" : ""}${isSelected ? " is-selected" : ""}`
+            : `reader-para is-${para.kind}${isSpeaking ? " is-speaking" : ""}${isSelected ? " is-selected" : ""}`;
           return (
-            <div key={pIdx} data-para-index={pIdx} data-node-id={para.nodeId ?? undefined}>
-              <ChapterOrnament label={para.text} />
-            </div>
-          );
-        }
-        const paraHighlights = filterParagraphHighlights(
-          sectionHighlights,
-          para,
-          pIdx,
-          currentSection.paragraphs,
-          targetType,
-          effectiveLineId,
-        );
-        const notesWithText = paraHighlights
-          .map((h) => sectionHighlights.find((orig) => orig.id === h.id) ?? h)
-          .filter(
-            (h) =>
-              Boolean(h.note.trim()) &&
-              isTailParagraphOfHighlight(
-                h,
-                pIdx,
-                currentSection.paragraphs,
-                targetType,
-                effectiveLineId,
-              ),
-          );
-        const isSpeaking = tts.status !== "idle" && tts.speakingIndex === pIdx;
-        const isSelected = selection?.paragraphIndex === pIdx;
-        const paraClassName = para.isColophon
-          ? `reader-colophon${isSpeaking ? " is-speaking" : ""}${isSelected ? " is-selected" : ""}`
-          : `reader-para is-${para.kind}${isSpeaking ? " is-speaking" : ""}${isSelected ? " is-selected" : ""}`;
-        return (
-          <Fragment key={pIdx}>
-            <p
-              className={paraClassName}
-              data-para-index={pIdx}
-              data-node-id={para.nodeId ?? undefined}
-              onContextMenu={(e) => {
-                const existingSel = window.getSelection?.()?.toString().trim();
-                if (existingSel) return;
-                e.preventDefault();
-                const anchorRect = measureSelectionAnchor(e.currentTarget, null, {
-                  x: e.clientX,
-                  y: e.clientY,
-                });
-                setSelection({
-                  paragraphIndex: pIdx,
-                  charStart: 0,
-                  charEnd: para.text.length,
-                  selectedText: para.text.slice(0, 1200),
-                  nodeId: para.nodeId ?? null,
-                  anchorRect,
-                });
-              }}
-              onTouchStart={(e) => {
-                if (longPressTimer.current) clearTimeout(longPressTimer.current);
-                const paraEl = e.currentTarget;
-                const touch = e.touches[0];
-                const pt = touch ? { x: touch.clientX, y: touch.clientY } : null;
-                touchStartPosRef.current = pt;
-                longPressTimer.current = setTimeout(() => {
-                  longPressTimer.current = null;
+            <Fragment key={pIdx}>
+              <p
+                className={paraClassName}
+                data-para-index={pIdx}
+                data-node-id={para.nodeId ?? undefined}
+                onContextMenu={(e) => {
                   const existingSel = window.getSelection?.()?.toString().trim();
                   if (existingSel) return;
-                  buzz(game.platform);
-                  const anchorRect = measureSelectionAnchor(paraEl, null, pt ?? undefined);
+                  e.preventDefault();
+                  const anchorRect = measureSelectionAnchor(e.currentTarget, null, {
+                    x: e.clientX,
+                    y: e.clientY,
+                  });
                   setSelection({
                     paragraphIndex: pIdx,
                     charStart: 0,
@@ -2707,64 +2743,97 @@ export default function ReaderScreen({
                     nodeId: para.nodeId ?? null,
                     anchorRect,
                   });
-                }, 520);
-              }}
-              onTouchMove={(e) => {
-                if (!longPressTimer.current) return;
-                const touch = e.touches[0];
-                const start = touchStartPosRef.current;
-                if (!touch || !start || Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > 10) {
-                  clearTimeout(longPressTimer.current);
-                  longPressTimer.current = null;
-                }
-              }}
-              onTouchEnd={() => {
-                if (longPressTimer.current) {
-                  clearTimeout(longPressTimer.current);
-                  longPressTimer.current = null;
-                }
-                touchStartPosRef.current = null;
-              }}
-              onTouchCancel={() => {
-                if (longPressTimer.current) {
-                  clearTimeout(longPressTimer.current);
-                  longPressTimer.current = null;
-                }
-                touchStartPosRef.current = null;
-              }}
-            >
-              {renderHighlightedText(para.text, paraHighlights, (picked) => {
-                const canonical = sectionHighlights.find((orig) => orig.id === picked.id) ?? picked;
-                setActiveHighlight(canonical);
-                setNoteInput(canonical.note);
-              })}
-            </p>
-            {notesWithText.map((h) => (
-              <span
-                key={`note-${h.id}`}
-                className="reader-para-note"
-                data-no-page-tap="true"
-                onClick={() => {
-                  setActiveHighlight(h);
-                  setNoteInput(h.note);
+                }}
+                onTouchStart={(e) => {
+                  if (longPressTimer.current) clearTimeout(longPressTimer.current);
+                  const paraEl = e.currentTarget;
+                  const touch = e.touches[0];
+                  const pt = touch ? { x: touch.clientX, y: touch.clientY } : null;
+                  touchStartPosRef.current = pt;
+                  longPressTimer.current = setTimeout(() => {
+                    longPressTimer.current = null;
+                    const existingSel = window.getSelection?.()?.toString().trim();
+                    if (existingSel) return;
+                    buzz(game.platform);
+                    const anchorRect = measureSelectionAnchor(paraEl, null, pt ?? undefined);
+                    setSelection({
+                      paragraphIndex: pIdx,
+                      charStart: 0,
+                      charEnd: para.text.length,
+                      selectedText: para.text.slice(0, 1200),
+                      nodeId: para.nodeId ?? null,
+                      anchorRect,
+                    });
+                  }, 520);
+                }}
+                onTouchMove={(e) => {
+                  if (!longPressTimer.current) return;
+                  const touch = e.touches[0];
+                  const start = touchStartPosRef.current;
+                  if (!touch || !start || Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > 10) {
+                    clearTimeout(longPressTimer.current);
+                    longPressTimer.current = null;
+                  }
+                }}
+                onTouchEnd={() => {
+                  if (longPressTimer.current) {
+                    clearTimeout(longPressTimer.current);
+                    longPressTimer.current = null;
+                  }
+                  touchStartPosRef.current = null;
+                }}
+                onTouchCancel={() => {
+                  if (longPressTimer.current) {
+                    clearTimeout(longPressTimer.current);
+                    longPressTimer.current = null;
+                  }
+                  touchStartPosRef.current = null;
                 }}
               >
-                <i className="rpn-seal" aria-hidden="true">
-                  批
-                </i>
-                <span className="rpn-text">{h.note}</span>
-              </span>
-            ))}
-          </Fragment>
-        );
-      })}
-      {currentSection.statusLine && <p className="reader-colophon">{currentSection.statusLine}</p>}
-      <footer className="reader-chapter-tail" aria-label="本节尾记">
-        <span className="rct-count">◇ 本节 {currentChapterChars.toLocaleString()} 字</span>
-        {nextChapterTailHint && <span className="rct-next">{nextChapterTailHint}</span>}
-      </footer>
-    </div>
-  );
+                {renderHighlightedText(para.text, paraHighlights, (picked) => {
+                  const canonical = sectionHighlights.find((orig) => orig.id === picked.id) ?? picked;
+                  setActiveHighlight(canonical);
+                  setNoteInput(canonical.note);
+                })}
+              </p>
+              {notesWithText.map((h) => (
+                <span
+                  key={`note-${h.id}`}
+                  className="reader-para-note"
+                  data-no-page-tap="true"
+                  onClick={() => {
+                    setActiveHighlight(h);
+                    setNoteInput(h.note);
+                  }}
+                >
+                  <i className="rpn-seal" aria-hidden="true">
+                    批
+                  </i>
+                  <span className="rpn-text">{h.note}</span>
+                </span>
+              ))}
+            </Fragment>
+          );
+        })}
+        {currentSection.statusLine && <p className="reader-colophon">{currentSection.statusLine}</p>}
+        <footer className="reader-chapter-tail" aria-label="本节尾记">
+          <span className="rct-count">◇ 本节 {currentChapterChars.toLocaleString()} 字</span>
+          {nextChapterTailHint && <span className="rct-next">{nextChapterTailHint}</span>}
+        </footer>
+      </div>
+    );
+  }, [
+    checkTextSelection,
+    currentChapterChars,
+    currentSection,
+    effectiveLineId,
+    game.platform,
+    nextChapterTailHint,
+    sectionHighlights,
+    selectedParaIndex,
+    speakingParaIndex,
+    targetType,
+  ]);
 
   const padX = reading.pageMargin === "compact" ? "12px" : reading.pageMargin === "wide" ? "28px" : "20px";
   const screenVars = {
@@ -2985,6 +3054,8 @@ export default function ReaderScreen({
             jumpNonce={jumpNonce}
             initialPage={entryPage}
             initialSelector={entrySelector}
+            fallbackSelector={entryFallbackSelector}
+            initialRatio={entryRatio}
             headerTitle={bookTitle}
             headerRight={toc.length > 1 ? `第 ${sectionIndex + 1} / ${toc.length} 节` : undefined}
             footerLeft={currentSection.title}
@@ -3964,6 +4035,7 @@ export default function ReaderScreen({
           worldId={targetType === "world_novel" ? targetId : worldId}
           lineId={targetType === "world_novel" ? effectiveLineId : lineId}
           routeNodeIds={targetType === "world_novel" ? routeNodeIds : undefined}
+          cachedNovel={targetType === "world_novel" ? novelBook : undefined}
           targetType={targetType}
           bookId={targetType === "book" ? targetId : null}
           onJumpHighlight={(h) => {

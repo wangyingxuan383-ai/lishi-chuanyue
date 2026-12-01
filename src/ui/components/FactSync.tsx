@@ -23,8 +23,15 @@ export function FactSyncSheet({ ask, onTextOnly, onAdopt, onClose }: {
   const [since, setSince] = useState<string | null>(null);
   const [usageTick, setUsageTick] = useState(0);
   const task = useRef<{ cancel(): void } | null>(null);
+  const alive = useRef(true);
   const autoStarted = useRef(false);
-  useEffect(() => () => task.current?.cancel(), []);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      task.current?.cancel();
+    };
+  }, []);
   const stats = useMemo(() => diffStats(diffText(ask.anchor.original, ask.text)), [ask.anchor.original, ask.text]);
   const hasDiff = stats.added > 0 || stats.removed > 0;
   const sync = async () => {
@@ -33,15 +40,29 @@ export function FactSyncSheet({ ask, onTextOnly, onAdopt, onClose }: {
     task.current = work;
     try {
       const result = await work.done;
+      if (!alive.current || task.current !== work) return;
       setPreview(result);
       setStep("preview");
-    } catch (e) { setError(writingError(e)); setStep("ask"); }
-    finally { task.current = null; setUsageTick((n) => n + 1); }
+    } catch (e) {
+      if (!alive.current || task.current !== work) return;
+      setError(writingError(e));
+      setStep("ask");
+    } finally {
+      if (task.current === work) task.current = null;
+      if (alive.current) setUsageTick((n) => n + 1);
+    }
   };
   useEffect(() => {
     if (!ask.autoStart || autoStarted.current) return;
-    autoStarted.current = true;
-    void sync();
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || !alive.current || autoStarted.current) return;
+      autoStarted.current = true;
+      void sync();
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [ask.autoStart]);
   const run = async (action: () => Promise<void>) => {
     setSaving(true); setError("");

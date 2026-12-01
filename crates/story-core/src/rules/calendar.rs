@@ -523,7 +523,7 @@ pub fn days_between(a: &GameDate, b: &GameDate) -> Option<i64> {
         _ => return None,
     };
     let extra_a = if years > 0 || (years == 0 && b.month > a.month) { extra_month_day(a) } else { 0 };
-    let extra_b = if years < 0 || (years == 0 && a.month > b.month) { extra_month_day(b) } else { 0 };
+    let extra_b = if years == 0 && a.month == b.month && extra_month_day(a) > 0 { 0 } else { extra_month_day(b) };
     Some(
         years * days_before_month(13, a.lunar) + days_before_month(b.month, b.lunar) + b.day
             - days_before_month(a.month, a.lunar)
@@ -881,5 +881,78 @@ mod tests {
             &json!({"atElapsedMinutes": 0, "minuteOfDay": 480, "date": {"era": "公元", "year": 2024, "month": 2, "day": 30, "ceYear": 2024, "lunar": false}}),
             &west
         ).is_none());
+    }
+
+    #[test]
+    fn a17_leap_day_and_lunar_30_even_month_round_trip_without_one_day_drift() {
+        let tang_rules = json!({"lunar": true, "eras": [{"name": "天宝", "startCe": 742, "yearWord": "载"}]});
+        let west_rules = json!({"lunar": false});
+        let leap_feb29 = GameDate {
+            era: "公元".into(),
+            year: 2024,
+            month: 2,
+            day: 29,
+            ce_year: Some(2024),
+            lunar: false,
+        };
+        let lunar_feb30 = GameDate {
+            era: "天宝".into(),
+            year: 7,
+            month: 2,
+            day: 30,
+            ce_year: Some(748),
+            lunar: true,
+        };
+        let lunar_eve30 = GameDate {
+            era: "天宝".into(),
+            year: 7,
+            month: 12,
+            day: 30,
+            ce_year: Some(748),
+            lunar: true,
+        };
+
+        // 1. Exact round-trip `d -> shift_date(origin, d) -> days_between(origin, shifted) == d` across -400..=400
+        for (origin, rules) in [
+            (&leap_feb29, &west_rules),
+            (&lunar_feb30, &tang_rules),
+            (&lunar_eve30, &tang_rules),
+        ] {
+            for d in [-400, -366, -365, -355, -354, -60, -59, -30, -1, 0, 1, 29, 30, 59, 60, 295, 296, 306, 307, 354, 355, 365, 366, 400] {
+                let shifted = shift_date(origin, d, rules).expect("shifted date");
+                assert_eq!(
+                    days_between(origin, &shifted),
+                    Some(d),
+                    "round-trip mismatch from {origin:?} with d={d}, shifted={shifted:?}"
+                );
+            }
+        }
+
+        // 2. Placing timeline events on 2月29日 or lunar even-month 30日 from an earlier start date never spills 1 day late into next month/year
+        let jan1_2024 = GameDate { era: "公元".into(), year: 2024, month: 1, day: 1, ce_year: Some(2024), lunar: false };
+        let days_to_feb29 = days_between(&jan1_2024, &leap_feb29).unwrap();
+        let projected_feb29 = shift_date(&jan1_2024, days_to_feb29, &west_rules).unwrap();
+        assert_eq!(
+            (projected_feb29.year, projected_feb29.month, projected_feb29.day),
+            (2024, 2, 28),
+            "2024-02-29 must not spill into 2024-03-01"
+        );
+
+        let tianbao_jan1 = GameDate { era: "天宝".into(), year: 7, month: 1, day: 1, ce_year: Some(748), lunar: true };
+        let days_to_lunar_feb30 = days_between(&tianbao_jan1, &lunar_feb30).unwrap();
+        let projected_lunar_feb30 = shift_date(&tianbao_jan1, days_to_lunar_feb30, &tang_rules).unwrap();
+        assert_eq!(
+            (projected_lunar_feb30.year, projected_lunar_feb30.month, projected_lunar_feb30.day),
+            (7, 2, 29),
+            "天宝七载二月三十 must stay in 二月 rather than spilling 1 day late into 三月初一"
+        );
+
+        let days_to_eve30 = days_between(&tianbao_jan1, &lunar_eve30).unwrap();
+        let projected_eve30 = shift_date(&tianbao_jan1, days_to_eve30, &tang_rules).unwrap();
+        assert_eq!(
+            (projected_eve30.year, projected_eve30.month, projected_eve30.day),
+            (7, 12, 29),
+            "天宝七载腊月三十 must stay in 天宝七载腊月 rather than spilling 1 day late into 天宝八载正月初一"
+        );
     }
 }

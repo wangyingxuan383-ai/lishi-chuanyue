@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 
-pub const LATEST_VERSION: i64 = 17;
+pub const LATEST_VERSION: i64 = 18;
 pub const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/001.sql")),
     (2, include_str!("migrations/002.sql")),
@@ -22,6 +22,7 @@ pub const MIGRATIONS: &[(i64, &str)] = &[
     (15, include_str!("migrations/015.sql")),
     (16, include_str!("migrations/016.sql")),
     (17, include_str!("migrations/017.sql")),
+    (18, include_str!("migrations/018.sql")),
 ];
 
 pub fn version(connection: &Connection) -> Result<i64> {
@@ -246,5 +247,27 @@ mod tests {
         let text: (i64, String) = db.query_row("SELECT seq,json_extract(event_json,'$.full') FROM execution_progress WHERE run_id='run'", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
         assert_eq!(text, (2, "一二".into()));
         assert_eq!(db.query_row("SELECT seq FROM execution_events WHERE run_id='run'", [], |row| row.get::<_, i64>(0)).unwrap(), 3);
+    }
+
+    #[test]
+    fn v18_adds_nullable_cached_tokens_column_and_preserves_existing_usage_rows() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE schema_version(version INTEGER NOT NULL)").unwrap();
+        for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v <= 17) {
+            if *version == 8 { db.execute_batch(include_str!("execution_lease_schema.sql")).unwrap(); }
+            db.execute_batch(sql).unwrap();
+            db.execute("INSERT INTO schema_version VALUES(?)", [version]).unwrap();
+        }
+        db.execute(
+            "INSERT INTO usage(id,world_id,node_id,purpose,model,prompt_tokens,completion_tokens,estimated,outcome,at) VALUES('u1','w','n','writing:0','m',1200,300,0,'ok','2026-11-30T00:00:00Z')",
+            [],
+        ).unwrap();
+        assert_eq!(migrate(&mut db, None).unwrap(), LATEST_VERSION);
+        let row: (i64, Option<i64>) = db.query_row(
+            "SELECT prompt_tokens, cached_tokens FROM usage WHERE id='u1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(row, (1200, None));
     }
 }

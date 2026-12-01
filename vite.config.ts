@@ -19,5 +19,5 @@ export default defineConfig(({ mode }) => ({
   },
   envPrefix: ["VITE_", "TAURI_ENV_"],
   build: { target: "es2022" },
-  test: { include: ["src/**/*.test.ts", "devserver/**/*.test.ts"] },
+  test: { include: ["src/**/*.test.ts", "src/**/*.test.tsx", "devserver/**/*.test.ts"] },
 }));

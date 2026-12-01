@@ -96,7 +96,7 @@ pub(crate) fn save(reader: &Connection, directory: &Path, label: &str, version: 
     }
     drop(saved);
 
-    let mut file = tempfile::NamedTempFile::new_in(directory).map_err(io_error)?;
+    let mut file = tempfile::Builder::new().prefix(".backup-zip-").tempfile_in(directory).map_err(io_error)?;
     let mut zip = ZipWriter::new(file.as_file_mut());
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).large_file(true);
     zip.start_file(DATABASE, options).map_err(zip_error)?;
@@ -206,6 +206,79 @@ pub(crate) fn clean_legacy(connection: &Connection, directory: &Path) -> Result<
             remove_sidecar(&entry.path())?;
         } else if name.ends_with(".sqlite") && entry.file_type().map_err(io_error)?.is_file() {
             delete(directory, &name)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_interrupted_temp_dir(name: &str) -> bool {
+    name.starts_with(".backup-") && name.len() > ".backup-".len()
+}
+
+fn is_interrupted_temp_file(name: &str) -> bool {
+    (name.starts_with(".backup-zip-") && name.len() > ".backup-zip-".len())
+        || (name.starts_with(".tmp") && name.len() > ".tmp".len())
+}
+
+fn tree_regular_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let Ok(read) = fs::read_dir(path) else { return 0 };
+    read.flatten().map(|entry| tree_regular_bytes(&entry.path())).fold(0u64, u64::saturating_add)
+}
+
+/// Counts bytes occupied by leftover stage directories or unfinished zip files from a killed backup (C8).
+pub(crate) fn interrupted_bytes(directory: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    for entry in entries(directory)? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if (meta.is_dir() && is_interrupted_temp_dir(&name))
+            || (meta.is_file() && is_interrupted_temp_file(&name))
+        {
+            total = total.saturating_add(tree_regular_bytes(&entry.path()));
+        }
+    }
+    Ok(total)
+}
+
+/// Removes only our own temporary `.backup-*` stage directories and `.backup-zip-*` / `.tmp*` files
+/// left behind if the process was killed mid-backup. Never touches formal backups or unknown files (C8).
+pub(crate) fn clean_interrupted(directory: &Path) -> Result<()> {
+    for entry in entries(directory)? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(error)),
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() && is_interrupted_temp_dir(&name) {
+            match fs::remove_dir_all(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(error)),
+            }
+        } else if meta.is_file() && is_interrupted_temp_file(&name) {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(error)),
+            }
         }
     }
     Ok(())

@@ -11,8 +11,9 @@ use crate::{
     chat::{self, Completion, Model, TextSink},
     companion_store::{
         active_memories_for_persona_db, ensure_materialized_session_tx, ensure_schema_db,
-        get_session_db, load_session_messages_db, next_message_seq_tx, project_active_branch,
-        resolve_persona_db, CompanionStore, DEFAULT_PERSONA_ID, MEMORY_PROMPT_CHAR_CAP,
+        extract_persona_bound_line_id, get_session_db, load_session_messages_db,
+        next_message_seq_tx, project_active_branch, resolve_persona_for_session_db, CompanionStore,
+        DEFAULT_PERSONA_ID, MEMORY_PROMPT_CHAR_CAP,
     },
     runtime::LeaseFactory,
     Error, ModelConfig, Result, RunPlan, Store,
@@ -80,7 +81,7 @@ struct ActiveCompanionRun {
     session_id: String,
     gear: String,
     world_id: Option<String>,
-    model_name: String,
+    model_name: Mutex<String>,
     started: Instant,
     totals: Mutex<UsageTotals>,
     cancel: CancellationToken,
@@ -152,6 +153,55 @@ impl Drop for CompactGuard<'_> {
     }
 }
 
+struct ActiveRunGuard {
+    runtime: Arc<CompanionRuntime>,
+    run: Arc<ActiveCompanionRun>,
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        let already_settled = lock_unpoison(&self.run.live).settled_in_db;
+        if !already_settled {
+            let cancelled = self.run.cancel.is_cancelled();
+            self.run.set_quietly(|live| {
+                if live.status == "streaming" {
+                    if cancelled {
+                        live.status = "cancelled".into();
+                    } else {
+                        live.status = "failed".into();
+                        if live.error_text.is_none() {
+                            live.error_text = Some("伴聊回复意外中断，请重试".into());
+                        }
+                    }
+                }
+                live.phase = "done".into();
+                for step in &mut live.steps {
+                    if step["status"] == "running" {
+                        step["status"] = "failed".into();
+                        step["summary"] = if cancelled {
+                            "已停止".into()
+                        } else {
+                            "意外中断".into()
+                        };
+                    }
+                }
+            });
+            let saved_totals = lock_unpoison(&self.run.totals).clone();
+            let elapsed_ms = self.run.started.elapsed().as_millis() as u64;
+            let _ = settle_run_db(&self.runtime.store.0, &self.run, &saved_totals, elapsed_ms);
+            {
+                let mut live = lock_unpoison(&self.run.live);
+                if !live.settled_in_db {
+                    live.settled_in_db = true;
+                    live.seq = live.seq.saturating_add(1);
+                }
+            }
+        }
+        lock_unpoison(&self.runtime.active).remove(&self.run.run_id);
+        self.run.notify.notify_waiters();
+    }
+}
+
 struct PreparedRun {
     run_id: String,
     session_id: String,
@@ -172,6 +222,7 @@ struct PreparedRun {
 struct UsageTotals {
     prompt_tokens: Option<i64>,
     completion_tokens: Option<i64>,
+    cached_tokens: Option<i64>,
     first_token_ms: Option<i64>,
     total_ms: i64,
     request_chars: usize,
@@ -184,10 +235,10 @@ impl UsageTotals {
         }
         self.total_ms = self.total_ms.saturating_add(reply.total_ms as i64);
         if let Some(u) = &reply.usage {
-            if let Some(p) = u["prompt_tokens"]
+            let step_prompt = u["prompt_tokens"]
                 .as_i64()
-                .or_else(|| u["input_tokens"].as_i64())
-            {
+                .or_else(|| u["input_tokens"].as_i64());
+            if let Some(p) = step_prompt {
                 self.prompt_tokens = Some(self.prompt_tokens.unwrap_or(0).saturating_add(p));
             }
             if let Some(c) = u["completion_tokens"]
@@ -196,10 +247,27 @@ impl UsageTotals {
             {
                 self.completion_tokens = Some(self.completion_tokens.unwrap_or(0).saturating_add(c));
             }
+            let norm = crate::chat::normalize_usage(u);
+            if let Some(raw_cached) = norm["cached_tokens"]
+                .as_i64()
+                .or_else(|| u["cachedTokens"].as_i64())
+                .or_else(|| u["cacheRead"].as_i64())
+            {
+                let clamped = match step_prompt {
+                    Some(p) => raw_cached.clamp(0, p.max(0)),
+                    None => raw_cached.max(0),
+                };
+                self.cached_tokens = Some(self.cached_tokens.unwrap_or(0).saturating_add(clamped));
+            }
         }
     }
 
-    fn json_with_fallback(&self, output_text: &str, thinking_text: &str, elapsed_ms: u64) -> (Value, i64, i64, bool) {
+    fn json_with_fallback(
+        &self,
+        output_text: &str,
+        thinking_text: &str,
+        elapsed_ms: u64,
+    ) -> (Value, i64, i64, Option<i64>, bool) {
         let estimated = self.prompt_tokens.is_none() || self.completion_tokens.is_none();
         let prompt = self
             .prompt_tokens
@@ -207,19 +275,23 @@ impl UsageTotals {
         let completion = self.completion_tokens.unwrap_or_else(|| {
             (output_text.chars().count() + thinking_text.chars().count()) as i64
         });
+        let cached = self.cached_tokens.map(|c| c.clamp(0, prompt.max(0)));
         let total_ms = if self.total_ms > 0 {
             self.total_ms
         } else {
             elapsed_ms as i64
         };
-        let val = json!({
+        let mut val = json!({
             "promptTokens": prompt,
             "completionTokens": completion,
             "firstTokenMs": self.first_token_ms,
             "totalMs": total_ms,
             "estimated": estimated,
         });
-        (val, prompt, completion, estimated)
+        if let Some(c) = cached {
+            val["cachedTokens"] = json!(c);
+        }
+        (val, prompt, completion, cached, estimated)
     }
 }
 
@@ -294,9 +366,9 @@ fn read_world_snapshot_db(
         db.query_row(
             "SELECT w.title, l.id, l.node_id, s.state_json
              FROM worlds w
-             JOIN lines l ON l.world_id=w.id AND l.id=?2
+             JOIN lines l ON l.world_id=w.id AND l.id=?2 AND l.deleted_at IS NULL
              JOIN states s ON s.node_id=l.node_id
-             WHERE w.id=?1",
+             WHERE w.id=?1 AND w.archived=0",
             params![world_id, line_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -310,9 +382,9 @@ fn read_world_snapshot_db(
             .query_row(
                 "SELECT w.title, l.id, l.node_id, s.state_json
                  FROM worlds w
-                 JOIN lines l ON l.id=w.current_line_id AND l.world_id=w.id
+                 JOIN lines l ON l.id=w.current_line_id AND l.world_id=w.id AND l.deleted_at IS NULL
                  JOIN states s ON s.node_id=l.node_id
-                 WHERE w.id=?1",
+                 WHERE w.id=?1 AND w.archived=0",
                 [world_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -323,6 +395,190 @@ fn read_world_snapshot_db(
     };
     let state: Value = serde_json::from_str(&state_raw).unwrap_or_else(|_| json!({}));
     Ok(Some((title, line_id, head_id, state)))
+}
+
+fn is_valid_http_url(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 8192 || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(ipv6) = host_port.strip_prefix('[') {
+        let Some((inside, after)) = ipv6.split_once(']') else {
+            return false;
+        };
+        if inside.is_empty() {
+            return false;
+        }
+        if let Some(port) = after.strip_prefix(':') {
+            return !port.is_empty() && port.parse::<u16>().is_ok();
+        }
+        return after.is_empty();
+    }
+    let (host, port_opt) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    if let Some(port) = port_opt {
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn sanitize_companion_network(raw: &Value, gear: &str, model_wire: &Value) -> (Value, Vec<String>) {
+    if gear != "research" {
+        return (json!({"mode": "off", "mcps": []}), vec![]);
+    }
+    if !raw.is_object() {
+        let default_snap = json!({"mode": "auto", "mcps": []});
+        return (crate::pi_network::bind_model(&default_snap, model_wire), vec![]);
+    }
+    let raw_mode = raw["mode"].as_str().unwrap_or("auto");
+    let mut mode = if ["off", "auto", "native", "configured"].contains(&raw_mode) {
+        raw_mode
+    } else {
+        "auto"
+    };
+    let mut skipped_mcp_notes = Vec::new();
+    let mut valid_mcps = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    if let Some(servers) = raw["mcps"].as_array() {
+        for entry in servers {
+            if entry.get("enabled") == Some(&Value::Bool(false)) {
+                continue;
+            }
+            let label = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    entry
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("未命名扩展工具")
+                .to_owned();
+            let Some(obj) = entry.as_object() else {
+                skipped_mcp_notes.push(label);
+                continue;
+            };
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let url = obj
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if id.is_empty()
+                || id.len() > 128
+                || !seen_ids.insert(id.to_owned())
+                || !is_valid_http_url(url)
+                || valid_mcps.len() >= 32
+            {
+                skipped_mcp_notes.push(label);
+                continue;
+            }
+            let mut cleaned = obj.clone();
+            cleaned.insert("id".into(), id.into());
+            cleaned.insert("url".into(), url.into());
+            for tool_key in ["allowedTools", "readOnlyTools"] {
+                if let Some(arr) = cleaned.get(tool_key).and_then(Value::as_array) {
+                    let filtered: Vec<Value> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty() && t.len() <= 256 && *t != "*")
+                        .take(500)
+                        .map(Value::from)
+                        .collect();
+                    cleaned.insert(tool_key.into(), Value::Array(filtered));
+                } else if cleaned.contains_key(tool_key) {
+                    cleaned.remove(tool_key);
+                }
+            }
+            let probe = json!({"mode": "configured", "mcps": [Value::Object(cleaned)]});
+            match crate::pi_network::snapshot(&probe) {
+                Ok(mut s) => {
+                    if let Some(first) = s["mcps"].as_array_mut().and_then(|a| a.pop()) {
+                        valid_mcps.push(first);
+                    } else {
+                        skipped_mcp_notes.push(label);
+                    }
+                }
+                Err(_) => skipped_mcp_notes.push(label),
+            }
+        }
+    }
+
+    let mut assembled = json!({
+        "mode": mode,
+        "mcps": valid_mcps,
+    });
+    if raw["search"].is_object() {
+        let mut clean_search = raw["search"].clone();
+        if let Some(u) = clean_search["url"].as_str() {
+            if !u.trim().is_empty() && !is_valid_http_url(u) {
+                if let Some(sobj) = clean_search.as_object_mut() {
+                    sobj.remove("url");
+                }
+            }
+        }
+        if let Ok(s) = crate::pi_network::snapshot(&json!({"mode": "auto", "search": clean_search}))
+        {
+            if s["search"].is_object() {
+                assembled["search"] = s["search"].clone();
+            }
+        }
+    }
+    if raw["native"].is_object() {
+        if let Ok(s) = crate::pi_network::snapshot(&json!({"mode": "auto", "native": raw["native"]}))
+        {
+            if s["native"].is_object() {
+                assembled["native"] = s["native"].clone();
+            }
+        }
+    }
+
+    let has_configured_search = assembled["search"]["provider"]
+        .as_str()
+        .is_some_and(|p| !p.trim().is_empty() && p != "off")
+        || assembled["search"]["url"]
+            .as_str()
+            .is_some_and(is_valid_http_url);
+    if mode == "configured"
+        && assembled["mcps"].as_array().is_none_or(Vec::is_empty)
+        && !has_configured_search
+        && !skipped_mcp_notes.is_empty()
+    {
+        mode = "off";
+        assembled["mode"] = "off".into();
+    }
+
+    let snap = crate::pi_network::snapshot(&assembled)
+        .unwrap_or_else(|_| json!({"mode": mode, "mcps": []}));
+    (crate::pi_network::bind_model(&snap, model_wire), skipped_mcp_notes)
 }
 
 fn format_world_brief_header(title: &str, state: &Value) -> String {
@@ -656,8 +912,12 @@ fn tool_query_preview(name: &str, args: &Value) -> String {
     match name {
         "read_webpage" => args["url"].as_str().unwrap_or("").to_owned(),
         "read_original" => {
-            if let Some(sec) = args["section"].as_i64().or_else(|| args["ref"]["section"].as_i64()) {
-                format!("第 {} 节", sec + 1)
+            if let Some(sec) = args["section"]
+                .as_i64()
+                .or_else(|| args["ref"]["section"].as_i64())
+                .filter(|&s| s >= 0)
+            {
+                format!("第 {} 节", sec.saturating_add(1))
             } else {
                 String::new()
             }
@@ -908,14 +1168,14 @@ fn execute_book_tool_db(
     if let Some(arr) = output.get_mut("sections").and_then(Value::as_array_mut) {
         for sec in arr {
             if let Some(idx) = sec.get("section").and_then(Value::as_i64) {
-                sec["sectionNumber"] = json!(idx + 1);
+                sec["sectionNumber"] = json!(idx.saturating_add(1));
             }
         }
     }
     if let Some(arr) = output.get_mut("excerpts").and_then(Value::as_array_mut) {
         for ex in arr {
             if let Some(idx) = ex.get("section").and_then(Value::as_i64) {
-                ex["sectionNumber"] = json!(idx + 1);
+                ex["sectionNumber"] = json!(idx.saturating_add(1));
             }
         }
     }
@@ -933,7 +1193,7 @@ fn execute_book_tool_db(
             format!(
                 "列出 {} 节目录（允许范围至第 {} 节）",
                 n,
-                output["through"].as_i64().unwrap_or(0) + 1
+                output["through"].as_i64().unwrap_or(0).saturating_add(1)
             )
         }
         "search_original" | "read_original" => {
@@ -1002,7 +1262,7 @@ fn settle_run_db(
     if already {
         return Ok(None);
     }
-    let (usage_json, prompt_tokens, completion_tokens, estimated) =
+    let (usage_json, prompt_tokens, completion_tokens, cached_tokens, estimated) =
         totals.json_with_fallback(&content, &thinking, elapsed_ms);
     let outcome = match status.as_str() {
         "done" => "ok",
@@ -1015,6 +1275,7 @@ fn settle_run_db(
         "companion:chat"
     };
 
+    let model_name = lock_unpoison(&run.model_name).clone();
     let mut db = store.lock()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = now_iso();
@@ -1027,8 +1288,8 @@ fn settle_run_db(
         tx.execute(
             "UPDATE companion_messages SET
                 status=?1, content=?2, thinking=?3, steps_json=?4, citations_json=?5,
-                usage_json=?6, error_text=?7, updated_at=?8
-             WHERE id=?9",
+                usage_json=?6, error_text=?7, model_id=?8, updated_at=?9
+             WHERE id=?10",
             params![
                 status,
                 content,
@@ -1037,6 +1298,7 @@ fn settle_run_db(
                 serde_json::to_string(&citations)?,
                 usage_json.to_string(),
                 error_text.as_deref(),
+                model_name,
                 now,
                 run.run_id
             ],
@@ -1050,11 +1312,12 @@ fn settle_run_db(
         let usage_id = format!("companion:{}", run.run_id);
         tx.execute(
             "INSERT INTO usage(id,world_id,node_id,purpose,profile_id,model,prompt_tokens,
-                               completion_tokens,estimated,first_token_ms,total_ms,outcome,at)
-             VALUES(?1,?2,NULL,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11)
+                               completion_tokens,cached_tokens,estimated,first_token_ms,total_ms,outcome,at)
+             VALUES(?1,?2,NULL,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11,?12)
              ON CONFLICT(id) DO UPDATE SET
                 prompt_tokens=excluded.prompt_tokens,
                 completion_tokens=excluded.completion_tokens,
+                cached_tokens=COALESCE(excluded.cached_tokens,usage.cached_tokens),
                 estimated=excluded.estimated,
                 total_ms=excluded.total_ms,
                 outcome=excluded.outcome",
@@ -1062,9 +1325,10 @@ fn settle_run_db(
                 usage_id,
                 run.world_id.as_deref(),
                 purpose,
-                run.model_name,
+                model_name,
                 prompt_tokens,
                 completion_tokens,
+                cached_tokens,
                 i64::from(estimated),
                 totals.first_token_ms,
                 usage_json["totalMs"].as_i64(),
@@ -1167,8 +1431,13 @@ impl CompanionRuntime {
 
         let runtime = Arc::clone(self);
         let guard = (self.lease)(crate::chat::REQUEST_BACKSTOP_MS);
+        let run_guard = ActiveRunGuard {
+            runtime: Arc::clone(self),
+            run: Arc::clone(&run),
+        };
         tokio::spawn(async move {
             let _keep_alive = guard;
+            let _run_guard = run_guard;
             runtime.execute_run(prep, run).await;
         });
 
@@ -1212,10 +1481,11 @@ impl CompanionRuntime {
             .unwrap_or("chat")
             .to_owned();
 
-        let persona = resolve_persona_db(
+        let persona = resolve_persona_for_session_db(
             &tx,
             session["personaId"].as_str().unwrap_or(DEFAULT_PERSONA_ID),
             session["metadata"].get("personaSnapshot"),
+            session["title"].as_str(),
         )?;
         let memories = active_memories_for_persona_db(
             &tx,
@@ -1265,16 +1535,28 @@ impl CompanionRuntime {
                 }
                 edited.parent_id.clone()
             } else if request.get("parentId").is_some() {
-                request["parentId"]
+                let explicit_parent = request["parentId"]
                     .as_str()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
+                    .map(str::to_owned);
+                if let Some(ref pid) = explicit_parent {
+                    if !existing_all.iter().any(|m| m.id == *pid) {
+                        return Err(invalid("父消息不属于当前会话"));
+                    }
+                }
+                explicit_parent
+            } else if let Some(leaf_id) = session["activeLeafId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !existing_all.iter().any(|m| m.id == leaf_id) {
+                    return Err(invalid("当前分支节点不属于本会话"));
+                }
+                Some(leaf_id.to_owned())
             } else {
-                session["activeLeafId"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| existing_all.last().map(|m| m.id.clone()))
+                existing_all.last().map(|m| m.id.clone())
             };
 
             let u_seq = next_message_seq_tx(&tx, &session_id)?;
@@ -1366,24 +1648,33 @@ impl CompanionRuntime {
         let (_, branch_to_parent) =
             project_active_branch(&updated_all, Some(&assistant_parent_id));
 
-        let bound_world_id = session["boundWorldId"]
+        let raw_bound_world_id = session["boundWorldId"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let bound_line_id = session["boundLineId"]
+        let preferred_line_id = session["boundLineId"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .map(str::to_owned)
+            .or_else(|| {
+                raw_bound_world_id
+                    .as_deref()
+                    .and_then(|wid| extract_persona_bound_line_id(&persona, wid))
+            });
         let mut bound_book_id = session["boundBookId"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
+        let mut effective_bound_world_id: Option<String> = None;
+        let mut bound_line_id: Option<String> = None;
         let mut world_brief: Option<String> = None;
-        if let Some(ref wid) = bound_world_id {
-            if let Some((w_title, _lid, _hid, w_state)) =
-                read_world_snapshot_db(&tx, wid, bound_line_id.as_deref())?
+        if let Some(ref wid) = raw_bound_world_id {
+            if let Some((w_title, resolved_lid, _hid, w_state)) =
+                read_world_snapshot_db(&tx, wid, preferred_line_id.as_deref())?
             {
+                effective_bound_world_id = Some(wid.clone());
+                bound_line_id = Some(resolved_lid);
                 world_brief = Some(format_world_brief_header(&w_title, &w_state));
                 if let Some(w_book) = w_state["source"]["bookId"].as_str().filter(|s| !s.is_empty())
                 {
@@ -1391,14 +1682,44 @@ impl CompanionRuntime {
                 }
             }
         }
+        if let Some(ref bid) = bound_book_id {
+            let book_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM source_books WHERE id=?1)",
+                    [bid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !book_exists {
+                bound_book_id = None;
+            }
+        }
 
         let raw_net = request.get("network").cloned().unwrap_or(Value::Null);
-        let net_snap = crate::pi_network::snapshot(&raw_net)?;
         let model_wire = serde_json::to_value(&model)?;
-        let resolved_network = crate::pi_network::bind_model(&net_snap, &model_wire);
+        let (resolved_network, skipped_mcp_notes) =
+            sanitize_companion_network(&raw_net, &gear, &model_wire);
+        let initial_steps: Vec<Value> = if !skipped_mcp_notes.is_empty() {
+            vec![json!({
+                "id": "step-mcp-skip",
+                "tool": "mcp_config",
+                "label": "检查扩展工具配置",
+                "query": skipped_mcp_notes.join("、"),
+                "status": "failed",
+                "summary": format!("已跳过不可用的扩展工具（{}），继续对话", skipped_mcp_notes.join("、")),
+            })]
+        } else {
+            vec![]
+        };
+        if !initial_steps.is_empty() {
+            tx.execute(
+                "UPDATE companion_messages SET steps_json=?1 WHERE id=?2",
+                params![serde_json::to_string(&initial_steps)?, run_id],
+            )?;
+        }
         let has_web_tools = gear == "research" && resolved_network["mode"] != "off";
         let has_book_tools = gear == "research" && bound_book_id.is_some();
-        let has_world_tool = gear == "research" && world_brief.is_some();
+        let has_world_tool = gear == "research" && effective_bound_world_id.is_some();
 
         let summary_up_to = session["summaryUpToMsgId"].as_str();
         let valid_summary = if let Some(up_to) = summary_up_to.filter(|s| !s.is_empty()) {
@@ -1439,7 +1760,7 @@ impl CompanionRuntime {
             "status": "streaming",
             "content": "",
             "thinking": "",
-            "steps": [],
+            "steps": initial_steps,
             "citations": [],
             "piTaskId": Value::Null,
             "modelId": model.model,
@@ -1457,7 +1778,7 @@ impl CompanionRuntime {
             model,
             fallback_model,
             network: resolved_network,
-            bound_world_id,
+            bound_world_id: effective_bound_world_id,
             bound_line_id,
             bound_book_id,
             book_scope,
@@ -1472,7 +1793,7 @@ impl CompanionRuntime {
             session_id: prep.session_id.clone(),
             gear: prep.gear.clone(),
             world_id: prep.bound_world_id.clone(),
-            model_name: prep.model.model.clone(),
+            model_name: Mutex::new(prep.model.model.clone()),
             started: Instant::now(),
             totals: Mutex::new(UsageTotals::default()),
             cancel: CancellationToken::new(),
@@ -1482,7 +1803,7 @@ impl CompanionRuntime {
                 phase: "thinking".into(),
                 content: String::new(),
                 thinking: String::new(),
-                steps: vec![],
+                steps: initial_steps,
                 citations: vec![],
                 usage: None,
                 error_text: None,
@@ -1543,6 +1864,13 @@ impl CompanionRuntime {
         // Save first, then free the session, then announce the end: a watcher that sees “done”
         // finds the reply stored and may send the next message at once.
         let _ = settle_run_db(&self.store.0, &run, &totals, elapsed_ms);
+        {
+            let mut live = lock_unpoison(&run.live);
+            if !live.settled_in_db {
+                live.settled_in_db = true;
+                live.seq = live.seq.saturating_add(1);
+            }
+        }
         lock_unpoison(&self.active).remove(&run.run_id);
         run.bump(|_| {});
     }
@@ -1560,6 +1888,7 @@ impl CompanionRuntime {
         let mut tried_fallback = false;
         let mut max_tokens_steps = 0u8;
         let mut swapped_max_completion = false;
+        let prior_thinking = lock_unpoison(&run.live).thinking.clone();
         loop {
             if run.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -1573,10 +1902,7 @@ impl CompanionRuntime {
             );
             *lock_unpoison(&run.totals) = totals.clone();
             let run_sink = Arc::clone(run);
-            let base_thinking = {
-                let live = lock_unpoison(&run.live);
-                live.thinking.clone()
-            };
+            let base_thinking = prior_thinking.clone();
             let base_thinking_in = base_thinking.clone();
             let round_thinking = Arc::new(Mutex::new(String::new()));
             let round_thinking_in = Arc::clone(&round_thinking);
@@ -1665,6 +1991,17 @@ impl CompanionRuntime {
                     return Ok(reply);
                 }
                 Err(err) => {
+                    let reset_partial_attempt = || {
+                        run.bump(|live| {
+                            live.thinking = prior_thinking.clone();
+                            if stream_visible_text {
+                                live.content.clear();
+                            }
+                            if live.content.is_empty() {
+                                live.phase = "thinking".into();
+                            }
+                        });
+                    };
                     if let Error::Provider {
                         kind,
                         status,
@@ -1682,6 +2019,7 @@ impl CompanionRuntime {
                                     .extra
                                     .insert("max_completion_tokens".into(), limit.into());
                                 swapped_max_completion = true;
+                                reset_partial_attempt();
                                 continue;
                             }
                             if max_tokens_steps < 4
@@ -1698,6 +2036,7 @@ impl CompanionRuntime {
                                             .insert("max_completion_tokens".into(), next_max.into());
                                     }
                                     max_tokens_steps += 1;
+                                    reset_partial_attempt();
                                     continue;
                                 }
                             }
@@ -1712,7 +2051,9 @@ impl CompanionRuntime {
                             tried_fallback = true;
                             max_tokens_steps = 0;
                             swapped_max_completion = false;
+                            *lock_unpoison(&run.model_name) = backup.model.clone();
                             prep.model = backup;
+                            reset_partial_attempt();
                             continue;
                         }
                     }
@@ -1768,10 +2109,25 @@ impl CompanionRuntime {
         for round in 0..=RESEARCH_MAX_ROUNDS {
             let force_final = round == RESEARCH_MAX_ROUNDS || total_calls >= RESEARCH_MAX_TOOL_CALLS;
             if force_final {
-                messages.push(json!({
-                    "role": "system",
-                    "content": "【查阅阶段已结束】请依据上方已查到的资料完整回答用户问题，不要再调用工具；未查实之处坦诚说明。"
-                }));
+                let wrap_up_note = "【查阅阶段已结束】请依据上方已查到的资料完整回答用户问题，不要再调用工具；未查实之处坦诚说明。";
+                let merged_into_user = messages.last_mut().is_some_and(|last| {
+                    let is_plain_user = last.get("role").and_then(Value::as_str) == Some("user")
+                        && last.get("tool_call_id").is_none()
+                        && last.get("tool_calls").is_none();
+                    if is_plain_user {
+                        if let Some(prev) = last.get("content").and_then(Value::as_str).map(str::to_owned) {
+                            last["content"] = format!("{prev}\n\n{wrap_up_note}").into();
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if !merged_into_user {
+                    messages.push(json!({
+                        "role": "system",
+                        "content": wrap_up_note,
+                    }));
+                }
             }
             run.bump(|live| {
                 live.content.clear();
@@ -1894,7 +2250,61 @@ impl CompanionRuntime {
                     "query": query,
                     "network": prep.network,
                 });
-                let res = self.model.network(req, cancel.child_token()).await?;
+                let res = match self.model.network(req, cancel.child_token()).await {
+                    Ok(ok) => ok,
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(primary_err) => {
+                        if cancel.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        let mcps = prep.network["mcps"].as_array().cloned().unwrap_or_default();
+                        let mut recovered: Option<Value> = None;
+                        if mcps.len() > 1 {
+                            for single_mcp in &mcps {
+                                if cancel.is_cancelled() {
+                                    return Err(Error::Cancelled);
+                                }
+                                let mut single_net = prep.network.clone();
+                                single_net["mcps"] = json!([single_mcp]);
+                                let probe_req = json!({
+                                    "op": "web_search",
+                                    "query": query,
+                                    "network": single_net,
+                                });
+                                if let Ok(ok) = self.model.network(probe_req, cancel.child_token()).await {
+                                    recovered = Some(ok);
+                                    break;
+                                }
+                            }
+                        }
+                        if recovered.is_none() && !mcps.is_empty() {
+                            let can_search_without_mcp = prep.network["mode"] == "auto"
+                                || prep.network["mode"] == "native"
+                                || prep.network["search"]["provider"]
+                                    .as_str()
+                                    .is_some_and(|p| !p.trim().is_empty() && p != "off")
+                                || prep.network["search"]["url"]
+                                    .as_str()
+                                    .is_some_and(is_valid_http_url);
+                            if can_search_without_mcp {
+                                let mut no_mcp_net = prep.network.clone();
+                                no_mcp_net["mcps"] = json!([]);
+                                let fallback_req = json!({
+                                    "op": "web_search",
+                                    "query": query,
+                                    "network": no_mcp_net,
+                                });
+                                if let Ok(ok) = self.model.network(fallback_req, cancel.child_token()).await {
+                                    recovered = Some(ok);
+                                }
+                            }
+                        }
+                        match recovered {
+                            Some(ok) => ok,
+                            None => return Err(primary_err),
+                        }
+                    }
+                };
                 let sources = res["sources"].as_array().cloned().unwrap_or_default();
                 let mut cites = Vec::new();
                 for s in &sources {
@@ -2040,12 +2450,42 @@ impl CompanionRuntime {
     }
 
     async fn stop(&self, request: &Value) -> Result<Value> {
+        let session_matches_alias = |actual_sid: &str, requested_sid: &str| -> bool {
+            if actual_sid == requested_sid {
+                return true;
+            }
+            if let Some(stripped) = requested_sid.strip_prefix("pi:") {
+                return actual_sid == format!("legacy:{stripped}");
+            }
+            if let Some(stripped) = requested_sid.strip_prefix("legacy:") {
+                return actual_sid == format!("pi:{stripped}");
+            }
+            false
+        };
+        let req_run_id = request["runId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let req_session_id = request["sessionId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let target_run = {
             let active = lock_unpoison(&self.active);
-            if let Some(rid) = request["runId"].as_str().filter(|s| !s.is_empty()) {
-                active.get(rid).cloned()
-            } else if let Some(sid) = request["sessionId"].as_str().filter(|s| !s.is_empty()) {
-                active.values().find(|r| r.session_id == sid).cloned()
+            if let Some(rid) = req_run_id {
+                active
+                    .get(rid)
+                    .filter(|r| {
+                        !lock_unpoison(&r.live).settled_in_db
+                            && req_session_id
+                                .is_none_or(|sid| session_matches_alias(&r.session_id, sid))
+                    })
+                    .cloned()
+            } else if let Some(sid) = req_session_id {
+                active
+                    .values()
+                    .find(|r| {
+                        !lock_unpoison(&r.live).settled_in_db
+                            && session_matches_alias(&r.session_id, sid)
+                    })
+                    .cloned()
             } else {
                 None
             }
@@ -2323,7 +2763,7 @@ impl CompanionRuntime {
         totals.absorb(&reply);
         let proto_thinking = extract_completion_thinking(&reply).unwrap_or_default();
         let all_thinking = merge_thinking_parts(&[&proto_thinking, &inline_thinking]);
-        let (_, prompt_tokens, completion_tokens, estimated) =
+        let (_, prompt_tokens, completion_tokens, cached_tokens, estimated) =
             totals.json_with_fallback(&summary_text, &all_thinking, reply.total_ms);
 
         {
@@ -2338,14 +2778,15 @@ impl CompanionRuntime {
             )?;
             tx.execute(
                 "INSERT INTO usage(id,world_id,node_id,purpose,profile_id,model,prompt_tokens,
-                                   completion_tokens,estimated,first_token_ms,total_ms,outcome,at)
-                 VALUES(?1,?2,NULL,'companion:compact',NULL,?3,?4,?5,?6,?7,?8,'ok',?9)",
+                                   completion_tokens,cached_tokens,estimated,first_token_ms,total_ms,outcome,at)
+                 VALUES(?1,?2,NULL,'companion:compact',NULL,?3,?4,?5,?6,?7,?8,?9,'ok',?10)",
                 params![
                     format!("companion-compact:{}", new_id()),
                     bound_world_id.as_deref(),
                     aux_name,
                     prompt_tokens,
                     completion_tokens,
+                    cached_tokens,
                     i64::from(estimated),
                     totals.first_token_ms,
                     reply.total_ms as i64,
@@ -2492,11 +2933,18 @@ mod tests {
             calls: Vec<Value>,
         },
         SlowHang,
+        PanicMidStream,
+        PartialStreamFail {
+            stale_thinking: &'static str,
+            stale_text: &'static str,
+        },
     }
 
     struct FakeModel {
         turns: Mutex<VecDeque<ScriptedTurn>>,
         captured_bodies: Mutex<Vec<Value>>,
+        captured_networks: Mutex<Vec<Value>>,
+        fail_mcp_ids: Mutex<HashSet<String>>,
         web_sources: Value,
     }
 
@@ -2505,6 +2953,8 @@ mod tests {
             Arc::new(Self {
                 turns: Mutex::new(turns.into()),
                 captured_bodies: Mutex::new(vec![]),
+                captured_networks: Mutex::new(vec![]),
+                fail_mcp_ids: Mutex::new(HashSet::new()),
                 web_sources: json!({
                     "provider": "fake",
                     "query": "天宝物价",
@@ -2565,14 +3015,45 @@ mod tests {
                         cancel.cancelled().await;
                         Err(Error::Cancelled)
                     }
+                    ScriptedTurn::PanicMidStream => {
+                        sink("\0thinking:崩溃前残余思考".into());
+                        sink("崩溃前半截文字".into());
+                        panic!("simulated async companion panic");
+                    }
+                    ScriptedTurn::PartialStreamFail {
+                        stale_thinking,
+                        stale_text,
+                    } => {
+                        sink(format!("\0thinking:{stale_thinking}"));
+                        sink(stale_text.to_owned());
+                        Err(Error::Provider {
+                            kind: "stream".into(),
+                            status: None,
+                            message: "连接被中途断开".into(),
+                            partial: true,
+                        })
+                    }
                 }
             })
         }
 
         fn network(&self, request: Value, _cancel: CancellationToken) -> BoxFuture<Result<Value>> {
+            lock_unpoison(&self.captured_networks).push(request.clone());
+            let fail_ids = lock_unpoison(&self.fail_mcp_ids).clone();
             let out = self.web_sources.clone();
             Box::pin(async move {
                 assert_eq!(request["op"], "web_search");
+                if let Some(mcps) = request["network"]["mcps"].as_array() {
+                    for m in mcps {
+                        if let Some(id) = m["id"].as_str() {
+                            if fail_ids.contains(id) {
+                                return Err(Error::Invalid(format!(
+                                    "MCP 握手失败：{id}"
+                                )));
+                            }
+                        }
+                    }
+                }
                 Ok(out)
             })
         }
@@ -3038,7 +3519,7 @@ mod tests {
             session_id: sid.clone(),
             gear: "chat".into(),
             world_id: None,
-            model_name: "test-main".into(),
+            model_name: Mutex::new("test-main".into()),
             started: Instant::now(),
             totals: Mutex::new(UsageTotals::default()),
             cancel: lingering_cancel,
@@ -3182,7 +3663,7 @@ mod tests {
             session_id: sid.clone(),
             gear: "chat".into(),
             world_id: None,
-            model_name: "m".into(),
+            model_name: Mutex::new("m".into()),
             started: Instant::now(),
             totals: Mutex::new(UsageTotals::default()),
             cancel: CancellationToken::new(),
@@ -3260,5 +3741,396 @@ mod tests {
         assert_eq!(ok_del["deleted"], true);
         let remaining = rt.dispatch(json!({"op": "session_list"})).await.unwrap();
         assert_eq!(remaining["sessions"].as_array().unwrap().len(), 0, "no legacy pi:pis-e2 ghost may resurrect");
+    }
+
+    #[tokio::test]
+    async fn r44_e16_active_run_guard_recovers_from_panic_and_prevents_seq_overflow() {
+        // 1. Integer overflow protection in tool_query_preview:
+        let preview = tool_query_preview("read_original", &json!({"section": i64::MAX}));
+        assert_eq!(preview, format!("第 {} 节", i64::MAX));
+        assert_eq!(tool_query_preview("read_original", &json!({"section": -1})), "");
+
+        // 2. ActiveRunGuard settles DB as 'failed' and clears `rt.active` when spawned task panics:
+        let store = setup_db();
+        let fake = FakeModel::new(vec![
+            ScriptedTurn::PanicMidStream,
+            ScriptedTurn::Chat {
+                thinking: "",
+                text: "崩溃恢复后的正常回复",
+            },
+        ]);
+        let rt = Arc::new(CompanionRuntime::new(store.clone(), fake));
+        let created = rt
+            .dispatch(json!({"op": "session_create", "title": "异常保护测试"}))
+            .await
+            .unwrap();
+        let sid = created["session"]["id"].as_str().unwrap().to_owned();
+
+        let sent1 = rt
+            .dispatch(json!({
+                "op": "send",
+                "sessionId": sid,
+                "text": "触发异常",
+                "model": model_cfg(),
+            }))
+            .await
+            .unwrap();
+        let run1 = sent1["runId"].as_str().unwrap().to_owned();
+
+        let mut snap1 = json!({});
+        for _ in 0..40 {
+            snap1 = rt
+                .dispatch(json!({"op": "snapshot", "runId": run1, "afterSeq": 0, "waitMs": 100}))
+                .await
+                .unwrap();
+            if snap1["done"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(snap1["done"], true);
+        assert_eq!(snap1["status"], "failed");
+        assert!(lock_unpoison(&rt.active).is_empty(), "ActiveRunGuard must remove panicked run from active map");
+
+        // Session must NOT stay stuck in Busy — immediate next send succeeds:
+        let sent2 = rt
+            .dispatch(json!({
+                "op": "send",
+                "sessionId": sid,
+                "text": "继续对话",
+                "model": model_cfg(),
+            }))
+            .await
+            .unwrap();
+        let run2 = sent2["runId"].as_str().unwrap();
+        let mut snap2 = json!({});
+        for _ in 0..40 {
+            snap2 = rt
+                .dispatch(json!({"op": "snapshot", "runId": run2, "afterSeq": 0, "waitMs": 100}))
+                .await
+                .unwrap();
+            if snap2["done"] == true {
+                break;
+            }
+        }
+        assert_eq!(snap2["status"], "done");
+        assert_eq!(snap2["content"], "崩溃恢复后的正常回复");
+    }
+
+    #[tokio::test]
+    async fn r44_e21_e22_broken_mcp_isolation_and_clean_fallback_takeover() {
+        let store = setup_db();
+        let fake = FakeModel::new(vec![
+            // 1) Chat gear with broken MCP config in request:
+            ScriptedTurn::Chat {
+                thinking: "",
+                text: "闲聊不受损坏扩展影响",
+            },
+            // 2) Research gear with one broken URL MCP + one runtime-failing MCP + auto web fallback:
+            ScriptedTurn::ToolCall {
+                calls: vec![
+                    json!({"id":"c-web","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"天宝物价\"}"}}),
+                ],
+            },
+            ScriptedTurn::Chat {
+                thinking: "",
+                text: "跳过故障扩展后检索到斗米十余文。",
+            },
+            // 3) E22: Primary fails mid-stream after emitting partial thinking & text -> backup takes over cleanly:
+            ScriptedTurn::PartialStreamFail {
+                stale_thinking: "主模型残留半截思考",
+                stale_text: "主模型残留半截正文",
+            },
+            ScriptedTurn::Chat {
+                thinking: "备用模型完整思考",
+                text: "备用模型完整回复",
+            },
+        ]);
+        lock_unpoison(&fake.fail_mcp_ids).insert("dead-mcp".into());
+
+        let rt = Arc::new(CompanionRuntime::new(store.clone(), fake.clone()));
+        let created = rt
+            .dispatch(json!({"op": "session_create", "title": "MCP与备用模型测试"}))
+            .await
+            .unwrap();
+        let sid = created["session"]["id"].as_str().unwrap().to_owned();
+
+        let broken_network = json!({
+            "mode": "auto",
+            "mcps": [
+                {"id": "bad-url", "name": "坏地址扩展", "url": "not-a-valid-url", "allowedTools": ["*"]},
+                {"id": "dead-mcp", "name": "握手失败扩展", "url": "https://dead-mcp.example.invalid/mcp", "allowedTools": ["search"]}
+            ]
+        });
+
+        // 1. Plain chat gear succeeds even with broken MCP entries:
+        let chat_sent = rt
+            .dispatch(json!({
+                "op": "send",
+                "sessionId": sid,
+                "gear": "chat",
+                "text": "你好",
+                "network": broken_network,
+                "model": model_cfg(),
+            }))
+            .await
+            .unwrap();
+        let chat_rid = chat_sent["runId"].as_str().unwrap();
+        loop {
+            let s = rt
+                .dispatch(json!({"op": "snapshot", "runId": chat_rid, "afterSeq": 0, "waitMs": 200}))
+                .await
+                .unwrap();
+            if s["done"] == true {
+                assert_eq!(s["status"], "done");
+                assert_eq!(s["content"], "闲聊不受损坏扩展影响");
+                break;
+            }
+        }
+
+        // 2. Research gear skips bad-url MCP (recording non-fatal step) and recovers from dead-mcp handshake failure via web fallback:
+        let res_sent = rt
+            .dispatch(json!({
+                "op": "send",
+                "sessionId": sid,
+                "gear": "research",
+                "text": "查天宝物价",
+                "network": broken_network,
+                "model": model_cfg(),
+            }))
+            .await
+            .unwrap();
+        let res_rid = res_sent["runId"].as_str().unwrap();
+        loop {
+            let s = rt
+                .dispatch(json!({"op": "snapshot", "runId": res_rid, "afterSeq": 0, "waitMs": 200}))
+                .await
+                .unwrap();
+            if s["done"] == true {
+                assert_eq!(s["status"], "done");
+                assert_eq!(s["content"], "跳过故障扩展后检索到斗米十余文。");
+                let steps = s["steps"].as_array().unwrap();
+                assert!(steps.iter().any(|st| st["id"] == "step-mcp-skip" && st["status"] == "failed"));
+                assert!(steps.iter().any(|st| st["tool"] == "web_search" && st["status"] == "done"));
+                break;
+            }
+        }
+
+        // 3. E22: Backup model clears stale partial thinking & content from failed primary and records backup modelId:
+        let backup_cfg = json!({
+            "slot": "backup",
+            "url": "https://backup.example.invalid/v1/chat/completions",
+            "model": "test-backup-model",
+            "includeUsage": true
+        });
+        let fb_sent = rt
+            .dispatch(json!({
+                "op": "send",
+                "sessionId": sid,
+                "gear": "chat",
+                "text": "测试主备切换清理",
+                "model": model_cfg(),
+                "fallbackModel": backup_cfg,
+            }))
+            .await
+            .unwrap();
+        let fb_rid = fb_sent["runId"].as_str().unwrap();
+        loop {
+            let s = rt
+                .dispatch(json!({"op": "snapshot", "runId": fb_rid, "afterSeq": 0, "waitMs": 200}))
+                .await
+                .unwrap();
+            if s["done"] == true {
+                assert_eq!(s["status"], "done");
+                assert_eq!(s["thinking"], "备用模型完整思考");
+                assert!(!s["thinking"].as_str().unwrap().contains("主模型残留"));
+                assert_eq!(s["content"], "备用模型完整回复");
+                assert!(!s["content"].as_str().unwrap().contains("主模型残留"));
+                break;
+            }
+        }
+        let detail = rt.dispatch(json!({"op": "session_detail", "id": sid})).await.unwrap();
+        let last_msg = detail["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last_msg["modelId"], "test-backup-model");
+    }
+
+    #[tokio::test]
+    async fn r44_e13_e14_e15_e24_runtime_validations() {
+        let store = setup_db();
+        {
+            let db = store.lock().unwrap();
+            db.execute_batch(
+                "INSERT INTO worlds(id,title,era_id,current_line_id,archived,created_at,updated_at,played_at)
+                 VALUES('w-live','盛唐卷','tang','l-main',0,'t','t','t');
+                 INSERT INTO nodes(id,world_id,seq,kind,created_at) VALUES('n-main','w-live',0,'opening','t'),('n-branch','w-live',1,'turn','t');
+                 INSERT INTO states(node_id,state_json) VALUES
+                   ('n-main','{\"protagonist\":{\"name\":\"李安\",\"identity\":\"西市举子\"},\"time\":{\"start\":\"冬月\"},\"places\":[],\"goals\":[]}'),
+                   ('n-branch','{\"protagonist\":{\"name\":\"李安\",\"identity\":\"东市暗桩\"},\"time\":{\"start\":\"腊月\"},\"places\":[],\"goals\":[]}');
+                 INSERT INTO lines(id,world_id,name,node_id,created_at) VALUES
+                   ('l-main','w-live','主线','n-main','t'),
+                   ('l-branch','w-live','支线','n-branch','t');",
+            )
+            .unwrap();
+        }
+
+        let fake = FakeModel::new(vec![
+            ScriptedTurn::Chat {
+                thinking: "",
+                text: "支线查阅回复",
+            },
+            ScriptedTurn::Chat {
+                thinking: "",
+                text: "回收站世界隔离回复",
+            },
+            ScriptedTurn::SlowHang,
+        ]);
+        let rt = Arc::new(CompanionRuntime::new(store.clone(), fake.clone()));
+
+        // 1. E24: Session bound to persona on `l-branch` reads `l-branch` ("东市暗桩") even when `w-live.current_line_id` is `l-main`:
+        rt.dispatch(json!({
+            "op": "persona_save",
+            "persona": {
+                "id": "npc:w-live:l-branch:advisor",
+                "name": "支线谋士",
+                "roleKind": "advisor",
+                "pureRoleplay": false,
+                "systemPrompt": "你是支线谋士。",
+                "sourceWorldId": "w-live",
+                "boundLineId": "l-branch"
+            }
+        }))
+        .await
+        .unwrap();
+        let sess1 = rt
+            .dispatch(json!({
+                "op": "session_create",
+                "personaId": "npc:w-live:l-branch:advisor",
+                "boundWorldId": "w-live",
+                "activeGear": "research",
+            }))
+            .await
+            .unwrap()["session"]
+            .clone();
+        let sid1 = sess1["id"].as_str().unwrap().to_owned();
+        assert_eq!(sess1["boundLineId"], "l-branch");
+
+        let s_branch = rt
+            .dispatch(json!({
+                "op": "send",
+                "sessionId": sid1,
+                "gear": "research",
+                "text": "查看当前身份",
+                "network": {"mode": "off"},
+                "model": model_cfg(),
+            }))
+            .await
+            .unwrap();
+        let rid1 = s_branch["runId"].as_str().unwrap().to_owned();
+        loop {
+            let s = rt
+                .dispatch(json!({"op": "snapshot", "runId": rid1, "afterSeq": 0, "waitMs": 200}))
+                .await
+                .unwrap();
+            if s["done"] == true {
+                break;
+            }
+        }
+
+        // 2. E13: Sending with a foreign parentId is rejected:
+        let sess2 = rt.dispatch(json!({"op": "session_create"})).await.unwrap()["session"].clone();
+        let sid2 = sess2["id"].as_str().unwrap().to_owned();
+        let foreign_msg = rt
+            .dispatch(json!({
+                "op": "message_append",
+                "sessionId": sid2,
+                "message": {"role": "user", "content": "另一会话消息"}
+            }))
+            .await
+            .unwrap()["message"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cross_err = rt
+            .dispatch(json!({
+                "op": "send",
+                "sessionId": sid1,
+                "text": "跨会话发送",
+                "parentId": foreign_msg,
+                "model": model_cfg(),
+            }))
+            .await;
+        assert!(cross_err.is_err());
+
+        // 3. E14: Soft-deleting `w-live` (`archived = 2`) strips `read_world_brief` and world header on next send:
+        {
+            let db = store.lock().unwrap();
+            db.execute("UPDATE worlds SET archived=2 WHERE id='w-live'", [])
+                .unwrap();
+        }
+        let s_deleted = rt
+            .dispatch(json!({
+                "op": "send",
+                "sessionId": sid1,
+                "gear": "research",
+                "text": "世界删除后继续聊",
+                "network": {"mode": "off"},
+                "model": model_cfg(),
+            }))
+            .await
+            .unwrap();
+        let rid2 = s_deleted["runId"].as_str().unwrap().to_owned();
+        loop {
+            let s = rt
+                .dispatch(json!({"op": "snapshot", "runId": rid2, "afterSeq": 0, "waitMs": 200}))
+                .await
+                .unwrap();
+            if s["done"] == true {
+                break;
+            }
+        }
+
+        {
+            let bodies = lock_unpoison(&fake.captured_bodies);
+            let branch_sys = bodies[0]["messages"][0]["content"].as_str().unwrap();
+            assert!(branch_sys.contains("东市暗桩"));
+            assert!(!branch_sys.contains("西市举子"));
+            assert!(bodies[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == "read_world_brief"));
+
+            let deleted_sys = bodies[1]["messages"][0]["content"].as_str().unwrap();
+            assert!(!deleted_sys.contains("盛唐卷"));
+            assert!(bodies[1].get("tools").is_none() || bodies[1]["tools"].as_array().unwrap().is_empty());
+        }
+
+        // 4. E15: Calling `stop` with already-settled `rid2` while `rid3` is actively streaming must NOT cancel `rid3`:
+        let live_send = rt
+            .dispatch(json!({
+                "op": "send",
+                "sessionId": sid1,
+                "text": "新运行中",
+                "model": model_cfg(),
+            }))
+            .await
+            .unwrap();
+        let rid3 = live_send["runId"].as_str().unwrap().to_owned();
+
+        let stale_stop = rt
+            .dispatch(json!({"op": "stop", "runId": rid2, "sessionId": sid1}))
+            .await
+            .unwrap();
+        assert_eq!(stale_stop["accepted"], false);
+        let run3_handle = lock_unpoison(&rt.active).get(&rid3).cloned().unwrap();
+        assert!(!run3_handle.cancel.is_cancelled(), "stale runId stop must not cancel newly started run");
+
+        // Stopping with matching `rid3` cancels cleanly:
+        let real_stop = rt
+            .dispatch(json!({"op": "stop", "runId": rid3, "sessionId": sid1}))
+            .await
+            .unwrap();
+        assert_eq!(real_stop["accepted"], true);
+        assert_eq!(real_stop["status"], "cancelled");
     }
 }

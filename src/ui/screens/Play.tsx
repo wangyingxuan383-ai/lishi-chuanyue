@@ -1,7 +1,8 @@
 // The play screen (PLAN_V3 §4.3–4.4): story stream, choices, input bar,
 // regenerate/variants, long-press menu, stop/interrupt, character panel.
+import "../styles/r44-play.css";
 import type { SourceScope } from "../../engine/sources/scope";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { eraContext } from "../../engine/era";
 import { nowOf, timeRows } from "../../engine/calendar/clock";
 import type { ContextPreview } from "../../engine/game";
@@ -9,16 +10,13 @@ import { challengeInputOf, challengeView } from "../../engine/modes";
 import type { TurnRecord } from "../../engine/state/apply";
 import * as tree from "../../engine/tree";
 import type { Repo } from "../../engine/db/repo";
-import type { ActionMode, Challenge, Script, StoryNode, World, WorldState } from "../../engine/types";
-import { PAPER_TONES, resolvedTheme, useApp, useBack } from "../app/context";
-import { BookmarkSheet, LinesSheet } from "../components/Lines";
+import type { ActionMode, Challenge, Chapter, Pin, Script, StoryNode, World, WorldState } from "../../engine/types";
+import { PAPER_TONES, resolvedTheme, useApp } from "../app/context";
 import { Panel, type Tab } from "../components/Panel";
-import { TimeCorrectionSheet } from "../components/TimeCorrectionSheet";
-import { RulesSheet } from "../components/RulesSheet";
 import { MenuSheet, Sheet } from "../components/Sheet";
 import { RecapCard, useRecap } from "../components/Recap";
 import { TocSheet } from "../components/Toc";
-import { StoryText, daypart, waitingLine } from "../components/StoryText";
+import { daypart } from "../components/StoryText";
 import { fromSetup } from "./openingDraft";
 import { useMedia, useMouse, useWide } from "../components/useMedia";
 import { EndingCard, LifeSheet, useSealToast } from "../components/LifeSheet";
@@ -28,33 +26,49 @@ import { NovelExportSheet } from "../components/NovelExportSheet";
 import { Paginator, type PaginatorHandle } from "../components/Paginator";
 import { addReaderHighlight } from "../../engine/reader/store";
 import { useShortcuts } from "../components/useShortcuts";
-import { ShortcutsSheet } from "../components/ShortcutsSheet";
 import { Icon } from "../components/Icon";
 import { buzz, motionLevel, motionOn } from "../app/motion";
-import { ReadingQuickSheet } from "./play/ReadingQuick";
 import { adoptRewrite, adoptCanonCorrection, adoptPlayerRevision, assertWritingAnchor, headFollowsUpkeep, isLatestPassage, STALE_WRITING, WritingError, writingError, type WritingAnchor, type CanonCorrectionPreview, type PlayerRevisionPreview } from "../../engine/writing/assist";
+
+import { LazyBoundary, lazyWithRetry } from "../app/lazyWithRetry";
+
+const ReadingQuickSheet = lazyWithRetry(async () => ({ default: (await import("./play/ReadingQuick")).ReadingQuickSheet }));
+const TimeCorrectionSheet = lazyWithRetry(async () => ({ default: (await import("../components/TimeCorrectionSheet")).TimeCorrectionSheet }));
+const BookmarkSheet = lazyWithRetry(async () => ({ default: (await import("../components/Lines")).BookmarkSheet }));
+const LinesSheet = lazyWithRetry(async () => ({ default: (await import("../components/Lines")).LinesSheet }));
+const RulesSheet = lazyWithRetry(async () => ({ default: (await import("../components/RulesSheet")).RulesSheet }));
+const ShortcutsSheet = lazyWithRetry(async () => ({ default: (await import("../components/ShortcutsSheet")).ShortcutsSheet }));
+const WritingDesk = lazyWithRetry(async () => ({ default: (await import("../components/WritingDesk")).WritingDesk }));
+const ReferenceSheet = lazyWithRetry(async () => ({ default: (await import("../components/Sources")).ReferenceSheet }));
+const WorldSettingsSheet = lazyWithRetry(async () => ({ default: (await import("./play/WorldSettingsSheet")).WorldSettingsSheet }));
+
 import { FactSyncSheet, type FactSyncAsk } from "../components/FactSync";
 import { WritingAssist, type WritingAssistMode, type WritingDraft } from "../components/WritingAssist";
-import { WritingDesk } from "../components/WritingDesk";
 import { PlayQualityEffects } from "../components/PlayQualityEffects";
 import { AutoplaySheet, ChallengeEndCard, ModeBanner, ScriptEndCard, endsAt } from "../components/Modes";
 import { ScriptSheet } from "../components/ScriptSheet";
 import { ChallengeSheet } from "../components/ChallengeSheet";
-import { ReferenceSheet } from "../components/Sources";
+import { ActiveWritingTurn, ToBottomButton, usePagedStreamKey } from "./play/ActiveWritingTurn";
 import { AskSheet } from "./play/AskSheet";
-import { InputModeSheet } from "./play/PlayInput";
+import { ChapterDetailSheet, ChapterEndCard, ChapterHeading, buildChapterStreamMap, type ChapterStreamItem } from "./play/ChapterBlocks";
 import { Composer } from "./play/Composer";
-import { HeadTools, NextChoices, NoticeCard, StampBurst, WritingTurn, milestoneOf } from "./play/StoryParts";
-import { EPILOGUE, HINTS, MODE_SAVED, PAGE } from "./play/constants";
+import { DepthSheet } from "./play/DepthSheet";
+import { EntityLookupSheet, type InspectedEntity } from "./play/EntityLookupSheet";
+import { EpilogueSheet } from "./play/EpilogueSheet";
+import { buildEntityMatcher, entityMatcherSignature, type EntityHit, type EntityMatcher } from "./play/entityMatcher";
 import { HintInput } from "./play/HintInput";
-import { MoreMenu, PassageMenu, PassageMoreMenu } from "./play/PlayMenus";
+import { InputModePopover, InputModeSheet } from "./play/PlayInput";
+import { MoreMenu, PassageMenu, PassageMoreMenu, type PlaySheetName } from "./play/PlayMenus";
+import { QuickPhrasesSheet, useQuickActions } from "./play/QuickPhrasesBar";
+import { formatCompactTopbarTime, useR44LayoutPreview } from "./play/r44LayoutPreview";
 import { RememberSheet } from "./play/RememberSheet";
 import { SkipSheet } from "./play/SkipSheet";
+import { HeadTools, NextChoices, NoticeCard, StampBurst, milestoneOf } from "./play/StoryParts";
 import { StorySheet } from "./play/StorySheet";
+import { TurnReferencesSheet, extractTurnReferences } from "./play/TurnReferencesSheet";
 import { TurnView } from "./play/TurnView";
-import type { Gen, WritingSettings } from "./play/types";
-import { WorldSettingsSheet } from "./play/WorldSettingsSheet";
-import { DepthSheet } from "./play/DepthSheet";
+import type { WritingSettings } from "./play/types";
+import { EPILOGUE, HINTS, MODE_SAVED, PAGE } from "./play/constants";
 import { CanonNotesSheet, NoteEntry, type NoteStart } from "../components/CanonNotes";
 import { PassageUsageSheet, TurnUsageLine, WorldUsageSheet } from "../components/TurnUsage";
 import { LONG_BOOK_SECTION_THRESHOLD, RECOMMENDED_NOTE_SPAN, listNotes, nextNoteReach, noteNearEnd } from "../../engine/sources/notes";
@@ -63,11 +77,14 @@ import { useGeneration } from "./play/useGeneration";
 import { usePlayDraft } from "./play/usePlayDraft";
 import { useAssistantBusy } from "./play/useAssistantBusy";
 import { useNotificationGate } from "./play/useNotificationGate";
+import { usePassageTts } from "./play/usePassageTts";
 
 interface CachedPlayView {
   world: World;
   cursor: tree.Cursor;
   nodes: StoryNode[];
+  chapters: Chapter[];
+  pins: Pin[];
   hasMore: boolean;
   routeTurns: number;
   state: WorldState;
@@ -136,6 +153,9 @@ export function looksLikeMetaQuestion(text: string): boolean {
 
 export default function Play({ worldId, active = true, resumeRunId }: { worldId: string; active?: boolean; resumeRunId?: string }) {
   const { game, push, replace, toast, devMode, pop, profile, reading } = useApp();
+  const r44Preview = useR44LayoutPreview();
+  const { layoutPreview, toolsVariant, passageMenuPreview } = r44Preview;
+
   if (!cacheHookedGames.has(game)) {
     cacheHookedGames.add(game);
     game.onAgentChange((id) => invalidatePlayViewCache(id));
@@ -144,6 +164,8 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   const cachedView = getPlayViewCache(game.repo, worldId);
   const [world, setWorld] = useState<World | null>(() => cachedView?.world ?? null);
   const [cursor, setCursor] = useState<tree.Cursor | null>(() => cachedView?.cursor ?? null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  useEffect(() => { setLoadError(null); }, [worldId]);
   // The head now, for toast actions: one offered before a newer turn or edit does nothing.
   const headRef = useRef<string | null>(cachedView?.cursor.head.id ?? null);
   headRef.current = cursor?.head.id ?? null;
@@ -151,9 +173,13 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   const still = (headId: string, run: () => void) => () => { if (headRef.current === headId && !busyRef.current) run(); else toast("故事已经往下走了，这一步不再适用"); };
   const [nodes, setNodes] = useState<StoryNode[]>(() => cachedView?.nodes ?? []);
   const visibleNodes = useRef<StoryNode[]>(cachedView?.nodes ?? []);
+  const [chapters, setChapters] = useState<Chapter[]>(() => cachedView?.chapters ?? []);
+  const [pins, setPins] = useState<Pin[]>(() => cachedView?.pins ?? []);
   const [hasMore, setHasMore] = useState(() => cachedView?.hasMore ?? false);
   const limit = useRef(Math.max(PAGE, cachedView?.nodes.length ?? PAGE));
   const [state, setState] = useState<WorldState | null>(() => cachedView?.state ?? null);
+  const stateRef = useRef<WorldState | null>(state);
+  stateRef.current = state;
   const [variants, setVariants] = useState<tree.Variants | null>(() => cachedView?.variants ?? null);
   const [agentFloor, setAgentFloor] = useState<number | undefined>();
   const [routeTurns, setRouteTurns] = useState(() => cachedView?.routeTurns ?? 0);
@@ -163,8 +189,15 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   const [endSeen, setEndSeen] = useState<string | null>(null);
   /** 旁观: the input offers 幕后 / 写 only. */
   const watch = world?.settings.pilot === "ai";
+  const watchRef = useRef(watch);
+  watchRef.current = watch;
   const draft = usePlayDraft(game, worldId, !!world, watch);
   const { input, setInput, note, setNote, noteOpen, setNoteOpen, modeIndex, setModeIndex, modeList, currentMode } = draft;
+  const inputRef = useRef(input);
+  inputRef.current = input;
+  const quickActions = useQuickActions(game.repo);
+  const passageTts = usePassageTts(game.platform, active, toast);
+
   const [menuNode, setMenuNode] = useState<StoryNode | null>(null);
   const [menuMore, setMenuMore] = useState<StoryNode | null>(null);
   const [editing, setEditing] = useState<{ node: StoryNode; field: "narrative" | "action"; text: string } | null>(null);
@@ -172,8 +205,12 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   const [context, setContext] = useState<ContextPreview | null>(null);
   const [remember, setRemember] = useState<{ node: StoryNode; text: string } | null>(null);
   const [bookmark, setBookmark] = useState<{ node: StoryNode; name: string } | null>(null);
-  const [sheet, setSheet] = useState<"more" | "reading" | "depth" | "notes" | "usage" | "hints" | "settings" | "story" | "lines" | "time" | "rules" | "duration" | "reference" | "skip" | "ask" | "toc" | "excerpts" | "export" | "life" | "keys" | "script" | "challenge" | "autoplay" | null>(null);
+  const [sheet, setSheet] = useState<PlaySheetName | "more" | "reading" | "depth" | "hints" | "time" | "rules" | "duration" | "script" | "challenge">(null);
   const [cardNode, setCardNode] = useState<StoryNode | null>(null);
+  const [inspectedEntity, setInspectedEntity] = useState<InspectedEntity | null>(null);
+  const [chapterSheet, setChapterSheet] = useState<ChapterStreamItem | null>(null);
+  const [turnRefsNode, setTurnRefsNode] = useState<StoryNode | null>(null);
+
   const paginatorRef = useRef<PaginatorHandle>(null);
   const isPaged = reading.pageMode === "paged";
   const [panel, setPanel] = useState(false);
@@ -186,16 +223,41 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   const [askAuto, setAskAuto] = useState(false);
   const [metaPrompt, setMetaPrompt] = useState<MetaPromptState | null>(null);
   const openAskFromComposer = useCallback(() => {
-    const draftText = input.trim();
+    const draftText = inputRef.current.trim();
     setAskAuto(false);
     setAskInitial(draftText);
     setSheet("ask");
-  }, [input]);
+  }, []);
   const openNotes = useCallback(() => setSheet("notes"), []);
-  // Stable handlers for every passage, so TurnView's memo holds while text streams in (R43 D6).
+  // Stable handlers for every passage, so TurnView's memo holds while text streams in (R43 D6, R44 C2).
   const openWritingRef = useRef<((kind: "rewrite" | "polish", node: StoryNode, initialMode?: WritingAssistMode) => void) | null>(null);
   const canonCheck = useCallback((n: StoryNode) => openWritingRef.current?.("rewrite", n, "canon"), []);
   const askCanon = useCallback((q: string) => { setAskAuto(false); setAskInitial(q); setSheet("ask"); }, []);
+  const onInspectEntity = useCallback((hit: EntityHit) => {
+    const cur = stateRef.current;
+    if (!cur) return;
+    if (hit.kind === "person") {
+      const person = cur.people.find((p) => p.id === hit.id);
+      if (person) setInspectedEntity({ kind: "person", person, matchedText: hit.matchedText });
+    } else {
+      const card = cur.cards.find((c) => c.id === hit.id);
+      if (card) setInspectedEntity({ kind: "card", card, matchedText: hit.matchedText });
+    }
+  }, []);
+  const openTurnRefs = useCallback((n: StoryNode) => setTurnRefsNode(n), []);
+  const onSelectChapter = useCallback((item: ChapterStreamItem) => setChapterSheet(item), []);
+
+  // Memoized EntityMatcher (R44 D1): rebuilt ONLY when entity names/aliases/keys or `reading.inlineLookup` change.
+  const matcherSig = reading.inlineLookup ? entityMatcherSignature(state) : "";
+  const matcherCacheRef = useRef<{ sig: string; matcher: EntityMatcher | null }>({ sig: "", matcher: null });
+  if (matcherCacheRef.current.sig !== matcherSig) {
+    matcherCacheRef.current = {
+      sig: matcherSig,
+      matcher: matcherSig && state ? buildEntityMatcher(state.people, state.cards, state.protagonist, matcherSig) : null,
+    };
+  }
+  const entityMatcher = matcherCacheRef.current.matcher;
+
   const wide = useWide();
   const mouse = useMouse();
   /** Room for the long placeholders in the one-line input box. */
@@ -209,7 +271,14 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
     el.style.height = "auto";
     el.style.height = `${el.scrollHeight}px`;
   }, [input]);
-  const [atBottom, setAtBottom] = useState(true);
+  const [atBottom, setAtBottomState] = useState(true);
+  const atBottomRef = useRef(true);
+  atBottomRef.current = atBottom;
+  const setAtBottom = useCallback((next: boolean) => {
+    if (atBottomRef.current === next) return;
+    atBottomRef.current = next;
+    setAtBottomState(next);
+  }, []);
   const [typing, setTyping] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const shownPage = useRef(active);
@@ -246,9 +315,9 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   type ReadingAnchor = { nodeId: string; paragraph: number; offset: number; top: number; order: string[] };
   const assistantAnchor = useRef<ReadingAnchor | null>(null);
   const [returnAnchor, setReturnAnchor] = useState<ReadingAnchor | null>(null);
-  const captureReading = () => {
+  const captureReading = useCallback(() => {
     const el = scroller.current;
-    if (!active || !el || el.clientHeight <= 0) return;
+    if (!shownPage.current || !el || el.clientHeight <= 0) return;
     const turns = [...el.querySelectorAll<HTMLElement>("[data-node-id]")];
     if (!turns.length || turns[0]?.getBoundingClientRect().height === 0) return;
     const top = el.getBoundingClientRect().top;
@@ -257,7 +326,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
     const paragraphs = [...node.querySelectorAll<HTMLElement>(".story-text p")];
     const p = paragraphs.find((item) => item.getBoundingClientRect().bottom > top + 1);
     assistantAnchor.current = { nodeId: node.dataset.nodeId, paragraph: p ? paragraphs.indexOf(p) : -1, offset: (p ?? node).getBoundingClientRect().top - top, top: el.scrollTop, order: turns.map((item) => item.dataset.nodeId!) };
-  };
+  }, []);
   const follow = useRef(reading.autoScroll);
   const initialScroll = useRef(true);
   const readingLoaded = useRef(false);
@@ -281,8 +350,6 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   const refresh = useCallback(async (keepLimit = limit.current) => {
     const inflight = refreshQueue.current;
     if (inflight) {
-      // The running refresh may have read before the change that asked for this one (a saved
-      // 设定集 or panel): read once more after it, shared by everyone asking meanwhile (R43 D5).
       inflight.againLimit = Math.max(inflight.againLimit ?? 0, keepLimit);
       inflight.again ??= inflight.promise.catch(() => {}).then(() => {
         if (refreshQueue.current === inflight) refreshQueue.current = null;
@@ -292,73 +359,92 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
     }
     const task = (async () => {
       const version = ++refreshVersion.current;
-      const [w, c] = await Promise.all([
-        game.repo.getWorld(worldId),
-        tree.cursor(game.repo, worldId).catch(() => null),
-      ]);
-      if (!w || !c) return pop();
-      // Pre-size the first path query to accommodate newly appended turns without a second full walk (R31-P3).
-      const visible = visibleNodes.current;
-      const initialFetch = Math.max(keepLimit, visible.length + 2);
-      let [path, currentState] = await Promise.all([
-        game.repo.path(c.head.id, initialFetch + 1),
-        game.repo.getState(c.head.id),
-      ]);
-      // A growing story keeps the history already on screen. Dropping the first
-      // loaded turn shifts every visible paragraph, even without a scroll call.
-      const oldHead = path.findIndex((n) => n.id === visible.at(-1)?.id);
-      const needed = oldHead < 0 ? keepLimit : Math.max(keepLimit, visible.length + path.length - oldHead - 1);
-      if (needed > initialFetch) {
-        keepLimit = needed;
-        path = await game.repo.path(c.head.id, keepLimit + 1);
-      } else {
-        keepLimit = needed;
-      }
-      let latest = c.head;
-      const byId = new Map(path.map((n) => [n.id, n]));
-      while (latest.kind === "edit") {
-        latest = byId.get(latest.parentId!) ?? (await game.repo.getNode(latest.parentId!))!;
-      }
-      const [currentVariants, previous, summary] = await Promise.all([
-        tree.variants(game.repo, latest),
-        latest.parentId ? game.repo.getState(latest.parentId) : Promise.resolve(null),
-        path.length > keepLimit ? game.repo.homeSummary(c.head.id) : Promise.resolve(null),
-      ]);
-      const loaded = path.slice(-keepLimit);
-      const fullTurns = summary
-        ? summary.turns
-        : path.filter((n) => n.kind === "turn" || n.kind === "fastforward").length;
-      if (version !== refreshVersion.current) return;
-      if (!readingLoaded.current) {
-        const saved = await game.repo.getSetting<string | null>("reading:" + worldId, null);
-        if (version !== refreshVersion.current) return;
-        readingLoaded.current = true;
-        if (loaded.some((n) => n.id === saved) && saved !== loaded.filter((n) => n.kind !== "edit").at(-1)?.id) {
-          restoreReading.current = saved;
-          follow.current = false;
+      try {
+        const w = await game.repo.getWorld(worldId);
+        if (!w) {
+          pop();
+          return;
         }
+        const c = await tree.cursor(game.repo, worldId);
+        if (!c?.line || !c?.head) {
+          throw new Error("暂时没能读取当前路线，请稍后再试");
+        }
+        // Pre-size the first path query to accommodate newly appended turns without a second full walk (R31-P3).
+        const visible = visibleNodes.current;
+        const initialFetch = Math.max(keepLimit, visible.length + 2);
+        let [path, currentState] = await Promise.all([
+          game.repo.path(c.head.id, initialFetch + 1),
+          game.repo.getState(c.head.id),
+        ]);
+        const oldHead = path.findIndex((n) => n.id === visible.at(-1)?.id);
+        const needed = oldHead < 0 ? keepLimit : Math.max(keepLimit, visible.length + path.length - oldHead - 1);
+        if (needed > initialFetch) {
+          keepLimit = needed;
+          path = await game.repo.path(c.head.id, keepLimit + 1);
+        } else {
+          keepLimit = needed;
+        }
+        let latest = c.head;
+        const byId = new Map(path.map((n) => [n.id, n]));
+        while (latest.kind === "edit") {
+          latest = byId.get(latest.parentId!) ?? (await game.repo.getNode(latest.parentId!))!;
+        }
+        const [currentVariants, previous, summary, currentChapters, currentPins] = await Promise.all([
+          tree.variants(game.repo, latest),
+          latest.parentId ? game.repo.getState(latest.parentId) : Promise.resolve(null),
+          path.length > keepLimit ? game.repo.homeSummary(c.head.id) : Promise.resolve(null),
+          game.repo.chaptersOnPath(worldId, c.head.id),
+          game.repo.pinsOnPath(worldId, c.head.id),
+        ]);
+        const loaded = path.slice(-keepLimit);
+        const fullTurns = summary
+          ? summary.turns
+          : path.filter((n) => n.kind === "turn" || n.kind === "fastforward").length;
+        if (version !== refreshVersion.current) return;
+        if (!readingLoaded.current) {
+          const saved = await game.repo.getSetting<string | null>("reading:" + worldId, null);
+          if (version !== refreshVersion.current) return;
+          readingLoaded.current = true;
+          if (loaded.some((n) => n.id === saved) && saved !== loaded.filter((n) => n.kind !== "edit").at(-1)?.id) {
+            restoreReading.current = saved;
+            follow.current = false;
+          }
+        }
+        const more = path.length > keepLimit;
+        setPlayViewCache(game.repo, worldId, {
+          world: w,
+          cursor: c,
+          nodes: loaded,
+          chapters: currentChapters,
+          pins: currentPins,
+          hasMore: more,
+          routeTurns: fullTurns,
+          state: currentState,
+          before: previous,
+          variants: currentVariants,
+        });
+        setLoadError(null);
+        setHasMore(more);
+        limit.current = keepLimit;
+        visibleNodes.current = loaded;
+        setNodes(loaded);
+        setChapters(currentChapters);
+        setPins(currentPins);
+        setRouteTurns(fullTurns);
+        setWorld(w);
+        setCursor(c);
+        setState(currentState);
+        setBefore(previous);
+        setVariants(currentVariants);
+      } catch (err) {
+        if (version !== refreshVersion.current) return;
+        const raw = err instanceof Error ? err.message.trim() : "";
+        const msg = raw && /[\u4e00-\u9fff]/.test(raw)
+          ? raw
+          : "暂时没能读取故事进度，请稍后再试";
+        setLoadError(msg);
+        toast(msg);
       }
-      const more = path.length > keepLimit;
-      setPlayViewCache(game.repo, worldId, {
-        world: w,
-        cursor: c,
-        nodes: loaded,
-        hasMore: more,
-        routeTurns: fullTurns,
-        state: currentState,
-        before: previous,
-        variants: currentVariants,
-      });
-      setHasMore(more);
-      limit.current = keepLimit;
-      visibleNodes.current = loaded;
-      setNodes(loaded);
-      setRouteTurns(fullTurns);
-      setWorld(w);
-      setCursor(c);
-      setState(currentState);
-      setBefore(previous);
-      setVariants(currentVariants);
     })();
     const entry: { promise: Promise<void>; maxLimit: number; again?: Promise<void>; againLimit?: number } = { promise: task, maxLimit: keepLimit };
     refreshQueue.current = entry;
@@ -367,23 +453,20 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
     } finally {
       if (refreshQueue.current === entry) refreshQueue.current = null;
     }
-  }, [game, worldId, pop]);
+  }, [game, worldId, pop, toast]);
   refreshSelf.current = refresh;
-  // Choices and writing tools fold away during a request. Reserve their space
-  // in the story until new words fill it, so a taller viewport cannot clamp a
-  // reader at the bottom upward. No scroll position is restored at completion.
+
   const streamFloor = () => {
     if (reading.pageMode === "paged") return undefined;
     const el = scroller.current;
     const dock = el?.closest(".play")?.querySelector<HTMLElement>(".dock");
-    const input = dock?.querySelector<HTMLElement>(".inputbar");
-    if (!el || !dock || !input) return undefined;
+    const inputEl = dock?.querySelector<HTMLElement>(".inputbar");
+    if (!el || !dock || !inputEl) return undefined;
     const dockStyle = getComputedStyle(dock), storyStyle = getComputedStyle(el);
-    const folding = Math.max(0, dock.offsetHeight - input.offsetHeight - parseFloat(dockStyle.paddingTop) - parseFloat(dockStyle.paddingBottom) - parseFloat(dockStyle.borderTopWidth));
+    const folding = Math.max(0, dock.offsetHeight - inputEl.offsetHeight - parseFloat(dockStyle.paddingTop) - parseFloat(dockStyle.paddingBottom) - parseFloat(dockStyle.borderTopWidth));
     return Math.max(0, el.scrollTop + el.clientHeight + folding - parseFloat(storyStyle.paddingTop) - parseFloat(storyStyle.paddingBottom));
   };
-  // Install the saved passage in the same render that removes its stream (the generation
-  // hook clears the stream). Do not shrink the scroll range while refresh reads SQLite.
+  // Install the saved passage in the same render that removes its stream.
   const showSaved = (node: StoryNode) => {
     refreshVersion.current++;
     const current = visibleNodes.current;
@@ -410,7 +493,9 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
     restoreDraft: draft.restore, clearRestoredDraft: draft.clearIfMatches, onDone: (node) => { void countTurn(); celebrate(node); }, isBusy: () => busyRef.current,
     toast, push, profileId: profile?.id, resumeRunId,
   });
-  const { gen, auto, notice, setNotice, slow, waited, executionStatus } = generation;
+  const { gen, streamStore, auto, notice, setNotice } = generation;
+  const pagedStreamKey = usePagedStreamKey(streamStore, isPaged);
+
   // A finished passage settles with a gold sweep; a milestone is stamped down (华丽, D160).
   const [fresh, setFresh] = useState<string | null>(null);
   const [stamp, setStamp] = useState<{ label: string; sub: string; key: number } | null>(null);
@@ -429,7 +514,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   };
   const busy = !!gen || !!auto || agentBusy;
   busyRef.current = busy;
-  useEffect(() => { if (gen) closeRecap(); }, [!!gen]);
+  useEffect(() => { if (gen && recap) closeRecap(); }, [!!gen, !!recap]);
   const [writing, setWriting] = useState<WritingDraft | null>(null);
   const [factAsk, setFactAsk] = useState<FactSyncAsk | null>(null);
   const [desk, setDesk] = useState(false);
@@ -437,19 +522,17 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   writingScope.current = { worldId, headId: cursor?.head.id, lineId: cursor?.line.id, input, mode: currentMode.mode, busy, active };
   useEffect(() => () => { writingScope.current.active = false; }, []);
   useEffect(() => {
-    // The AI's background 设定集 tidy-up landing on the same route moves the head
-    // but changes nothing the player is rewriting: the open sheet follows it.
     const head = cursor?.head;
     const follows = (anchor: WritingAnchor) => !!head && !busy && anchor.worldId === worldId && anchor.lineId === cursor?.line.id && headFollowsUpkeep(visibleNodes.current, anchor.headId, head.id);
-    setWriting((w) => (w && follows(w.anchor) ? { ...w, anchor: { ...w.anchor, headId: head!.id } } : null));
-    setFactAsk((a) => (a && follows(a.anchor) ? { ...a, anchor: { ...a.anchor, headId: head!.id } } : null));
+    if (writing) setWriting((w) => (w && follows(w.anchor) ? { ...w, anchor: { ...w.anchor, headId: head!.id } } : null));
+    if (factAsk) setFactAsk((a) => (a && follows(a.anchor) ? { ...a, anchor: { ...a.anchor, headId: head!.id } } : null));
   }, [worldId, cursor?.head.id, cursor?.line.id, busy]);
   useEffect(() => {
-    setDesk(false);
+    if (desk) setDesk(false);
   }, [worldId, cursor?.line.id]);
   useEffect(() => {
-    if (busy) setDesk(false);
-  }, [busy]);
+    if (busy && desk) setDesk(false);
+  }, [busy, desk]);
   // After the third turn, once ever: everything a passage can do is behind a long press (AUDIT 4.2).
   const [pressTip, setPressTip] = useState(false);
   const [usageNode, setUsageNode] = useState<string | null>(null);
@@ -460,12 +543,20 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
     if (n >= 3) { setPressTip(true); await game.repo.setSetting("tip:longPress", true); }
   };
   const [modePicker, setModePicker] = useState(false);
+  useEffect(() => {
+    if (busy && modePicker) setModePicker(false);
+  }, [busy, modePicker]);
   const [domOverlayOpen, setDomOverlayOpen] = useState(() => hasModalDomOverlay());
+  const domOverlayRef = useRef(domOverlayOpen);
+  domOverlayRef.current = domOverlayOpen;
   useEffect(() => {
     if (!active || typeof MutationObserver === "undefined" || typeof document === "undefined") return;
     const syncOverlay = () => {
       const open = hasModalDomOverlay();
-      setDomOverlayOpen((prev) => (prev === open ? prev : open));
+      if (domOverlayRef.current !== open) {
+        domOverlayRef.current = open;
+        setDomOverlayOpen(open);
+      }
     };
     syncOverlay();
     const mo = new MutationObserver(syncOverlay);
@@ -475,6 +566,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   const playOverlayOpen =
     !!sheet || (panel && !wide) || !!menuNode || !!menuMore || !!editing ||
     !!rawNode || !!context || !!remember || !!bookmark || !!cardNode ||
+    !!inspectedEntity || !!chapterSheet || !!turnRefsNode ||
     !!writing || !!factAsk || desk || modePicker || !!metaPrompt || !!usageNode || typing || domOverlayOpen;
   useEffect(() => {
     if (!active) return;
@@ -497,11 +589,11 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   const [notesRefreshTick, setNotesRefreshTick] = useState(0);
   const fanficBook = state?.source?.fanfic ? state.source.bookId : null;
   /** 原著进度跟随 went too far (D178): put it back, as an edit the player can undo. */
-  const sourceBack = (position: number) => {
-    const source = state?.source;
+  const sourceBack = useCallback((position: number) => {
+    const source = stateRef.current?.source;
     if (!source) return;
     void game.bindSource(worldId, { ...source, position }).then(() => refresh()).then(() => toast(`原著进度改回第 ${position + 1} 节`)).catch((e: Error) => toast(e.message || "没能改回"));
-  };
+  }, [game, worldId, refresh, toast]);
   useEffect(() => {
     setNotesTip(false);
     if (!fanficBook) return;
@@ -569,6 +661,20 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
       wasInactiveRef.current = true;
       captureReading();
       follow.current = false;
+      setSheet(null);
+      setModePicker(false);
+      setMenuNode(null);
+      setMenuMore(null);
+      setInspectedEntity(null);
+      setChapterSheet(null);
+      setTurnRefsNode(null);
+      setCardNode(null);
+      setUsageNode(null);
+      setMetaPrompt(null);
+      setNotesStart(null);
+      setNotesOpen(null);
+      setAskInitial("");
+      setAskAuto(false);
       return;
     }
     if (!wasInactiveRef.current) return;
@@ -576,10 +682,9 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
     setNotesRefreshTick((n) => n + 1);
     const anchor = assistantAnchor.current;
     let live = true;
-    // Always refresh on return (including paged mode where scroller.current is null).
     void refresh().then(() => { if (live && anchor) setReturnAnchor(anchor); });
     return () => { live = false; };
-  }, [active, refresh]);
+  }, [active, captureReading, refresh]);
   useEffect(() => () => { if (readingTimer.current) clearTimeout(readingTimer.current); }, []);
 
   // The arrow reflects the viewport; following also requires the player's preference.
@@ -597,15 +702,20 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
       if (nearby) void game.repo.setSetting("reading:" + worldId, nearby.dataset.nodeId);
     }, 400);
   };
-  const toBottom = (smooth = false) => {
-    if (reading.pageMode === "paged") {
+  const toBottom = useCallback((smooth = false) => {
+    if (readingRef.current.pageMode === "paged") {
       paginatorRef.current?.goToLastPage();
       setAtBottom(true);
       return;
     }
     const el = scroller.current;
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: smooth && motionOn() ? "smooth" : "auto" });
-  };
+  }, []);
+  const handleToBottomClick = useCallback(() => {
+    follow.current = readingRef.current.autoScroll;
+    toBottom(true);
+  }, [toBottom]);
+
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!active || !el || !nodes.length) return;
@@ -637,14 +747,13 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
       initialScroll.current = false;
     } else if (reading.autoScroll && follow.current) toBottom();
     setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 80);
-  }, [active, returnAnchor, nodes, gen?.text, gen?.phase, notice, recap, reading.autoScroll]);
+  }, [active, returnAnchor, nodes, !!gen, notice, recap, reading.autoScroll, toBottom]);
+
   // Leaving while a passage is written is fine: it keeps writing and the shelf shows it (D160).
   const send = (override?: { mode: ActionMode; text: string }, overrideNote?: string | null, bypassMetaCheck = false) => {
     if (busy || !cursor) return;
     if (!game.llm) { push({ name: "setup" }); return; }
-    // If a failed turn still holds the player's original prompt and they tap bottom “继续”
-    // with an empty box, continue/retry that failed turn instead of discarding their prompt.
-    if (!override && !input.trim() && !draft.directorNote() && notice?.runId && notice.restore && notice.reason !== "cancelled") {
+    if (!override && !input.trim() && !draft.directorNote() && notice?.runId && notice.restore && !notice.restoredInComposer && notice.reason !== "cancelled") {
       const runId = notice.runId;
       void notifications.gate(() => generation.retryExecution(runId));
       return;
@@ -664,9 +773,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
       const mode = candidateMode;
       const text = candidateText;
       const usesComposerDraft = overrideNote === undefined;
-      // An open 幕后要求 goes with a typed action and with a tapped choice alike; historical action edits carry their own note.
       const directorNote = overrideNote !== undefined ? overrideNote : draft.directorNote();
-      // A tapped choice leaves what the player was typing in the box (R28-T009); an editAction leaves the whole composer untouched.
       if (!override) {
         setInput("");
         draft.clearAfterSend(mode, false);
@@ -676,7 +783,6 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
       buzz(game.platform);
       generation.start({
         action: { mode, text },
-        // A failure gives the words back to the box; 再试一次 sends them again without doubling them.
         retry: () => { if (!override) { setInput(""); setNote(""); setNoteOpen(false); } send({ mode, text }, directorNote, true); },
         restore: (mode === "continue" || mode === "skip") && !directorNote ? null : { mode, text, note: directorNote ?? "" },
         run: (on) => game.play(worldId, { mode, text, directorNote }, on),
@@ -717,12 +823,11 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
 
   const goBack = async (node: StoryNode) => {
     if (!cursor) return;
-    const before = cursor.line.id;
+    const beforeLine = cursor.line.id;
     const c = await tree.goBackTo(game.repo, cursor, node.id);
     setNotice(null);
     await refresh();
-    // Going back never deletes anything (it is a new route, or redo returns); say so, and offer the way back.
-    if (c.line.id !== before) toast("已回到这里，原来的路线保留在“世界线”里", { label: "回原路线", run: still(c.head.id, () => void tree.switchLine(game.repo, worldId, before).then(() => refresh())) });
+    if (c.line.id !== beforeLine) toast("已回到这里，原来的路线保留在“世界线”里", { label: "回原路线", run: still(c.head.id, () => void tree.switchLine(game.repo, worldId, beforeLine).then(() => refresh())) });
     else toast("已回到这里", { label: "撤回", run: still(c.head.id, () => void redoAll(c, cursor.head.id)) });
   };
   /** Steps forward again to `target` after going back on the same line. */
@@ -733,8 +838,6 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   };
   const undo = async () => {
     if (!cursor) return;
-    // 撤销 sits under the passage: the AI's own 设定集 tidy-up that followed it in the
-    // background goes with it, instead of being what the tap undoes.
     let c = cursor;
     let skipped = 0;
     while (c.head.kind === "edit" && c.head.meta.upkeep === true && c.head.parentId) { c = await tree.undo(game.repo, c); skipped++; }
@@ -743,7 +846,6 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
     setNotice(null);
     await refresh();
     const what = undone.kind === "edit" ? "这次修改" : undone.actionText ? `“${undone.actionText.slice(0, 12)}${undone.actionText.length > 12 ? "…" : ""}”` : "上一段";
-    // The action comes back to the box (when it is empty), so it can be changed and sent again.
     const back = undone.kind === "turn" && !!undone.actionText?.trim() && undone.actionMode !== "continue" && undone.actionMode !== "skip" && !input.trim();
     if (back) draft.restore({ text: undone.actionText!, mode: undone.actionMode ?? "do", note: undone.directorNote ?? "" });
     const after = c;
@@ -754,7 +856,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   };
   const redo = async () => {
     if (!cursor) return;
-    await tree.redo(game.repo, cursor);
+    await game.redo(worldId);
     setNotice(null);
     await refresh();
     toast("已重做");
@@ -775,10 +877,14 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
       });
       return;
     }
-    setEditing(null);
-    await tree.goBackTo(game.repo, cursor, node.parentId);
-    await refresh();
-    send({ mode, text }, node.directorNote ?? null, true);
+    try {
+      await tree.goBackTo(game.repo, cursor, node.parentId);
+      setEditing(null);
+      await refresh();
+      send({ mode, text }, node.directorNote ?? null, true);
+    } catch (e) {
+      toast(e instanceof Error && e.message.trim() ? e.message : "暂时没能修改行动，请稍后再试");
+    }
   };
 
   const saveRewriteTextOnly = async (node: StoryNode, text: string) => {
@@ -811,11 +917,9 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
     setEditing(null);
     await refresh();
     const afterCur = await tree.cursor(game.repo, anchor.worldId);
-    // Things remembered word for word from the old text no longer say what the passage says.
-    const pins = (await game.repo.pinsOnPath(anchor.worldId, anchor.nodeId)).filter((p) => p.originNodeId === anchor.nodeId && !text.includes(p.text.trim()));
-    // Undo restores original cleanly (clearing `rewritten` when this was the first edit, or restoring the previous manual edit).
+    const pinsAffected = (await game.repo.pinsOnPath(anchor.worldId, anchor.nodeId)).filter((p) => p.originNodeId === anchor.nodeId && !text.includes(p.text.trim()));
     toast(
-      pins.length ? `${customToast ?? "已改写"}；有 ${pins.length} 条记住的事摘自改前的文字，可以到要点里改` : (customToast ?? "已改写，后面的剧情会按改过的文字继续"),
+      pinsAffected.length ? `${customToast ?? "已改写"}；有 ${pinsAffected.length} 条记住的事摘自改前的文字，可以到要点里改` : (customToast ?? "已改写，后面的剧情会按改过的文字继续"),
       {
         label: "撤回",
         run: still(afterCur.head.id, () => {
@@ -849,15 +953,15 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   openWritingRef.current = openWriting;
   const adoptWriting = async (text: string, correction?: CanonCorrectionPreview, revision?: PlayerRevisionPreview, adoptedMode?: WritingAssistMode) => {
     if (!writing) return;
-    const draft = writing;
-    checkScope(draft.anchor);
+    const draftItem = writing;
+    checkScope(draftItem.anchor);
     if (revision) {
-      const [latest, targetNode] = await Promise.all([isLatestPassage(game, draft.anchor), game.repo.getNode(draft.anchor.nodeId)]);
+      const [latest, targetNode] = await Promise.all([isLatestPassage(game, draftItem.anchor), game.repo.getNode(draftItem.anchor.nodeId)]);
       const inPlace = latest && !!targetNode?.parentId;
       const revised = await adoptPlayerRevision(game, revision);
       await refresh();
       if (inPlace) toast("已按你的要求改好；原来的写法留作另一个版本", { label: "换回原版", run: still(revised.head.id, () => void (async () => {
-        const original = await game.repo.getNode(draft.anchor.nodeId);
+        const original = await game.repo.getNode(draftItem.anchor.nodeId);
         if (!original) return;
         const { index } = await tree.variants(game.repo, original);
         const cur = await tree.cursor(game.repo, worldId);
@@ -866,37 +970,37 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
         await tree.switchVariant(game.repo, { ...cur, head: turnHead }, index);
         await refresh();
       })()) });
-      else toast("已改好，进入改写后的路线；原路线和后续剧情保留", { label: "回到原路线", run: still(revised.head.id, () => void tree.switchLine(game.repo, worldId, draft.anchor.lineId).then(() => refresh())) });
+      else toast("已改好，进入改写后的路线；原路线和后续剧情保留", { label: "回到原路线", run: still(revised.head.id, () => void tree.switchLine(game.repo, worldId, draftItem.anchor.lineId).then(() => refresh())) });
       return;
     }
     if (correction) {
       const revised = await adoptCanonCorrection(game, correction);
       await refresh();
-      toast("已进入修订路线，原路线和后续剧情保留", { label: "回到原路线", run: still(revised.head.id, () => void tree.switchLine(game.repo, worldId, draft.anchor.lineId).then(() => refresh())) });
+      toast("已进入修订路线，原路线和后续剧情保留", { label: "回到原路线", run: still(revised.head.id, () => void tree.switchLine(game.repo, worldId, draftItem.anchor.lineId).then(() => refresh())) });
       return;
     }
-    if (draft.kind === "rewrite") {
-      if (adoptedMode === "polish") { await saveTextOnly(draft.anchor, text, "已采用润色"); return; }
-      await applyRewrite(draft.anchor, text);
+    if (draftItem.kind === "rewrite") {
+      if (adoptedMode === "polish") { await saveTextOnly(draftItem.anchor, text, "已采用润色"); return; }
+      await applyRewrite(draftItem.anchor, text);
       return;
     }
-    await assertWritingAnchor(game, draft.anchor);
-    checkScope(draft.anchor);
-    if (writingScope.current.input !== draft.text || writingScope.current.mode !== draft.mode) throw new WritingError("输入已经改过了，请重新润色，保留你刚写的内容。");
+    await assertWritingAnchor(game, draftItem.anchor);
+    checkScope(draftItem.anchor);
+    if (writingScope.current.input !== draftItem.text || writingScope.current.mode !== draftItem.mode) throw new WritingError("输入已经改过了，请重新润色，保留你刚写的内容。");
     setInput(text);
     toast("已放进输入框，还没有发送", { label: "撤回", run: () => {
-      try { checkScope(draft.anchor); if (writingScope.current.input !== text || writingScope.current.mode !== draft.mode) throw new WritingError("输入已经改过了，保留现在的内容。"); setInput(draft.text); }
+      try { checkScope(draftItem.anchor); if (writingScope.current.input !== text || writingScope.current.mode !== draftItem.mode) throw new WritingError("输入已经改过了，保留现在的内容。"); setInput(draftItem.text); }
       catch (e) { toast(writingError(e)); }
     } });
   };
 
   const loadMore = async () => {
     const el = scroller.current!;
-    const before = el.scrollHeight;
+    const beforeHeight = el.scrollHeight;
     const next = limit.current + PAGE;
     limit.current = next;
     await refresh(next);
-    requestAnimationFrame(() => { el.scrollTop += el.scrollHeight - before; });
+    requestAnimationFrame(() => { el.scrollTop += el.scrollHeight - beforeHeight; });
   };
 
   /** Scrolls the story to a passage on the current path, loading earlier pages when it is not shown yet (目录, search). */
@@ -949,12 +1053,83 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
 
   const updateSettings = async (patch: Partial<WritingSettings>) => {
     if (!world) return;
-    const settings = { ...world.settings, ...patch };
-    await game.repo.updateSettings(worldId, settings);
-    setWorld({ ...world, settings });
+    await game.repo.updateSettings(worldId, patch);
+    invalidatePlayViewCache(worldId);
+    const fresh = await game.repo.getWorld(worldId);
+    if (fresh) setWorld(fresh);
+    else setWorld({ ...world, settings: { ...world.settings, ...patch } });
   };
 
-  // Desktop shortcuts (PLAN_V4 E): the same actions as the buttons, with the same conditions.
+  // Stabilized action refs & callbacks for memoized `Composer`, `HeadTools`, and `NextChoices` (R44 C2, B6, D2).
+  const sendRef = useRef(send);
+  sendRef.current = send;
+  const stopOrSend = () => { if (gen || auto) generation.stop(); else send(); };
+  const stopOrSendRef = useRef(stopOrSend);
+  stopOrSendRef.current = stopOrSend;
+  const undoRef = useRef(undo);
+  undoRef.current = undo;
+  const regenerateRef = useRef(regenerate);
+  regenerateRef.current = regenerate;
+  const switchVariantRef = useRef(switchVariant);
+  switchVariantRef.current = switchVariant;
+  const latestNodeRef = useRef<StoryNode | undefined>(turn ?? cursor?.head);
+  latestNodeRef.current = turn ?? cursor?.head;
+
+  const fillComposer = useCallback((text: string, resetMode = true) => {
+    setInput(text);
+    if (resetMode && !watchRef.current) setModeIndex(0);
+    requestAnimationFrame(() => {
+      const el = inputBox.current;
+      if (el) {
+        el.focus();
+        el.style.height = "auto";
+        el.style.height = `${el.scrollHeight}px`;
+      }
+    });
+  }, [setInput, setModeIndex]);
+
+  const handleChoiceTap = useCallback((choice: string) => {
+    if (readingRef.current.choiceTap === "fill") {
+      fillComposer(choice, true);
+      return;
+    }
+    sendRef.current({ mode: watchRef.current ? "direct" : "do", text: choice }, undefined, true);
+  }, [fillComposer]);
+
+  const handleChoiceFill = useCallback((choice: string) => {
+    fillComposer(choice, true);
+  }, [fillComposer]);
+
+  const handleSelectQuickPhrase = useCallback((phrase: string) => {
+    fillComposer(phrase, false);
+  }, [fillComposer]);
+
+  const handleSaveQuickPhrase = useCallback(() => {
+    const text = inputRef.current.trim();
+    if (text && quickActions.addPhrase(text)) {
+      toast("已存为常用行动");
+    }
+  }, [quickActions.addPhrase, toast]);
+
+  const handleManageQuickPhrases = useCallback(() => {
+    setSheet("quickPhrases");
+  }, []);
+
+  const handleComposerModes = useCallback(() => setModePicker((v) => !v), []);
+  const handleComposerDesk = useCallback(() => setDesk(true), []);
+  const handleComposerPolish = useCallback(() => {
+    const target = latestNodeRef.current;
+    if (target) openWritingRef.current?.("polish", target);
+  }, []);
+  const handleComposerAutoplay = useCallback(() => setSheet("autoplay"), []);
+  const handleComposerSend = useCallback(() => sendRef.current(), []);
+  const handleComposerStopOrSend = useCallback(() => stopOrSendRef.current(), []);
+  const handleSwitchVariant = useCallback((d: number) => { void switchVariantRef.current(d); }, []);
+  const handleRegenPlain = useCallback(() => regenerateRef.current(null), []);
+  const handleOpenHints = useCallback(() => setSheet("hints"), []);
+  const handleUndo = useCallback(() => { void undoRef.current(); }, []);
+
+  // Desktop shortcuts (PLAN_V4 E): Alt+1..4 always sends directly per Plan B6.
   const ready = !!world && !!cursor && !!state;
   // Soft keyboard compensation in scroll mode: keep bottom reading position when viewport height shrinks.
   useEffect(() => {
@@ -999,6 +1174,32 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
     "Ctrl+/": { inInputs: true, run: keys },
   }, mouse && active);
 
+  const shown = useMemo(
+    () => (gen?.variant ? nodes.slice(0, nodes.findIndex((n) => n.id === turn?.id)) : nodes),
+    [gen?.variant, nodes, turn?.id],
+  );
+  const chapterMap = useMemo(() => buildChapterStreamMap(chapters, shown), [chapters, shown]);
+  const turnRefsMap = useMemo(() => {
+    const m = new Map<string, NonNullable<ReturnType<typeof extractTurnReferences>>>();
+    if (!world || !state) return m;
+    for (const n of shown) {
+      const extracted = extractTurnReferences(n, { world, state, chapters, pins, nodes: shown });
+      if (extracted) m.set(n.id, extracted);
+    }
+    return m;
+  }, [shown, world, state, chapters, pins]);
+
+  const queueAutoplayNote = useMemo(
+    () =>
+      auto?.runId
+        ? async (text: string) => {
+            await game.queueAutoplayNote(auto.runId!, text);
+            toast(text.trim() ? "已排队，将在下一段生效" : "已取消下一段提示");
+          }
+        : undefined,
+    [auto?.runId, game, toast],
+  );
+
   if (!world || !cursor || !state) return (
     <div
       className="play-layout"
@@ -1007,15 +1208,24 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
       <div className="play">
         <div className="topbar">
           <button className="icon-btn" aria-label="返回" title="返回（Esc）" onClick={() => pop()}><Icon name="back" /></button>
-          <div className="title"><h1>正在展开故事…</h1></div>
+          <div className="title"><h1>{loadError ? "暂时没能打开故事" : "正在展开故事…"}</h1></div>
         </div>
-        <div
-          className="screen-body skeleton-story"
-          aria-label="正在读取"
-          role="status"
-        >
-          {[92, 100, 96, 70, 0, 100, 88, 94, 60].map((w, i) => w ? <i key={i} className="skeleton" style={{ width: `${w}%` }} /> : <br key={i} />)}
-        </div>
+        {loadError ? (
+          <div className="screen-body stack">
+            <p role="alert">{loadError}</p>
+            <div className="row">
+              <button type="button" className="primary" onClick={() => { setLoadError(null); void refresh(); }}>再试一次</button>
+            </div>
+          </div>
+        ) : (
+          <div
+            className="screen-body skeleton-story"
+            aria-label="正在读取"
+            role="status"
+          >
+            {[92, 100, 96, 70, 0, 100, 88, 94, 60].map((w, i) => w ? <i key={i} className="skeleton" style={{ width: `${w}%` }} /> : <br key={i} />)}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -1024,16 +1234,14 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   const placeName = state.places.find((p) => p.id === state.placeId)?.name;
   const place = placeName ?? world.title;
   const now = nowOf(era.clock, state.time.elapsedMinutes);
-  const shown = gen?.variant ? nodes.slice(0, nodes.findIndex((n) => n.id === turn?.id)) : nodes;
+  const compactTime = formatCompactTopbarTime(now.text);
   const mode = currentMode;
   const dead = isDead;
-  const sendLabel = agentBusy ? "等待" : busy ? "停止" : input.trim() ? "发送" : "继续";
-  // The choices live in the story now, so typing no longer hides them (D160).
   const showChoices = !busy && !dead && !!turn?.choices.length && turn.status !== "interrupted";
-  const stopOrSend = () => { if (gen || auto) generation.stop(); else send(); };
-  // The end cards of a script played out or a challenge decided on the latest passage (not after death).
   const ends = turn && !dead && endSeen !== turn.id ? endsAt(state, before) : { challenge: false, script: false };
   const ending = challengeView(state);
+  const currentDepth = depthOf(world.settings);
+
   /** After a 剧本 / 挑战 edit: one line in the story, and a toast that can take it back. */
   const saveMode = async (patch: TurnRecord, summary: string) => {
     const c = await game.editState(worldId, patch, summary, undefined, head.id);
@@ -1054,7 +1262,6 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
   };
   /** 回到之前: to just before the passage that ended it, keeping edits made before that passage (such as adding the challenge). */
   const backOne = () => { const target = nodes.find((n) => n.id === turn?.parentId); if (target) void goBack(target); };
-  const statusText = gen && (gen.detail || { starting: "", thinking: "", writing: "", organizing: "正在整理记录…" }[gen.phase]);
   const sealAlert = !dead && (state.protagonist.statuses.some((x) => x.name === "垂危") || state.protagonist.stats.health <= 25)
     ? "danger"
     : !dead && (state.protagonist.stats.health <= 50 || (state.challenge?.status === "active" && state.challenge.deadlineMinute !== null && state.challenge.deadlineMinute - state.time.elapsedMinutes <= 2 * 1440))
@@ -1073,7 +1280,6 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
         toast("已整理设定集，可以接着修改");
         return true;
       } catch (e) {
-        // A passage started meanwhile, or the story moved on: say so instead of failing silently.
         toast(e instanceof Error ? e.message : "这次没整理出来，稍后再试");
         return false;
       }
@@ -1081,21 +1287,120 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
     onSave: async (patch: TurnRecord, summary: string, expectedHeadId?: string) => { await game.editState(worldId, patch, summary, undefined, expectedHeadId); await refresh(); },
   };
 
+  const renderTurnBlock = (node: StoryNode) => {
+    const isHead = node.id === turn?.id && !busy;
+    const chapterBefore = chapterMap.beforeFirstNode.get(node.id);
+    const chapterAfter = reading.chapterEndCard ? chapterMap.afterLastNode.get(node.id) : undefined;
+    const refCount = turnRefsMap.get(node.id)?.total ?? 0;
+
+    return (
+      <Fragment key={node.id}>
+        {chapterBefore && <ChapterHeading item={chapterBefore} onSelect={onSelectChapter} />}
+        <TurnView
+          node={node}
+          onMenu={setMenuNode}
+          onPanel={openPanel}
+          onSourceBack={isHead ? sourceBack : undefined}
+          onNotes={openNotes}
+          onCanonCheck={state.source ? canonCheck : undefined}
+          onAskCanon={askCanon}
+          entityMatcher={entityMatcher}
+          onInspectEntity={onInspectEntity}
+          refCount={refCount}
+          onOpenRefs={openTurnRefs}
+          pressed={menuNode?.id === node.id}
+          fresh={fresh === node.id}
+          watch={watch}
+        >
+          {isHead ? (
+            <>
+              {isHead && node.status === "interrupted" && (
+                <NoticeCard notice={{ text: `这段没有写完。${notice?.text && !notice.actions.length ? ` ${notice.text}` : ""}`, actions: [{ label: "续写", run: resume }, { label: "重说", run: () => regenerate(null) }], runId: notice?.runId }} onAction={(a) => a.run()} onOpenUsage={() => setSheet("usage")} />
+              )}
+              {isHead && node.status === "no_record" && <p className="muted">这段没能整理出记录，状态可能没有更新。</p>}
+              {isHead && node.kind !== "opening" && node.status !== "interrupted" && (
+                <HeadTools
+                  node={node}
+                  variants={variants}
+                  mouse={mouse}
+                  toolsVariant={toolsVariant}
+                  onSwitch={handleSwitchVariant}
+                  onRegen={handleRegenPlain}
+                  onHints={handleOpenHints}
+                  onUndo={handleUndo}
+                  onMenu={() => setMenuNode(node)}
+                />
+              )}
+              {isHead && reading.usageLine && node.kind !== "edit" && <TurnUsageLine nodeId={node.id} />}
+              {isHead && notesTip && !pressTip && (
+                <div className="tip">先让 AI 整理一下原著主线？写作时带上札记，每段更快、更省，也更贴原著。<button className="ghost" onClick={() => { dismissNotesTip(); setSheet("notes"); }}>去整理</button><button className="ghost" onClick={dismissNotesTip}>不用</button></div>
+              )}
+              {isHead && notesAhead && !notesTip && !pressTip && (
+                <div className="tip">
+                  {notesAhead.preferNewVolume ? (
+                    <>
+                      原著进度到了第 {bookPosition + 1} 节，札记“{notesAhead.title}”已涵盖到第 {notesAhead.to + 1} 节。新建第 {notesAhead.preferNewVolume.from + 1}～{notesAhead.preferNewVolume.to + 1} 节札记？
+                      <button className="ghost" onClick={() => { setNotesOpen({ source: "book", initialRange: notesAhead.preferNewVolume }); dismissAhead(); setSheet("notes"); }}>去新建</button>
+                    </>
+                  ) : (
+                    <>
+                      原著进度到了第 {bookPosition + 1} 节，札记“{notesAhead.title}”整理到第 {notesAhead.to + 1} 节。续整理到第 {notesAhead.reach + 1} 节？
+                      <button className="ghost" onClick={() => { setNotesOpen({ id: notesAhead.id, source: "book" }); dismissAhead(); setSheet("notes"); }}>去续整理</button>
+                    </>
+                  )}
+                  <button className="ghost" onClick={dismissAhead}>不用</button>
+                </div>
+              )}
+              {isHead && pressTip && (
+                <div className="tip">{mouse ? "右键或长按" : "长按"}任意一段，可以改写、回到那里重来、记住这件事或加书签。<button className="ghost" onClick={() => setPressTip(false)}>知道了</button></div>
+              )}
+            </>
+          ) : null}
+        </TurnView>
+        {chapterAfter && <ChapterEndCard item={chapterAfter} />}
+      </Fragment>
+    );
+  };
+
   return (
     <div
       className={`play-layout${wide ? " wide" : ""}`}
       data-paper-tone={reading.paperTone === "default" ? undefined : reading.paperTone}
     >
-    <PlayQualityEffects active={active} revision={`${head.id}:${gen?.phase ?? "idle"}:${writing?.kind ?? ""}:${sheet ?? ""}`} />
-    <div className="play" data-daypart={daypart(now.hour)}>
+    <PlayQualityEffects active={active} revision={`${head.id}:${gen ? "writing" : "idle"}:${writing?.kind ?? ""}:${sheet ?? ""}`} />
+    <div
+      className="play"
+      data-daypart={daypart(now.hour)}
+      data-r44-layout={layoutPreview ? "1" : undefined}
+      data-r44-tools={toolsVariant ?? undefined}
+    >
       <div className="topbar">
         <button className="icon-btn" aria-label="返回" title="返回（Esc）" onClick={() => pop()}><Icon name="back" /></button>
         <button className="title" aria-label="此时此地" title="此时此地" onClick={() => setSheet("time")}>
           <h1>{place}</h1>
-          <div className="subtitle">{now.text}</div>
+          <div className="subtitle topbar-time">
+            <span className="topbar-date">{compactTime.datePart}</span>
+            {compactTime.timePart && <>{" "}<span className="topbar-shichen">{compactTime.timePart}</span></>}
+          </div>
         </button>
+        {layoutPreview && (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="伴聊"
+            title="伴聊"
+            onClick={() => {
+              captureReading();
+              push({ name: "companion", worldId, lineId: cursor.line.id });
+            }}
+          >
+            <Icon name="chat" size={20} />
+          </button>
+        )}
         {!wide && <button className="icon-btn" aria-label="角色" title="角色" onClick={() => openPanel()}><span className="name-seal" data-alert={sealAlert} aria-hidden="true">{(state.protagonist.name.trim() || "我")[0]}</span></button>}
-        <button className={`icon-btn depth-btn depth-${depthOf(world.settings)}`} aria-label={`生成档位：${DEPTH_LABEL[depthOf(world.settings)]}`} title={`生成档位：${DEPTH_LABEL[depthOf(world.settings)]}`} onClick={() => setSheet("depth")}><span aria-hidden="true">{DEPTH_MARK[depthOf(world.settings)]}</span></button>
+        {!layoutPreview && (
+          <button className={`icon-btn depth-btn depth-${currentDepth}`} aria-label={`生成档位：${DEPTH_LABEL[currentDepth]}`} title={`生成档位：${DEPTH_LABEL[currentDepth]}`} onClick={() => setSheet("depth")}><span aria-hidden="true">{DEPTH_MARK[currentDepth]}</span></button>
+        )}
         <button className="icon-btn reading-btn" aria-label="字号与主题" title="字号与主题" onClick={() => setSheet("reading")}><span aria-hidden="true">Aa</span></button>
         <button className="icon-btn" aria-label="更多" title="更多" onClick={() => setSheet("more")}><Icon name="more" /></button>
       </div>
@@ -1105,7 +1410,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
         {isPaged ? (
           <Paginator
             ref={paginatorRef}
-            contentKey={`${head.id}:${shown.length}:${gen?.text?.length ?? 0}:${gen?.phase ?? ""}:${notice?.text ?? ""}:${reading.size}:${reading.leading}:${reading.paragraph}:${reading.fontFamily}:${reading.indent}:${reading.measure}:${reading.pageMargin}:${reading.letterSpacing}:${reading.readerFooter}`}
+            contentKey={`${head.id}:${shown.length}:${chapters.length}:${reading.chapterEndCard ? 1 : 0}:${pagedStreamKey}:${notice?.text ?? ""}:${reading.size}:${reading.leading}:${reading.paragraph}:${reading.fontFamily}:${reading.indent}:${reading.measure}:${reading.pageMargin}:${reading.letterSpacing}:${reading.readerFooter}`}
             initialPage="last"
             streaming={!!gen}
             autoFollow={reading.autoScroll}
@@ -1131,48 +1436,10 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
           >
             <div className="story-inner">
               {hasMore && <button className="load-more ghost" onClick={() => { const next = limit.current + PAGE; limit.current = next; void refresh(next); }}>加载更早的剧情</button>}
-              {shown.map((node) => {
-                const isHead = node.id === turn?.id && !busy;
-                return (
-                  <TurnView key={node.id} node={node} onMenu={setMenuNode} onPanel={openPanel} onSourceBack={isHead ? sourceBack : undefined} onNotes={openNotes} onCanonCheck={!busy && state.source ? canonCheck : undefined} onAskCanon={askCanon} pressed={menuNode?.id === node.id} fresh={fresh === node.id} watch={watch}>{isHead ? <>
-                    {isHead && node.status === "interrupted" && (
-                      <NoticeCard notice={{ text: `这段没有写完。${notice?.text && !notice.actions.length ? ` ${notice.text}` : ""}`, actions: [{ label: "续写", run: resume }, { label: "重说", run: () => regenerate(null) }], runId: notice?.runId }} onAction={(a) => a.run()} onOpenUsage={() => setSheet("usage")} />
-                    )}
-                    {isHead && node.status === "no_record" && <p className="muted">这段没能整理出记录，状态可能没有更新。</p>}
-                    {isHead && node.kind !== "opening" && node.status !== "interrupted" && (
-                      <HeadTools node={node} variants={variants} mouse={mouse} onSwitch={(d) => void switchVariant(d)}
-                        onRegen={() => regenerate(null)} onHints={() => setSheet("hints")} onUndo={() => void undo()} onMenu={() => setMenuNode(node)} />
-                    )}
-                    {isHead && reading.usageLine && node.kind !== "edit" && <TurnUsageLine nodeId={node.id} />}
-                    {isHead && notesTip && !pressTip && (
-                      <div className="tip">先让 AI 整理一下原著主线？写作时带上札记，每段更快、更省，也更贴原著。<button className="ghost" onClick={() => { dismissNotesTip(); setSheet("notes"); }}>去整理</button><button className="ghost" onClick={dismissNotesTip}>不用</button></div>
-                    )}
-                    {isHead && notesAhead && !notesTip && !pressTip && (
-                      <div className="tip">
-                        {notesAhead.preferNewVolume ? (
-                          <>
-                            原著进度到了第 {bookPosition + 1} 节，札记“{notesAhead.title}”已涵盖到第 {notesAhead.to + 1} 节。新建第 {notesAhead.preferNewVolume.from + 1}～{notesAhead.preferNewVolume.to + 1} 节札记？
-                            <button className="ghost" onClick={() => { setNotesOpen({ source: "book", initialRange: notesAhead.preferNewVolume }); dismissAhead(); setSheet("notes"); }}>去新建</button>
-                          </>
-                        ) : (
-                          <>
-                            原著进度到了第 {bookPosition + 1} 节，札记“{notesAhead.title}”整理到第 {notesAhead.to + 1} 节。续整理到第 {notesAhead.reach + 1} 节？
-                            <button className="ghost" onClick={() => { setNotesOpen({ id: notesAhead.id, source: "book" }); dismissAhead(); setSheet("notes"); }}>去续整理</button>
-                          </>
-                        )}
-                        <button className="ghost" onClick={dismissAhead}>不用</button>
-                      </div>
-                    )}
-                    {isHead && pressTip && (
-                      <div className="tip">{mouse ? "右键或长按" : "长按"}任意一段，可以改写、回到那里重来、记住这件事或加书签。<button className="ghost" onClick={() => setPressTip(false)}>知道了</button></div>
-                    )}
-                  </> : null}</TurnView>
-                );
-              })}
+              {shown.map(renderTurnBlock)}
               {showChoices && <NextChoices choices={turn!.choices} watch={watch} mouse={mouse}
-                onPick={(choice) => send({ mode: watch ? "direct" : "do", text: choice }, undefined, true)} onFill={(choice) => { setInput(choice); setModeIndex(0); requestAnimationFrame(() => { const el = inputBox.current; if (el) { el.focus(); el.style.height = "auto"; el.style.height = `${el.scrollHeight}px`; } }); }} />}
-              {gen && <WritingTurn gen={gen} statusText={statusText || ""} waitLine={waitingLine(place, now.hour)} waited={waited} slow={slow && !executionStatus} />}
-              {executionStatus && <p className="status-line" role="status">{executionStatus}</p>}
+                onPick={handleChoiceTap} onFill={handleChoiceFill} />}
+              <ActiveWritingTurn store={streamStore} place={place} hour={now.hour} active={active} isPaged />
               {notice && !(turn?.status === "interrupted" && !notice.actions.length) && (
                 <NoticeCard notice={notice} onAction={(a) => { if (!a.keepNotice) setNotice(null); a.run(); }} onOpenUsage={() => setSheet("usage")} />
               )}
@@ -1196,48 +1463,19 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
           <div className="story" ref={scroller} onScroll={onScroll}>
             <div className="story-inner" style={(gen?.minHeight ?? agentFloor) === undefined ? undefined : { minHeight: gen?.minHeight ?? agentFloor }}>
               {hasMore && <button className="load-more ghost" onClick={loadMore}>加载更早的剧情</button>}
-              {shown.map((node) => {
-                const isHead = node.id === turn?.id && !busy;
-                return (
-                  <TurnView key={node.id} node={node} onMenu={setMenuNode} onPanel={openPanel} onSourceBack={isHead ? sourceBack : undefined} onNotes={openNotes} onCanonCheck={!busy && state.source ? canonCheck : undefined} onAskCanon={askCanon} pressed={menuNode?.id === node.id} fresh={fresh === node.id} watch={watch}>{isHead ? <>
-                    {isHead && node.status === "interrupted" && (
-                      <NoticeCard notice={{ text: `这段没有写完。${notice?.text && !notice.actions.length ? ` ${notice.text}` : ""}`, actions: [{ label: "续写", run: resume }, { label: "重说", run: () => regenerate(null) }], runId: notice?.runId }} onAction={(a) => a.run()} onOpenUsage={() => setSheet("usage")} />
-                    )}
-                    {isHead && node.status === "no_record" && <p className="muted">这段没能整理出记录，状态可能没有更新。</p>}
-                    {isHead && node.kind !== "opening" && node.status !== "interrupted" && (
-                      <HeadTools node={node} variants={variants} mouse={mouse} onSwitch={(d) => void switchVariant(d)}
-                        onRegen={() => regenerate(null)} onHints={() => setSheet("hints")} onUndo={() => void undo()} onMenu={() => setMenuNode(node)} />
-                    )}
-                    {isHead && reading.usageLine && node.kind !== "edit" && <TurnUsageLine nodeId={node.id} />}
-                    {isHead && notesTip && !pressTip && (
-                      <div className="tip">先让 AI 整理一下原著主线？写作时带上札记，每段更快、更省，也更贴原著。<button className="ghost" onClick={() => { dismissNotesTip(); setSheet("notes"); }}>去整理</button><button className="ghost" onClick={dismissNotesTip}>不用</button></div>
-                    )}
-                    {isHead && notesAhead && !notesTip && !pressTip && (
-                      <div className="tip">
-                        {notesAhead.preferNewVolume ? (
-                          <>
-                            原著进度到了第 {bookPosition + 1} 节，札记“{notesAhead.title}”已涵盖到第 {notesAhead.to + 1} 节。新建第 {notesAhead.preferNewVolume.from + 1}～{notesAhead.preferNewVolume.to + 1} 节札记？
-                            <button className="ghost" onClick={() => { setNotesOpen({ source: "book", initialRange: notesAhead.preferNewVolume }); dismissAhead(); setSheet("notes"); }}>去新建</button>
-                          </>
-                        ) : (
-                          <>
-                            原著进度到了第 {bookPosition + 1} 节，札记“{notesAhead.title}”整理到第 {notesAhead.to + 1} 节。续整理到第 {notesAhead.reach + 1} 节？
-                            <button className="ghost" onClick={() => { setNotesOpen({ id: notesAhead.id, source: "book" }); dismissAhead(); setSheet("notes"); }}>去续整理</button>
-                          </>
-                        )}
-                        <button className="ghost" onClick={dismissAhead}>不用</button>
-                      </div>
-                    )}
-                    {isHead && pressTip && (
-                      <div className="tip">{mouse ? "右键或长按" : "长按"}任意一段，可以改写、回到那里重来、记住这件事或加书签。<button className="ghost" onClick={() => setPressTip(false)}>知道了</button></div>
-                    )}
-                  </> : null}</TurnView>
-                );
-              })}
+              {shown.map(renderTurnBlock)}
               {showChoices && <NextChoices choices={turn!.choices} watch={watch} mouse={mouse}
-                onPick={(choice) => send({ mode: watch ? "direct" : "do", text: choice }, undefined, true)} onFill={(choice) => { setInput(choice); setModeIndex(0); requestAnimationFrame(() => { const el = inputBox.current; if (el) { el.focus(); el.style.height = "auto"; el.style.height = `${el.scrollHeight}px`; } }); }} />}
-              {gen && <WritingTurn gen={gen} statusText={statusText || ""} waitLine={waitingLine(place, now.hour)} waited={waited} slow={slow && !executionStatus} />}
-              {executionStatus && <p className="status-line" role="status">{executionStatus}</p>}
+                onPick={handleChoiceTap} onFill={handleChoiceFill} />}
+              <ActiveWritingTurn
+                store={streamStore}
+                place={place}
+                hour={now.hour}
+                active={active}
+                autoScroll={reading.autoScroll}
+                followRef={follow}
+                scrollerRef={scroller}
+                onAtBottomChange={setAtBottom}
+              />
               {notice && !(turn?.status === "interrupted" && !notice.actions.length) && (
                 <NoticeCard notice={notice} onAction={(a) => { if (!a.keepNotice) setNotice(null); a.run(); }} onOpenUsage={() => setSheet("usage")} />
               )}
@@ -1259,23 +1497,70 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
           </div>
         )}
         {stamp && <StampBurst key={stamp.key} label={stamp.label} sub={stamp.sub} />}
-        {!atBottom && <button className={`to-bottom${gen?.text ? " fresh" : ""}`} style={isPaged ? { bottom: 52 } : undefined} aria-label={gen?.text ? "下面有新写的内容，回到底部" : isPaged ? "回到末页" : "回到底部 ↓"} onClick={() => { follow.current = reading.autoScroll; toBottom(true); }}><Icon name="arrow-down" size={22} /></button>}
+        {!atBottom && <ToBottomButton store={streamStore} isPaged={isPaged} onClick={handleToBottomClick} />}
       </div>
 
-      <Composer dead={dead} state={state} watch={watch} auto={auto} input={input} typing={typing} mouse={mouse} busy={busy}
-        agentBusy={agentBusy} turn={turn} head={head} noteOpen={noteOpen} note={note} mode={mode} modeIndex={modeIndex} modeList={modeList}
-        gen={gen} roomy={roomy} inputBox={inputBox} setInput={setInput} setModeIndex={setModeIndex} setNote={setNote}
-        setNoteOpen={setNoteOpen} setTyping={setTyping} onModes={() => setModePicker(true)} onDesk={() => setDesk(true)}
-        onPolish={() => openWriting("polish", turn ?? head)} onAutoplay={() => setSheet("autoplay")} onOpenAsk={openAskFromComposer}
-        onQueueAutoplayNote={auto?.runId ? async (text) => { await game.queueAutoplayNote(auto.runId!, text); toast(text.trim() ? "已排队，将在下一段生效" : "已取消下一段提示"); } : undefined}
-        onSend={() => send()} onStopOrSend={stopOrSend} />
+      <Composer
+        dead={dead}
+        state={state}
+        watch={watch}
+        auto={auto}
+        input={input}
+        typing={typing}
+        mouse={mouse}
+        busy={busy}
+        agentBusy={agentBusy}
+        turn={turn}
+        head={head}
+        noteOpen={noteOpen}
+        note={note}
+        mode={mode}
+        modeIndex={modeIndex}
+        modeList={modeList}
+        gen={gen}
+        roomy={roomy}
+        inputBox={inputBox}
+        quickPhrases={quickActions.phrases}
+        onSelectQuickPhrase={handleSelectQuickPhrase}
+        onSaveQuickPhrase={handleSaveQuickPhrase}
+        onManageQuickPhrases={handleManageQuickPhrases}
+        modePopover={
+          modePicker && layoutPreview ? (
+            <InputModePopover
+              watch={watch}
+              modeList={modeList}
+              modeIndex={modeIndex}
+              inputBox={inputBox}
+              noteOpen={noteOpen}
+              mode={mode}
+              setModePicker={setModePicker}
+              setModeIndex={setModeIndex}
+              setNoteOpen={setNoteOpen}
+            />
+          ) : null
+        }
+        setInput={setInput}
+        setModeIndex={setModeIndex}
+        setNote={setNote}
+        setNoteOpen={setNoteOpen}
+        setTyping={setTyping}
+        onModes={handleComposerModes}
+        onDesk={handleComposerDesk}
+        onPolish={handleComposerPolish}
+        onAutoplay={handleComposerAutoplay}
+        onOpenAsk={openAskFromComposer}
+        onQueueAutoplayNote={queueAutoplayNote}
+        onSend={handleComposerSend}
+        onStopOrSend={handleComposerStopOrSend}
+      />
 
-      {menuNode && <PassageMenu menuNode={menuNode} head={head} turn={turn} busy={busy} setMenuNode={setMenuNode}
-        openWriting={openWriting} setEditing={setEditing}
+      {menuNode && <PassageMenu menuNode={menuNode} head={head} turn={turn} busy={busy} passageMenuPreview={passageMenuPreview}
+        setMenuNode={setMenuNode} openWriting={openWriting} setEditing={setEditing}
         onAskAbout={(n) => { const excerpt = n.narrative.replace(/\s+/g, " ").trim(); setAskAuto(false); setAskInitial(`关于“${excerpt.slice(0, 48)}${excerpt.length > 48 ? "…" : ""}”：`); setSheet("ask"); }}
         setRemember={setRemember} goBack={goBack} toast={toast} setMenuMore={setMenuMore} />}
-      {menuMore && <PassageMoreMenu menuMore={menuMore} busy={busy} devMode={devMode} game={game} setMenuMore={setMenuMore}
-        setEditing={setEditing} refresh={refresh} toast={toast} setBookmark={setBookmark} setCardNode={setCardNode}
+      {menuMore && <PassageMoreMenu menuMore={menuMore} busy={busy} devMode={devMode} game={game}
+        passageMenuPreview={passageMenuPreview} speakingNodeId={passageTts.speakingNodeId} onSpeak={passageTts.toggleSpeak}
+        setMenuMore={setMenuMore} setEditing={setEditing} refresh={refresh} toast={toast} setBookmark={setBookmark} setCardNode={setCardNode}
         onExcerpt={(n) => {
           void addReaderHighlight(game.repo, {
             targetType: "world_novel",
@@ -1293,12 +1578,44 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
           }).then(() => toast("已收入佳句摘录", { label: "查看", run: () => setSheet("excerpts") }));
         }}
         setRawNode={setRawNode} setUsageNode={setUsageNode} />}
+      {inspectedEntity && (
+        <EntityLookupSheet
+          entity={inspectedEntity}
+          onOpenPanel={openPanel}
+          onAsk={(q) => {
+            setAskAuto(false);
+            setAskInitial(q);
+            setSheet("ask");
+          }}
+          onClose={() => setInspectedEntity(null)}
+        />
+      )}
+      {chapterSheet && (
+        <ChapterDetailSheet
+          item={chapterSheet}
+          onOpenToc={() => setSheet("toc")}
+          onClose={() => setChapterSheet(null)}
+        />
+      )}
+      {turnRefsNode && (() => {
+        const refs = turnRefsMap.get(turnRefsNode.id) ?? extractTurnReferences(turnRefsNode, { world, state, chapters, pins, nodes: shown });
+        if (!refs) return null;
+        return (
+          <TurnReferencesSheet
+            refs={refs}
+            onOpenPanel={openPanel}
+            onOpenNotes={openNotes}
+            onOpenStory={() => setSheet("story")}
+            onOpenToc={() => setSheet("toc")}
+            onClose={() => setTurnRefsNode(null)}
+          />
+        );
+      })()}
       {writing && <WritingAssist draft={writing} captureReading={captureReading} onClose={() => setWriting(null)} onAdopt={adoptWriting} />}
       {factAsk && <FactSyncSheet ask={factAsk} onClose={() => setFactAsk(null)} onTextOnly={() => saveTextOnly(factAsk.anchor, factAsk.text)} onAdopt={adoptFactSync} />}
-      {desk && <WritingDesk text={input} mode={mode.mode} onClose={() => setDesk(false)} onDone={(text, nextMode) => {
-        // 旁观 has only 幕后 and 写: 做 / 说 written in the big box go in as a 幕后 note.
+      {desk && <LazyBoundary variant="sheet" resetKey="desk" onDismiss={() => setDesk(false)}><WritingDesk text={input} mode={mode.mode} onClose={() => setDesk(false)} onDone={(text, nextMode) => {
         setInput(text); setModeIndex(Math.max(0, modeList.findIndex((m) => m.mode === nextMode))); setDesk(false); inputBox.current?.focus();
-      }} />}
+      }} /></LazyBoundary>}
       {remember && <RememberSheet remember={remember} setRemember={setRemember} game={game} worldId={worldId} toast={toast} />}
       {editing && !factAsk && (
         <Sheet title={editing.field === "action" ? "改我的行动" : "改写这段文字"} onClose={() => setEditing(null)}>
@@ -1347,7 +1664,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
           ))}
         </Sheet>
       )}
-      {modePicker && <InputModeSheet watch={watch} modeList={modeList} modeIndex={modeIndex} inputBox={inputBox} noteOpen={noteOpen}
+      {modePicker && !layoutPreview && <InputModeSheet watch={watch} modeList={modeList} modeIndex={modeIndex} inputBox={inputBox} noteOpen={noteOpen}
         mode={mode} worldId={worldId} cursor={cursor} setModePicker={setModePicker} setModeIndex={setModeIndex}
         setNoteOpen={setNoteOpen} onOpenAsk={openAskFromComposer} captureReading={captureReading} push={push} />}
       {metaPrompt !== null && (
@@ -1393,10 +1710,50 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
         />
       )}
       {sheet === "life" && <LifeSheet world={world} state={state} headId={head.id} dead={dead} onClose={() => setSheet(null)} />}
+      {sheet === "epilogue" && (
+        <EpilogueSheet
+          world={world}
+          state={state}
+          headId={head.id}
+          busy={busy}
+          onWorldUpdated={async () => {
+            invalidatePlayViewCache(worldId);
+            await refresh();
+          }}
+          onClose={() => setSheet(null)}
+        />
+      )}
+      {sheet === "quickPhrases" && (
+        <QuickPhrasesSheet
+          phrases={quickActions.phrases}
+          suggestedChoices={turn?.choices ?? []}
+          onAdd={(t) => {
+            const ok = quickActions.addPhrase(t);
+            if (ok) toast("已加入常用行动");
+            return ok;
+          }}
+          onRemove={quickActions.removePhrase}
+          onMove={quickActions.movePhrase}
+          onReset={() => {
+            quickActions.resetPhrases();
+            toast("已恢复默认常用行动");
+          }}
+          onPickToInput={(phrase) => fillComposer(phrase, false)}
+          onClose={() => setSheet(null)}
+        />
+      )}
       {cardNode && <PassageCardSheet world={world} node={cardNode} onClose={() => setCardNode(null)} />}
-      {sheet === "keys" && <ShortcutsSheet onClose={() => setSheet(null)} />}
-      {sheet === "reading" && <ReadingQuickSheet onClose={() => setSheet(null)} />}
-      {sheet === "depth" && <DepthSheet value={depthOf(world.settings)} onChange={(depth) => { void updateSettings({ depth }).then(() => toast(`已换成${DEPTH_LABEL[depth]}档，从下一段起生效`)); }} onClose={() => setSheet(null)} />}
+      {sheet === "keys" && <LazyBoundary variant="sheet" resetKey={sheet ?? ""} onDismiss={() => setSheet(null)}><ShortcutsSheet onClose={() => setSheet(null)} /></LazyBoundary>}
+      {sheet === "reading" && (
+        <LazyBoundary variant="sheet" resetKey={sheet ?? ""} onDismiss={() => setSheet(null)}>
+          <ReadingQuickSheet
+            depthLabel={DEPTH_LABEL[currentDepth]}
+            onOpenDepth={() => setSheet("depth")}
+            onClose={() => setSheet(null)}
+          />
+        </LazyBoundary>
+      )}
+      {sheet === "depth" && <DepthSheet value={currentDepth} onChange={(depth) => { void updateSettings({ depth }).then(() => toast(`已换成${DEPTH_LABEL[depth]}档，从下一段起生效`)); }} onClose={() => setSheet(null)} />}
       {sheet === "ask" && <AskSheet worldId={worldId} bookId={state.source?.bookId} source={state.source} initialQuestion={askInitial} autoAsk={askAuto} captureReading={captureReading} onClose={() => { setSheet(null); setAskInitial(""); setAskAuto(false); }} />}
       {sheet === "skip" && <SkipSheet onClose={() => setSheet(null)} onStart={(text) => { setSheet(null); send({ mode: "skip", text }); }} />}
       {sheet === "hints" && (
@@ -1408,7 +1765,7 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
         </Sheet>
       )}
       {sheet === "more" && <MoreMenu mouse={mouse} busy={busy} state={state} dead={dead} watch={watch} head={head} cursor={cursor}
-        noteOpen={noteOpen} devMode={devMode} game={game} worldId={worldId} setSheet={setSheet} undo={undo} redo={redo}
+        noteOpen={noteOpen} devMode={devMode} layoutPreview={layoutPreview} game={game} worldId={worldId} setSheet={setSheet} undo={undo} redo={redo}
         setNoteOpen={setNoteOpen} push={push} captureReading={captureReading} again={again} setContext={setContext} />}
       {sheet === "time" && (
         <Sheet title="此时此地" onClose={() => setSheet(null)}>
@@ -1420,9 +1777,9 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
           <button disabled={busy} onClick={() => setSheet("rules")}>{(world.settings as WritingSettings).mode === "free" ? "修改时间与货币" : "修改纪年与货币"}</button>
         </Sheet>
       )}
-      {sheet === "rules" && <RulesSheet worldId={worldId} state={state} era={era} headId={head.id} path={nodes} busy={busy} onClose={() => setSheet(null)} onCorrectDuration={() => setSheet("duration")} onSave={async (patch, summary, expectedHeadId) => { await game.editState(worldId, patch, summary, undefined, expectedHeadId); await refresh(); toast("已保存时间与货币，可在 ⋯ 中撤销"); }} />}
-      {sheet === "duration" && <TimeCorrectionSheet worldId={worldId} headId={head.id} busy={busy} onClose={() => setSheet(null)} onSaved={refresh} />}
-      {sheet === "reference" && state.source && <ReferenceSheet worldId={worldId} binding={state.source} onClose={() => setSheet(null)} />}
+      {sheet === "rules" && <LazyBoundary variant="sheet" resetKey={sheet ?? ""} onDismiss={() => setSheet(null)}><RulesSheet worldId={worldId} state={state} era={era} headId={head.id} path={nodes} busy={busy} onClose={() => setSheet(null)} onCorrectDuration={() => setSheet("duration")} onSave={async (patch, summary, expectedHeadId) => { await game.editState(worldId, patch, summary, undefined, expectedHeadId); await refresh(); toast("已保存时间与货币，可在 ⋯ 中撤销"); }} /></LazyBoundary>}
+      {sheet === "duration" && <LazyBoundary variant="sheet" resetKey={sheet ?? ""} onDismiss={() => setSheet(null)}><TimeCorrectionSheet worldId={worldId} headId={head.id} busy={busy} onClose={() => setSheet(null)} onSaved={refresh} /></LazyBoundary>}
+      {sheet === "reference" && state.source && <LazyBoundary variant="sheet" resetKey={sheet ?? ""} onDismiss={() => setSheet(null)}><ReferenceSheet worldId={worldId} binding={state.source} onClose={() => setSheet(null)} /></LazyBoundary>}
       {sheet === "usage" && <WorldUsageSheet worldId={worldId} onClose={() => setSheet(null)} />}
       {usageNode && <PassageUsageSheet nodeId={usageNode} onClose={() => setUsageNode(null)} />}
       {sheet === "notes" && <CanonNotesSheet bookId={state.source?.bookId ?? null} worldId={worldId} position={state.source?.position ?? 0} start={notesStart ?? undefined} open={notesOpen ?? undefined} onClose={() => { setSheet(null); setNotesStart(null); setNotesOpen(null); setNotesRefreshTick((n) => n + 1); }} />}
@@ -1431,22 +1788,21 @@ export default function Play({ worldId, active = true, resumeRunId }: { worldId:
         onBookmark={(line) => { if (busy) { toast("正在续写故事，等这一段写完再切换路线"); return; } void tree.jumpTo(game.repo, worldId, line.nodeId, `从书签“${line.name}”继续`).then(async () => { await refresh(); toast(`已回到书签“${line.name}”`); }); }} />}
       {sheet === "excerpts" && <ExcerptsSheet worldId={worldId} onJumpHighlight={(h) => {
         if (h.nodeId) { closeRecap(); void scrollToNode(h.nodeId); }
-        else { captureReading(); push({ name: "reader", worldId, lineId: cursor.line.id, initialSection: h.sectionIndex }); }
+        else { captureReading(); setSheet(null); push({ name: "reader", worldId, lineId: cursor.line.id, initialSection: h.sectionIndex }); }
       }} onClose={() => setSheet(null)} />}
       {sheet === "export" && <NovelExportSheet worldId={worldId} lineId={cursor.line.id} worldTitle={world.title} onClose={() => setSheet(null)} />}
-      {sheet === "lines" && <LinesSheet worldId={worldId} current={cursor.line.id} busy={busy} onClose={() => setSheet(null)} onChanged={(message) => { void refresh(); toast(message); }} />}
-      {bookmark && <BookmarkSheet initial={bookmark.name} onClose={() => setBookmark(null)} onSave={(name) => {
+      {sheet === "lines" && <LazyBoundary variant="sheet" resetKey={sheet ?? ""} onDismiss={() => setSheet(null)}><LinesSheet worldId={worldId} current={cursor.line.id} busy={busy} onClose={() => setSheet(null)} onChanged={(message) => { void refresh(); toast(message); }} /></LazyBoundary>}
+      {bookmark && <LazyBoundary variant="sheet" resetKey={bookmark.node.id} onDismiss={() => setBookmark(null)}><BookmarkSheet initial={bookmark.name} onClose={() => setBookmark(null)} onSave={(name) => {
         const node = bookmark.node;
         setBookmark(null);
         void tree.addBookmark(game.repo, worldId, node.id, name).then(() => toast("已加书签，在“世界线”里能找到"));
-      }} />}
+      }} /></LazyBoundary>}
       {sheet === "story" && <StorySheet world={world} headId={head.id} onSave={async (p) => { await updateSettings(p); setSheet(null); toast("已保存，从下一段开始生效"); }} onClose={() => setSheet(null)} />}
-      {sheet === "settings" && <WorldSettingsSheet world={world} state={state} busy={busy} onChange={updateSettings} onPanelSave={async (text) => {
-        // The ledger agent supplies profile.panel; the content belongs to this branch's snapshot.
+      {sheet === "settings" && <LazyBoundary variant="sheet" resetKey={sheet ?? ""} onDismiss={() => setSheet(null)}><WorldSettingsSheet world={world} state={state} busy={busy} onChange={updateSettings} onPanelSave={async (text) => {
         const patch: TurnRecord & { profile: { panel: string } } = { profile: { panel: text.slice(0, 2000) } };
         await game.editState(worldId, patch, "主角面板", undefined, head.id); await refresh();
       }} onPilot={(pilot) => { void updateSettings({ pilot }); toast(pilot === "ai" ? "主角交给 AI 了，你在幕后指点" : "主角由你来演了"); }}
-        onScript={() => setSheet("script")} onChallenge={() => setSheet("challenge")} onRules={() => setSheet("rules")} onSourceSave={async (source) => { await game.bindSource(worldId, source); await refresh(); }} captureReading={captureReading} onClose={() => setSheet(null)} />}
+        onScript={() => setSheet("script")} onChallenge={() => setSheet("challenge")} onRules={() => setSheet("rules")} onSourceSave={async (source) => { await game.bindSource(worldId, source); await refresh(); }} captureReading={captureReading} onClose={() => setSheet(null)} /></LazyBoundary>}
       {sheet === "script" && <ScriptSheet state={state} busy={busy} onClose={() => setSheet(null)}
         onSave={(script: Script | null, summary) => saveMode({ scriptSet: script }, summary)} />}
       {sheet === "challenge" && <ChallengeSheet state={state} busy={busy} onClose={() => setSheet(null)}

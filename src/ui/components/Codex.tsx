@@ -62,7 +62,8 @@ export function didEditedCodexChange(
     c1.name !== c2.name ||
     c1.keys.join("\u001f") !== c2.keys.join("\u001f") ||
     c1.content !== c2.content ||
-    c1.source !== c2.source
+    c1.source !== c2.source ||
+    Boolean(c1.pinned) !== Boolean(c2.pinned)
   );
 }
 
@@ -112,6 +113,7 @@ function Editor({ editing, state, worldId, headId, latestHeadId, upkeepChanged =
   // the edited text when it updates, so what the player fixed carries forward.
   const ability = editing.type === "card" && isAbilityCard(name.trim() || original?.name || "", state.protagonist.name);
   const [aiKeeps, setAiKeeps] = useState(!original || original.source === "AI");
+  const [pinned, setPinned] = useState(editing.type === "card" ? Boolean(editing.card?.pinned) : false);
   // A name another entry already has would update that entry instead (AUDIT_V4_FUNCTION F4).
   const pool = editing.type === "place" ? state.places.map((p) => ({ id: p.id, name: p.name })) : state.cards.filter((c) => c.kind !== "时代").map((c) => ({ id: c.id, name: c.name }));
   const taken = !isEra && name.trim() && pool.find((x) => x.name === name.trim() && x.id !== original?.id);
@@ -127,8 +129,34 @@ function Editor({ editing, state, worldId, headId, latestHeadId, upkeepChanged =
       const fields = { name: clean, aliases: splitNames(aliases), description: text, source: "玩家" as const };
       void run({ places: [stored ? { op: "update", id: original!.id, ...fields } : { op: "add", ...fields }] }, stored ? `修改地点：${clean}` : `新建地点：${clean}`);
     } else {
-      const fields = { kind: editing.kind, name: clean, keys: isEra ? [] : splitNames(aliases), content: text, source: ability && aiKeeps ? "AI" as const : "玩家" as const };
-      void run({ cards: [stored ? { op: "update", id: original!.id, ...fields } : { op: "add", ...fields }] }, stored ? `修改${label}：${clean}` : `新建${label}：${clean}`);
+      const nextKeys = isEra ? [] : splitNames(aliases);
+      const cardOrig = editing.card;
+      const bodyUnchanged = Boolean(
+        stored &&
+          cardOrig &&
+          clean === cardOrig.name &&
+          nextKeys.join("\u001f") === cardOrig.keys.join("\u001f") &&
+          text.trim() === cardOrig.content.trim(),
+      );
+      const nextSource = ability
+        ? (aiKeeps ? ("AI" as const) : ("玩家" as const))
+        : bodyUnchanged && cardOrig?.source
+          ? cardOrig.source
+          : ("玩家" as const);
+      const fields = {
+        kind: editing.kind,
+        name: clean,
+        keys: nextKeys,
+        content: text,
+        source: nextSource,
+        ...(isEra ? {} : { pinned }),
+      };
+      const summary = !stored
+        ? `新建${label}：${clean}`
+        : bodyUnchanged && Boolean(cardOrig?.pinned) !== pinned
+          ? `${pinned ? "设为常驻" : "取消常驻"}${label}：${clean}`
+          : `修改${label}：${clean}`;
+      void run({ cards: [stored ? { op: "update", id: original!.id, ...fields } : { op: "add", ...fields }] }, summary);
     }
   };
   const remove = async () => {
@@ -168,6 +196,7 @@ function Editor({ editing, state, worldId, headId, latestHeadId, upkeepChanged =
                       setAliases(latestCard.keys.join("、"));
                       setText(latestCard.content);
                       setAiKeeps(latestCard.source === "AI");
+                      setPinned(Boolean(latestCard.pinned));
                     }
                     onReloadLatest?.({ ...editing, card: latestCard }, latestHeadId);
                   }
@@ -187,6 +216,14 @@ function Editor({ editing, state, worldId, headId, latestHeadId, upkeepChanged =
         {isEra && <p className="muted m-0">{text.length} / {ERA_CARD_LIMIT} 字{text.length > ERA_CARD_LIMIT ? "，超出的部分不会交给 AI" : `。${eraLabel}每回合都会交给 AI。`}</p>}
         {taken && <p className="field-hint warn">已经有叫“{name.trim()}”的了，换个名字，或者去改那一张。</p>}
         {ability && <Switch label="AI 随剧情更新这张卡" note={aiKeeps ? "升级、突破、学会新招时 AI 会照你改过的接着写" : "只按你写的，AI 不会改"} checked={aiKeeps} onChange={setAiKeeps} />}
+        {editing.type === "card" && !isEra && !ability && (
+          <Switch
+            label="常驻记忆"
+            note="设为常驻：像修炼体系、门规、物价这类世界规则，即使近几段没提名字也每段带上"
+            checked={pinned}
+            onChange={setPinned}
+          />
+        )}
         <details className="ai-revise" open={!!before || undefined}>
           <summary>让 AI 改</summary>
           <div className="stack gap-2">
@@ -298,14 +335,14 @@ export function Codex({ worldId, state, era, headId, path, busy, onSave, onOpenS
     // 资料范围 is for one request: the next 整理 starts from 自动 again (D184).
     try { await onOrganize(own, organizeSource && !!state.source, organizeScope); } finally { setOrganizing(false); setOrganizeScope(AUTO_SCOPE); }
   };
-  const items = (kind: "地点" | CardKind): { id: string; name: string; text: string; tag?: string; edit: Editing }[] =>
+  const items = (kind: "地点" | CardKind): { id: string; name: string; text: string; tag?: string; pinned?: boolean; edit: Editing }[] =>
     kind === "地点"
       ? [...state.places].sort((a, b) => Number(b.id === state.placeId) - Number(a.id === state.placeId))
         .map((p) => ({ id: p.id, name: p.name, text: p.description, tag: p.id === state.placeId ? "所在" : p.source === "AI" ? "AI 整理" : undefined, edit: { type: "place", place: p } }))
-      // The protagonist's abilities (“某某的本事”) first: the AI keeps it up as the story goes.
       // The protagonist's abilities (“某某的本事”) have their own place above, next to the era card.
-      : state.cards.filter((c) => c.kind === kind && !isAbilityCard(c.name, state.protagonist.name))
-        .map((c) => ({ id: c.id, name: c.name, text: c.content, tag: c.source === "AI" ? "AI 整理" : undefined, edit: { type: "card", kind, card: c } }));
+      : [...state.cards.filter((c) => c.kind === kind && !isAbilityCard(c.name, state.protagonist.name))]
+        .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
+        .map((c) => ({ id: c.id, name: c.name, text: c.content, pinned: Boolean(c.pinned), tag: c.source === "AI" ? "AI 整理" : undefined, edit: { type: "card", kind, card: c } }));
   const matches = (item: { name: string; text: string; edit: Editing }) => {
     const aliases = item.edit.type === "place" ? item.edit.place?.aliases : item.edit.card?.keys;
     return [item.name, item.text, ...(aliases ?? [])].join(" ").toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
@@ -392,6 +429,7 @@ export function Codex({ worldId, state, era, headId, path, busy, onSave, onOpenS
         const row = (item: (typeof list)[number]) => (
           <button key={item.id} className="item-row codex-item" onClick={() => open(item.edit)}>
             <div className="grow"><b>{item.name}</b><small>{item.text ? preview(item.text) : "（还没有描述，不会交给 AI）"}</small></div>
+            {item.pinned && <span className="codex-pin-badge">常驻</span>}
             {item.tag && <span className={`tag${item.tag === "AI 整理" ? " tag-ai" : ""}`}>{item.tag}</span>}
           </button>
         );

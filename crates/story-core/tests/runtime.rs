@@ -1254,7 +1254,8 @@ async fn standard_tier_looks_up_twice_then_must_write_and_lite_check_fixes_one_s
     let requests = fixture.model.requests.lock().unwrap();
     assert_eq!(requests.len(), 4);
     let offered = tool_names(&requests[0]);
-    assert!(!offered.is_empty() && offered.iter().all(|n| ["list_sections", "read_canon_notes", "search_original", "read_original", "read_history"].contains(&n.as_str())), "{offered:?}");
+    assert!(!offered.is_empty() && offered.iter().all(|n| ["list_sections", "read_canon_notes", "search_original", "read_original", "read_history", "read_world"].contains(&n.as_str())), "{offered:?}");
+    assert!(offered.contains(&"read_world".to_owned()));
     assert!(offered.contains(&"list_sections".to_owned()));
     assert_eq!(requests[0]["tool_choice"], "auto");
     assert_eq!(requests[1]["tool_choice"], "auto");

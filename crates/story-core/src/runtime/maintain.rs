@@ -8,13 +8,16 @@ impl Engine {
         let shared = shared.clone();
         let narrative = narrative.to_owned();
         // Run 设定集整理 (upkeep) and 章节摘要 (chapter) concurrently (R31-P3):
-        // each step acquires `shared` only briefly outside `.await` and gets a unique step key.
+        // each branch gets an isolated Context so stage/phase/replyStep never clobber across concurrent tasks (R43 A16),
+        // while coordinating model_requests through the parent Context so step_keys stay unique.
+        let upkeep_ctx = Context::fork_branch(&shared, "upkeep")?;
+        let chapter_ctx = Context::fork_branch(&shared, "chapter")?;
         let upkeep_fut = async {
             if let Some(messages) = plan.meta["upkeepMessages"].as_array() {
                 let messages = crate::stage_context::organization(plan, messages, &narrative);
-                if let Some(response) = self.optional_complete(&shared, "upkeep", messages).await? {
+                if let Some(response) = self.optional_complete(&upkeep_ctx, "upkeep", messages).await? {
                     let patch = crate::organize::upkeep_patch(&response.text, upkeep_state);
-                    let mut guard = shared.lock().map_err(|_| Error::Cancelled)?;
+                    let mut guard = upkeep_ctx.lock().map_err(|_| Error::Cancelled)?;
                     if let Some(patch) = patch {
                         guard.draft["upkeepPatch"] = patch;
                     }
@@ -25,13 +28,17 @@ impl Engine {
         };
         let chapter_fut = async {
             if let Some(messages) = plan.meta["chapterMessages"].as_array() {
-                if let Some(chapter) = self.summarize_chapter(&shared, plan, messages, &narrative, "chapter").await? {
-                    shared.lock().map_err(|_| Error::Cancelled)?.draft["chapter"] = chapter;
+                if let Some(chapter) = self.summarize_chapter(&chapter_ctx, plan, messages, &narrative, "chapter").await? {
+                    chapter_ctx.lock().map_err(|_| Error::Cancelled)?.draft["chapter"] = chapter;
                 }
             }
             Ok::<(), Error>(())
         };
-        tokio::try_join!(upkeep_fut, chapter_fut)?;
+        let (upkeep_res, chapter_res) = tokio::join!(upkeep_fut, chapter_fut);
+        Context::join_branch(&shared, &upkeep_ctx, upkeep_res.is_err())?;
+        Context::join_branch(&shared, &chapter_ctx, upkeep_res.is_ok() && chapter_res.is_err())?;
+        upkeep_res?;
+        chapter_res?;
         // Chapters a later edit made out of date are summarized again from the text now (D183).
         for (index, refresh) in plan.meta["chapterRefresh"].as_array().into_iter().flatten().enumerate() {
             let (Some(id), Some(messages)) = (refresh["id"].as_str(), refresh["messages"].as_array()) else { continue };
@@ -290,4 +297,144 @@ fn span_hash(db: &rusqlite::Connection, first: &str, last: &str) -> Result<Strin
         hasher.update([0x1e]);
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{BoxFuture, Completion, Model, TextSink};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a16_concurrent_upkeep_and_chapter_isolate_stage_phase_and_step_attribution() {
+        struct ConcurrentFailModel {
+            fail_target: &'static str,
+        }
+        impl Model for ConcurrentFailModel {
+            fn complete(
+                &self,
+                _config: crate::types::ModelConfig,
+                body: Value,
+                _cancel: CancellationToken,
+                _text: TextSink,
+            ) -> BoxFuture<Result<Completion>> {
+                let raw = body.to_string();
+                let is_upkeep = raw.contains("【最近的剧情】") || raw.contains("设定集");
+                let fail_target = self.fail_target;
+                Box::pin(async move {
+                    if is_upkeep {
+                        if fail_target == "upkeep" {
+                            // Wait until chapter has started and finished so any shared Context would be clobbered to "chapter".
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            return Err(Error::Cancelled);
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Ok(Completion {
+                            text: "{}".into(),
+                            usage: Some(json!({"prompt_tokens": 50, "completion_tokens": 10})),
+                            total_ms: 5,
+                            ..Default::default()
+                        })
+                    } else {
+                        if fail_target == "chapter" {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            return Err(Error::Cancelled);
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Ok(Completion {
+                            text: "{\"title\":\"初雪\",\"gist\":\"夜宿驿站\",\"summary\":\"主角夜宿驿站。\"}".into(),
+                            usage: Some(json!({"prompt_tokens": 60, "completion_tokens": 20})),
+                            total_ms: 5,
+                            ..Default::default()
+                        })
+                    }
+                })
+            }
+        }
+
+        for expected_phase in ["upkeep", "chapter"] {
+            let mut db = rusqlite::Connection::open_in_memory().unwrap();
+            crate::migration::migrate(&mut db, None).unwrap();
+            let store = Store(Arc::new(Mutex::new(db)));
+            store.initialize().unwrap();
+            {
+                let conn = store.lock().unwrap();
+                conn.execute_batch(
+                    "INSERT INTO worlds(id,title,era_id,current_line_id,settings_json,created_at,updated_at,played_at) VALUES('w','测试','free','l','{}','t','t','t');
+                     INSERT INTO nodes(id,world_id,seq,kind,narrative,created_at) VALUES('n1','w',1,'turn','夜雪纷纷。','t');
+                     INSERT INTO lines(id,world_id,name,node_id,created_at) VALUES('l','w','主线','n1','t');
+                     INSERT INTO states(node_id,state_json) VALUES('n1','{\"era\":{\"mode\":\"free\"},\"protagonist\":{\"name\":\"沈舟\",\"statuses\":[]},\"cards\":[],\"places\":[],\"people\":[]}');",
+                )
+                .unwrap();
+            }
+            let engine = Arc::new(Engine::new(
+                store.clone(),
+                Arc::new(ConcurrentFailModel { fail_target: expected_phase }),
+                Arc::new(|_| Box::new(())),
+                Arc::new(|_| {}),
+            ));
+            let plan: RunPlan = serde_json::from_value(json!({
+                "id": format!("maint-{expected_phase}"),
+                "worldId": "w",
+                "lineId": "l",
+                "headId": "n1",
+                "baseId": "n1",
+                "kind": "maintain",
+                "model": {"slot": "s", "url": "https://unused.invalid", "model": "m", "includeUsage": true},
+                "messages": [],
+                "extractMessages": [],
+                "state": {"era": {"mode": "free"}, "protagonist": {"name": "沈舟", "statuses": []}, "cards": [], "places": [], "people": []},
+                "settings": {"premise": "风雪江湖"},
+                "options": {},
+                "action": {},
+                "original": "夜雪纷纷。",
+                "meta": {
+                    "maintainNode": "n1",
+                    "budgetChars": 12000,
+                    "upkeepMessages": [
+                        {"role": "system", "content": "整理设定集"},
+                        {"role": "user", "content": "【最近的剧情】\n{{NARRATIVE}}"}
+                    ],
+                    "chapterMessages": [
+                        {"role": "system", "content": "整理章节"},
+                        {"role": "user", "content": "【本章剧情】\n{{NARRATIVE}}"}
+                    ]
+                }
+            }))
+            .unwrap();
+            store.register(&plan).unwrap();
+            let active_plan = store.activate_lease(&plan.id).unwrap();
+            let shared = Arc::new(Mutex::new(Context::new(
+                active_plan.clone(),
+                RunBudget::default(),
+                json!({}),
+                CancellationToken::new(),
+            )));
+            let err = engine
+                .maintain_requests(&shared, &active_plan, "夜雪纷纷。", &active_plan.state)
+                .await
+                .expect_err("expected target branch cancellation");
+            let guard = shared.lock().unwrap();
+            let failure = guard.failure(&err);
+            assert_eq!(
+                guard.draft["phase"].as_str(),
+                Some(expected_phase),
+                "concurrent sibling clobbered failing branch phase for {expected_phase}: {:?}",
+                guard.draft
+            );
+            assert_eq!(failure["phase"].as_str(), Some(expected_phase), "{failure}");
+            assert_eq!(failure["stage"].as_str(), Some("maintain"), "{failure}");
+            // Both concurrent model steps received distinct step_keys (model:1 and model:2).
+            let step_count: i64 = store
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(DISTINCT step_key) FROM execution_steps WHERE run_id=?",
+                    [&plan.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(step_count, 2);
+        }
+    }
 }

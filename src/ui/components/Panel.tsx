@@ -337,11 +337,21 @@ export function Panel({ worldId, headId, lineId, path, chapterEvery, state, sett
   const change = (fn: (s: WorldState) => void) => setDraft((s) => { const next = structuredClone(s!); fn(next); return next; });
   // Closing slides the panel back out to the right before it is removed (R28).
   const [leaving, setLeaving] = useState(false);
+  const panelBackdropRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const leaveTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(leaveTimer.current), []);
   const close = () => {
     if (leaving) return;
     if (!motionOn()) { onClose(); return; }
+    if (panelBackdropRef.current) {
+      panelBackdropRef.current.classList.add("closing");
+      panelBackdropRef.current.style.pointerEvents = "none";
+    }
+    if (panelRef.current) {
+      panelRef.current.classList.add("leaving");
+      panelRef.current.style.pointerEvents = "none";
+    }
     setLeaving(true);
     leaveTimer.current = setTimeout(onClose, EXIT_MS);
   };
@@ -351,7 +361,7 @@ export function Panel({ worldId, headId, lineId, path, chapterEvery, state, sett
     if (docked) return false;
     close();
     return true;
-  }, (!docked || editing) && active);
+  }, (!docked || editing) && active && !leaving);
   const shown = draft ?? state;
   const me = shown.protagonist;
   const now = nowOf(era.clock, state.time.elapsedMinutes);
@@ -429,13 +439,13 @@ export function Panel({ worldId, headId, lineId, path, chapterEvery, state, sett
 
   return (
     <>
-    {!docked && <div className={`backdrop${leaving ? " closing" : ""}`} aria-hidden="true" onClick={() => {
-      if (saving) return;
+    {!docked && <div ref={panelBackdropRef} className={`backdrop${leaving ? " closing" : ""}`} style={leaving ? { pointerEvents: "none" } : undefined} aria-hidden="true" onClick={() => {
+      if (leaving || saving) return;
       // A tap beside the panel does not throw away an edit in progress (R43 D17).
       if (editing) { setProblem("正在修改：先保存或取消，再关闭。"); return; }
       close();
     }} />}
-    <div className={`panel${docked ? " docked" : ""}${leaving ? " leaving" : ""}`} role={docked ? "complementary" : "dialog"} aria-label="角色">
+    <div ref={panelRef} className={`panel${docked ? " docked" : ""}${leaving ? " leaving" : ""}`} style={leaving ? { pointerEvents: "none" } : undefined} role={docked ? "complementary" : "dialog"} aria-label="角色">
       <div className="topbar">
         {!docked && <button className="icon-btn" aria-label="关闭" disabled={saving} onClick={close}><Icon name="back" /></button>}
         <div className="title"><h1>{tab === "我" ? "我" : me.name}</h1>{tab !== "我" && <div className="subtitle">{[me.gender, me.age ? `${me.age} 岁` : ""].filter(Boolean).join(" · ")}</div>}</div>

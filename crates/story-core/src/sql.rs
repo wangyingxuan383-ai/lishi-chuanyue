@@ -141,6 +141,7 @@ impl SqlStore {
         // A failed cleanup is retried on the next open. Remaining files stay visible.
         if connection.execute_batch("BEGIN IMMEDIATE").is_ok() {
             if crate::maintenance::guard(&connection).is_ok() {
+                let _ = db_backup::clean_interrupted(&backups);
                 let _ = db_backup::clean_legacy(&connection, &backups);
                 let _ = db_backup::prune(&backups);
             }
@@ -382,8 +383,10 @@ impl SqlStore {
     }
 
     fn backup_inventory_locked(&self) -> Result<BackupInventory> {
-        let items = db_backup::list(&self.directory.join("backups")).map_err(backup_error)?;
-        let total_bytes = items.iter().map(|item| item.size).sum();
+        let backups = self.directory.join("backups");
+        let items = db_backup::list(&backups).map_err(backup_error)?;
+        let orphan_bytes = db_backup::interrupted_bytes(&backups).unwrap_or(0);
+        let total_bytes = items.iter().map(|item| item.size).sum::<u64>().saturating_add(orphan_bytes);
         Ok(BackupInventory { items, total_bytes })
     }
 

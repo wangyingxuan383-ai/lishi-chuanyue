@@ -150,19 +150,24 @@ export function ReaderAskSheet({
   const [question, setQuestion] = useState("");
   const [turns, setTurns] = useState<AskTurn[]>([]);
   const handleRef = useRef<ChatHandle | null>(null);
+  const busyRef = useRef(false);
+  const turnSeqRef = useRef(0);
 
   useEffect(
     () => () => {
       handleRef.current?.cancel();
       handleRef.current = null;
+      busyRef.current = false;
     },
     [],
   );
 
   const pending = turns.some((t) => t.pending);
 
-  const updateLatest = (patch: Partial<AskTurn>) => {
-    setTurns((prev) => prev.map((item, idx) => (idx === prev.length - 1 ? { ...item, ...patch } : item)));
+  const updateTurnById = (turnId: number, patch: Partial<AskTurn>) => {
+    setTurns((prev) =>
+      prev.map((item) => ((item as AskTurn & { _id?: number })._id === turnId ? { ...item, ...patch } : item)),
+    );
   };
 
   const buildCompanionHandoff = (customQ?: string): ReaderAskHandoff =>
@@ -188,7 +193,10 @@ export function ReaderAskSheet({
             includeUsage: profile.includeUsage,
           }
         : null);
-    if (!q || pending || !primaryLlm) return;
+    if (!q || pending || busyRef.current || !primaryLlm) return;
+    busyRef.current = true;
+    const turnId = ++turnSeqRef.current;
+    const updateCurrent = (patch: Partial<AskTurn>) => updateTurnById(turnId, patch);
 
     const historyMessages: ChatMessage[] = [];
     for (const t of turns) {
@@ -199,7 +207,7 @@ export function ReaderAskSheet({
     }
 
     if (!rawQ) setQuestion("");
-    setTurns((prev) => [...prev, { q, a: "", pending: true, thinking: false }]);
+    setTurns((prev) => [...prev, Object.assign({ q, a: "", pending: true, thinking: false }, { _id: turnId })]);
 
     const systemPrompt = buildReaderAskSystemPrompt(
       bookTitle,
@@ -222,21 +230,21 @@ export function ReaderAskSheet({
       res: ChatResult | null,
       outcome: "ok" | "cancelled" | "failed",
     ) => {
+      const usagePayload: Parameters<typeof game.repo.usageStatement>[0] & { cachedTokens?: number | null } = {
+        worldId: worldId ?? null,
+        nodeId: null,
+        purpose: "ask",
+        model: usedModel,
+        promptTokens: res?.usage?.promptTokens ?? null,
+        completionTokens: res?.usage?.completionTokens ?? null,
+        cachedTokens: res?.usage?.cachedTokens ?? null,
+        estimated: res?.usage?.promptTokens == null || res?.usage?.completionTokens == null,
+        firstTokenMs: res?.firstTokenMs ?? null,
+        totalMs: res?.totalMs ?? null,
+        outcome,
+      };
       await game.platform.sql
-        .batch([
-          game.repo.usageStatement({
-            worldId: worldId ?? null,
-            nodeId: null,
-            purpose: "ask",
-            model: usedModel,
-            promptTokens: res?.usage?.promptTokens ?? null,
-            completionTokens: res?.usage?.completionTokens ?? null,
-            estimated: res?.usage?.promptTokens == null || res?.usage?.completionTokens == null,
-            firstTokenMs: res?.firstTokenMs ?? null,
-            totalMs: res?.totalMs ?? null,
-            outcome,
-          }),
-        ])
+        .batch([game.repo.usageStatement(usagePayload)])
         .catch(() => {});
     };
 
@@ -258,10 +266,10 @@ export function ReaderAskSheet({
             messages,
           },
           {
-            onThinking: () => updateLatest({ thinking: true }),
+            onThinking: () => updateCurrent({ thinking: true }),
             onText: (_delta, full) => {
               streamed = full;
-              updateLatest({ a: full, thinking: false, pending: true });
+              updateCurrent({ a: full, thinking: false, pending: true });
             },
           },
         );
@@ -307,13 +315,13 @@ export function ReaderAskSheet({
           isAskFallbackEligible(primaryErr)
         ) {
           streamed = "";
-          updateLatest({ a: "", thinking: false, pending: true });
+          updateCurrent({ a: "", thinking: false, pending: true });
           outcome = await runWithLlm(backup);
         } else {
           throw primaryErr;
         }
       }
-      updateLatest({ a: outcome.res.text || "没有收到回答。", pending: false, thinking: false });
+      updateCurrent({ a: outcome.res.text || "没有收到回答。", pending: false, thinking: false });
     } catch (err: unknown) {
       const friendly =
         cancelledByUser || (err instanceof ChatError && err.kind === "cancelled")
@@ -322,7 +330,7 @@ export function ReaderAskSheet({
             ? explainFailure(err.kind, err.status)
             : "这次没有连上服务，请稍后再试。";
       if (streamed.trim()) {
-        updateLatest({
+        updateCurrent({
           a: streamed,
           pending: false,
           thinking: false,
@@ -330,7 +338,7 @@ export function ReaderAskSheet({
           note: `${friendly}（以上是已收到的内容）`,
         });
       } else {
-        updateLatest({
+        updateCurrent({
           a: friendly,
           pending: false,
           thinking: false,
@@ -339,6 +347,7 @@ export function ReaderAskSheet({
       }
     } finally {
       handleRef.current = null;
+      busyRef.current = false;
     }
   };
 

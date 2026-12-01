@@ -3,7 +3,7 @@
 //   node scripts/ui/dev-isolated.mjs        (port 1421, store .cache/ui-isolated)
 //   node scripts/fake-llm.mjs               (port 18800)
 //   node scripts/ui/play-check.mjs          (LISHI_BROWSER=/path/to/chromium on Linux)
-// The 1421 server must identify .cache/ui-isolated as its isolated store.
+// The 1421 server must identify .cache/ui-isolated (or LISHI_UI_STORE) as its isolated store.
 // For a full first-launch run, use a fresh isolated store; this script never
 // deletes a database or silently resets an existing service configuration.
 import fs from "node:fs";
@@ -15,6 +15,8 @@ import { launchBrowser } from "./browser.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const origin = "http://127.0.0.1:1421";
+const isolatedStore = process.env.LISHI_UI_STORE ?? ".cache/ui-isolated";
+if (!/^\.cache\/[a-zA-Z0-9_-]+$/.test(isolatedStore)) throw new Error("UI 检查存档必须是 .cache 下的独立目录");
 const output = path.join(root, "output/playwright/play-check");
 const reportFile = path.join(root, "output/playwright/play-check/report.md");
 const titles = [
@@ -199,8 +201,8 @@ async function preflight() {
   const response = await fetch(`${origin}/__ui-isolation`, { signal: AbortSignal.timeout(8000) });
   if (!response.ok) throw new Error(`隔离标记读取失败：HTTP ${response.status}`);
   const marker = await response.json();
-  if (marker.databaseDir !== ".cache/ui-isolated"
-    || marker.secretsFile !== ".cache/ui-isolated/fake-secrets.json"
+  if (marker.databaseDir !== isolatedStore
+    || marker.secretsFile !== `${isolatedStore}/fake-secrets.json`
     || marker.port !== 1421 || marker.loopbackOnly !== true) {
     throw new Error("隔离标记不匹配；拒绝连接应用");
   }
@@ -208,7 +210,7 @@ async function preflight() {
   if (!fakeResponse.ok || !(await fakeResponse.json()).data?.some((model) => model.id === "fake-normal")) {
     throw new Error("18800 未提供 fake-normal；拒绝连接其他模型服务");
   }
-  environment = "1421 隔离标记匹配；数据库 .cache/ui-isolated；密钥文件为该目录内的 fake-secrets.json；18800 提供 fake-normal。";
+  environment = `1421 隔离标记匹配；数据库 ${isolatedStore}；密钥文件为该目录内的 fake-secrets.json；18800 提供 fake-normal。`;
   console.log("PASS ENV 隔离服务与本机模拟模型核对通过");
 }
 
@@ -279,10 +281,12 @@ async function main() {
     await step(3, async () => {
       await ensurePlay();
       await play().getByRole("button", { name: "更多", exact: true }).click();
-      const headings = (await sheet().locator(".sheet-menu h3").allTextContents()).map((text) => text.trim());
-      verify("分组依次为阅读、推进、本局、其他", JSON.stringify(headings) === JSON.stringify(["阅读", "推进", "本局", "其他"]), headings.join(" → "));
-      const labels = (await sheet().locator(".sheet-menu > button").allTextContents()).map((text) => text.trim());
-      const forbidden = ["时间与货币", "助手", "Agent 助手", "回到首页"];
+      const tiles = (await sheet().locator(".more-top-grid .more-tile").allTextContents()).map((text) => text.trim());
+      verify("顶部四宫格依次为目录、札记、世界线、查一查", JSON.stringify(tiles) === JSON.stringify(["目录", "札记", "世界线", "查一查"]), tiles.join("、"));
+      const headings = (await sheet().locator(".more-compact-group h3").allTextContents()).map((text) => text.trim());
+      verify("分组依次为阅读与收藏、推进、本局", JSON.stringify(headings) === JSON.stringify(["阅读与收藏", "推进", "本局"]), headings.join(" → "));
+      const labels = (await sheet().locator(".more-sheet-compact button").allTextContents()).map((text) => text.trim());
+      const forbidden = ["时间与货币", "助手", "Agent 助手", "回到首页", "伴聊", "撤销"];
       verify("菜单不含重复或废弃入口", forbidden.every((text) => !labels.some((label) => label.includes(text))), labels.join("、"));
       await shot("more-menu");
       await closeSheets();
@@ -312,15 +316,16 @@ async function main() {
       await ensurePlay();
       const opening = (await longPress(0)).map((text) => text.trim());
       // 回到这里 appears on every passage except the current head (you are already there).
-      verify("较早一段的长按菜单为五项且含回到这里", JSON.stringify(opening) === JSON.stringify(["AI 改写", "记住这件事", "回到这里", "复制", "更多…"]), opening.join("、"));
+      verify("较早一段的长按菜单为七项且含回到这里", JSON.stringify(opening) === JSON.stringify(["让 AI 改", "自己改", "问这段里的事", "记住这件事", "回到这里", "复制", "更多…"]), opening.join("、"));
       await shot("opening-longpress");
       const second = (await longPress(1)).map((text) => text.trim());
-      verify("当前最新一段的长按菜单为四项且没有回到这里", JSON.stringify(second) === JSON.stringify(["AI 改写", "记住这件事", "复制", "更多…"]), second.join("、"));
+      verify("当前最新一段的长按菜单为六项且没有回到这里", JSON.stringify(second) === JSON.stringify(["让 AI 改", "自己改", "问这段里的事", "记住这件事", "复制", "更多…"]), second.join("、"));
       await shot("second-longpress");
       await sheet().getByRole("button", { name: "更多…", exact: true }).click();
       const more = (await sheet().locator(".sheet-menu > button").allTextContents()).map((text) => text.trim());
-      verify("段落更多标题与三种操作可见", await sheet().getByRole("heading", { name: "这一段还可以", exact: true }).isVisible()
-        && ["自己改写这段文字", "加书签", "做成书摘卡"].every((text) => more.includes(text)), more.join("、"));
+      verify("段落更多标题与操作可见且无重复自己改", await sheet().getByRole("heading", { name: "这一段还可以", exact: true }).isVisible()
+        && ["听这一段", "加书签", "做成书摘卡"].every((text) => more.includes(text))
+        && !more.includes("自己改写这段文字"), more.join("、"));
       await shot("passage-more");
       await closeSheets();
     });
@@ -335,30 +340,30 @@ async function main() {
         return { top: element.scrollTop, max };
       });
       await play().locator(".mode-btn").click();
-      const pickerText = await sheet().innerText();
-      verify("输入方式含助手 ›，不含 Agent", pickerText.includes("助手 ›") && !pickerText.includes("Agent"));
+      const popover = play().locator(".mode-popover");
+      await popover.waitFor();
+      const pickerText = await popover.innerText();
+      verify("输入方式气泡仅含四种写法与幕后要求，不含伴聊或 Agent", pickerText.includes("幕后要求") && !pickerText.includes("伴聊") && !pickerText.includes("Agent"));
       await shot("input-modes");
-      await sheet().getByRole("button", { name: /^助手 ›/ }).click();
-      const assistant = page.locator(".agent-conversation:visible");
+      await play().locator(".mode-popover-backdrop").click({ position: { x: 10, y: 10 } });
+      await play().locator(".topbar").getByRole("button", { name: "伴聊", exact: true }).click();
+      const assistant = page.locator(".companion-main:visible");
       await assistant.waitFor();
       visitedAssistant = true;
-      await assistant.locator(".agent-recipes .mode-option").first().waitFor();
-      verify("助手顶栏标题", (await assistant.locator(".topbar h1").innerText()).trim() === "助手");
-      const tasks = (await assistant.locator(".agent-recipes .mode-option b").allTextContents()).map((text) => text.trim());
-      verify("空对话列出至少六项常用任务并含回顾本局", tasks.length >= 6 && tasks.includes("回顾本局"), tasks.join("、"));
+      await assistant.locator(".companion-persona-pill").waitFor();
+      verify("伴聊顶栏角色胶囊可见", (await assistant.locator(".companion-persona-pill-name").innerText()).trim().length > 0);
       const devMode = await page.evaluate(() => window.__lishi.game.repo.getSetting("devMode", false));
       verify("开发者模式关闭", devMode === false);
       const text = await page.locator("body").innerText();
-      const leaks = text.match(/Agent|token\w*|MCP/gi) ?? [];
-      verify("助手页可见文字不含工程词汇", !leaks.length, leaks.length ? leaks.join("、") : "Agent、token、MCP 均未出现");
+      const leaks = text.match(/\bAgent\b|token\w*|\bMCP\b/gi) ?? [];
+      verify("伴聊页可见文字不含工程词汇", !leaks.length, leaks.length ? leaks.join("、") : "Agent、token、MCP 均未出现");
       await shot("assistant-home");
     });
 
     await step(8, async () => {
-      if (!visitedAssistant) throw new Error("未进入助手，设置检查未运行");
-      // Select the gear by its settings label; allow the current legacy label
-      // so wording defects cannot prevent checking the settings contents.
-      await page.locator(".agent-conversation .topbar").getByRole("button", { name: "助手设置", exact: true }).click();
+      if (!visitedAssistant) throw new Error("未进入伴聊，设置检查未运行");
+      await page.locator(".companion-topbar").getByRole("button", { name: "更多操作", exact: true }).click();
+      await sheet().locator(".sheet-menu > button", { hasText: "改档设置" }).first().click();
       const advanced = sheet().locator("details").filter({ has: page.locator("summary", { hasText: /^接口与记忆容量（高级）$/ }) }).first();
       await advanced.waitFor();
       verify("容量高级项默认折叠", !await advanced.evaluate((element) => element.open));
@@ -392,15 +397,15 @@ async function main() {
 
     await step(9, async () => {
       await closeSheets();
-      if (!visitedAssistant || !readingBefore) throw new Error("缺少进入助手前的阅读位置，未运行往返比较");
-      await page.getByRole("button", { name: "返回故事", exact: true }).click();
+      if (!visitedAssistant || !readingBefore) throw new Error("缺少进入伴聊前的阅读位置，未运行往返比较");
+      await page.locator(".companion-topbar").getByRole("button", { name: "返回", exact: true }).click();
       await play().waitFor();
       await settle();
       // Let any delayed scroll restoration execute before measuring.
       await page.waitForTimeout(350);
       const after = await story().evaluate((element) => element.scrollTop);
       const delta = Math.abs(after - readingBefore.top);
-      verify("往返助手阅读位置差不超过 4px", delta <= 4, `进入前 ${readingBefore.top}px，返回后 ${after}px，差 ${delta}px；可滚范围 ${readingBefore.max}px`);
+      verify("往返伴聊阅读位置差不超过 4px", delta <= 4, `进入前 ${readingBefore.top}px，返回后 ${after}px，差 ${delta}px；可滚范围 ${readingBefore.max}px`);
       await shot("returned-reading");
     });
 
@@ -432,7 +437,7 @@ async function main() {
         verify("根元素字号为 20px", await page.evaluate(() => getComputedStyle(document.documentElement).fontSize) === "20px");
         await shot("large-font-play");
         await play().getByRole("button", { name: "更多", exact: true }).click();
-        const buttons = await sheet().locator(".sheet-menu > button").evaluateAll((elements) => elements.map((element) => ({ text: element.textContent.trim(), scroll: element.scrollWidth, client: element.clientWidth })));
+        const buttons = await sheet().locator(".sheet-menu > button, .more-sheet-compact button").evaluateAll((elements) => elements.map((element) => ({ text: element.textContent.trim(), scroll: element.scrollWidth, client: element.clientWidth })));
         const overflow = buttons.filter((button) => button.scroll > button.client);
         verify("大字号菜单按钮文字无横向溢出", buttons.length > 0 && overflow.length === 0,
           overflow.length ? overflow.map((button) => `${button.text} ${button.scroll}>${button.client}`).join("；") : `检查 ${buttons.length} 个按钮`);
@@ -498,7 +503,7 @@ async function main() {
       await ensurePlay();
       // Exit motion: a dismissed sheet stays a moment with .closing, then is removed.
       await play().locator(".topbar").getByRole("button", { name: "更多", exact: true }).click();
-      await sheet().locator(".sheet-menu").waitFor();
+      await sheet().locator(".sheet-menu, .more-sheet-compact").first().waitFor();
       // Watch inside the page: a round trip from the test can take longer than the animation.
       await page.evaluate(() => {
         const watch = { closingAt: 0, removedAt: 0, clickAt: 0 };
@@ -518,7 +523,7 @@ async function main() {
       verify("弹层关闭时先播放退场，约 0.2 秒后移除", exit.closing && exit.stay >= 100 && exit.stay <= 450 && exit.left === 0, `退场 ${exit.closing ? "有" : "无"}；停留 ${exit.stay}ms；剩 ${exit.left} 个`);
       await page.evaluate(() => { document.documentElement.dataset.motion = "off"; });
       await play().locator(".topbar").getByRole("button", { name: "更多", exact: true }).click();
-      await sheet().locator(".sheet-menu").waitFor();
+      await sheet().locator(".sheet-menu, .more-sheet-compact").first().waitFor();
       await page.locator(".sheet-layer .backdrop").last().click({ position: { x: 20, y: 20 } });
       const immediate = await page.locator(".sheet-layer").count();
       verify("关闭动效时弹层立即移除", immediate === 0, `点击后剩 ${immediate} 个`);
@@ -541,8 +546,8 @@ async function main() {
 
       // Draft and way of writing survive leaving the story.
       await play().locator(".inputbar .mode-btn").click();
-      await sheet().locator(".mode-option", { hasText: /^说/ }).first().click();
-      await page.locator(".sheet-layer.closing").first().waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
+      await play().locator(".mode-popover .mode-option", { hasText: /^说/ }).first().click();
+      await play().locator(".mode-popover").waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
       await play().locator(".inputbar textarea").fill("先别急着走，草稿留着");
       await page.waitForTimeout(900);
       await play().locator(".topbar").getByRole("button", { name: "返回", exact: true }).click();
@@ -622,7 +627,7 @@ function writeReport() {
   const lines = ["# 游玩页界面检查报告", "", `- 检查时间：${timestamp}（Asia/Shanghai）。`,
     "- 脚本：`scripts/ui/play-check.mjs`。",
     `- 环境：${environment}`,
-    `- 汇总：${pass}/12 项通过，${results.length - pass}/12 项失败标记，其中 ${unrun} 项未运行；执行 ${assertionCount} 条断言，${failedAssertions} 条失败；本次生成 ${results.reduce((count, result) => count + result.shots.length, 0)} 张截图。`,
+    `- 汇总：${pass}/${titles.length} 项通过，${results.length - pass}/${titles.length} 项失败标记，其中 ${unrun} 项未运行；执行 ${assertionCount} 条断言，${failedAssertions} 条失败；本次生成 ${results.reduce((count, result) => count + result.shots.length, 0)} 张截图。`,
     "- FAIL 中的“未运行”表示环境或前置条件阻塞，不代表发现了应用缺陷。截图仅列出本次实际写入的文件；旧截图不计入本次证据。",
     "- 限制：仅本机模拟模型；手机尺寸桌面浏览器检查不能替代 Android 真机、系统字号或输入法验收。", "",
     "| 项目 | 结果 | 执行情况 | 本次截图 |", "| --- | --- | --- | --- |"];

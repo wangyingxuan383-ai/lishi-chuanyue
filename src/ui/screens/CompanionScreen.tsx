@@ -1,11 +1,19 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BUILTIN_PERSONAS, getBuiltinPersona, type CompanionPersona } from "../../content/personas";
+import {
+  BUILTIN_PERSONAS,
+  DEFAULT_PERSONA_ID,
+  getBuiltinPersona,
+  isBuiltinPersonaId,
+  type CompanionPersona,
+} from "../../content/personas";
 import {
   compactCompanionSession,
+  compareCompanionSessions,
   createSession,
   deleteSession,
   draftSetupFromCompanionText,
   escalateCompanionToAgent,
+  extractPersonaBoundLineId,
   followCompanionRun,
   getSessionDetail,
   importHandoffMessages,
@@ -234,17 +242,117 @@ export function buildCitationBookPreview(
   };
 }
 
+const normalizeCompanionPersonaId = (id: string) =>
+  id === "lingxi" ? DEFAULT_PERSONA_ID : id;
+
+export function resolveSessionPersonaName(
+  session: Pick<CompanionSession, "personaId" | "title" | "metadata">,
+  personas: readonly CompanionPersona[],
+): string {
+  const normId = normalizeCompanionPersonaId(session.personaId);
+  const found = personas.find((x) => normalizeCompanionPersonaId(x.id) === normId) ?? getBuiltinPersona(normId);
+  if (found?.name) return found.name;
+  const snap =
+    session.metadata?.personaSnapshot && typeof session.metadata.personaSnapshot === "object"
+      ? (session.metadata.personaSnapshot as Record<string, unknown>)
+      : null;
+  if (typeof snap?.name === "string" && snap.name.trim()) {
+    return snap.name.trim();
+  }
+  if (!isBuiltinPersonaId(normId)) {
+    const title = (session.title ?? "").trim();
+    const matched = /^与(.+)的对话$/.exec(title);
+    if (matched?.[1]?.trim()) return matched[1].trim();
+    if (title && title !== "新对话" && title !== "Agent 助手") return title;
+    return "历史角色";
+  }
+  return "灵犀";
+}
+
+export function resolveSessionPersona(
+  session: Pick<CompanionSession, "personaId" | "title" | "metadata"> | null,
+  personas: readonly CompanionPersona[],
+  loadedPersona?: CompanionPersona | null,
+  fallbackId?: string | null,
+): CompanionPersona {
+  if (!session) {
+    const rawFallback = normalizeCompanionPersonaId(fallbackId ?? DEFAULT_PERSONA_ID);
+    return (
+      personas.find((p) => normalizeCompanionPersonaId(p.id) === rawFallback) ??
+      getBuiltinPersona(rawFallback) ??
+      personas[0] ??
+      BUILTIN_PERSONAS[0]
+    );
+  }
+  const normId = normalizeCompanionPersonaId(session.personaId);
+  const live = personas.find((p) => normalizeCompanionPersonaId(p.id) === normId) ?? getBuiltinPersona(normId);
+  if (live) return live;
+  if (
+    loadedPersona &&
+    normalizeCompanionPersonaId(loadedPersona.id) === normId &&
+    (isBuiltinPersonaId(normId) || loadedPersona.id !== DEFAULT_PERSONA_ID)
+  ) {
+    return loadedPersona;
+  }
+  const snap =
+    session.metadata?.personaSnapshot && typeof session.metadata.personaSnapshot === "object"
+      ? (session.metadata.personaSnapshot as Record<string, unknown>)
+      : null;
+  const name = resolveSessionPersonaName(session, personas);
+  if (!isBuiltinPersonaId(normId) || snap) {
+    const roleKind =
+      snap && typeof snap.roleKind === "string" && ["assistant", "advisor", "roleplay", "npc"].includes(snap.roleKind)
+        ? (snap.roleKind as CompanionPersona["roleKind"])
+        : normId.startsWith("npc:")
+          ? "npc"
+          : "assistant";
+    return {
+      id: normId,
+      name,
+      avatar:
+        typeof snap?.avatar === "string" && snap.avatar.trim()
+          ? snap.avatar.trim()
+          : [...name][0] || "伴",
+      tagline: typeof snap?.tagline === "string" ? snap.tagline : "",
+      roleKind,
+      systemPrompt:
+        typeof snap?.systemPrompt === "string" && snap.systemPrompt.trim()
+          ? snap.systemPrompt
+          : "请延续上文对话的语气与设定自然交流。",
+      greeting: "",
+      starters: [],
+      styleNotes: typeof snap?.styleNotes === "string" ? snap.styleNotes : "",
+      memoryScope:
+        snap && typeof snap.memoryScope === "string" && ["persona", "global", "off"].includes(snap.memoryScope)
+          ? (snap.memoryScope as CompanionPersona["memoryScope"])
+          : "persona",
+      pureRoleplay: typeof snap?.pureRoleplay === "boolean" ? snap.pureRoleplay : normId.startsWith("npc:"),
+      sourceWorldId: typeof snap?.sourceWorldId === "string" ? snap.sourceWorldId : null,
+      sortOrder: 999,
+      builtin: false,
+      customized: false,
+      metadata:
+        typeof snap?.boundLineId === "string" && snap.boundLineId.trim()
+          ? { boundLineId: snap.boundLineId.trim() }
+          : {},
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    };
+  }
+  return personas[0] ?? BUILTIN_PERSONAS[0];
+}
+
 export function resolvePersonaSwitchSessionPatch(input: {
   persona: CompanionPersona & { boundLineId?: string | null };
   session: Pick<
     CompanionSession,
     "activeGear" | "boundWorldId" | "boundLineId" | "boundBookId" | "bookScope"
-  >;
+  > & { personaId?: string };
   isEmptySession: boolean;
   npcWorldBookId: string | null;
   npcFallbackLineId: string | null;
 }): {
-  mode: "update" | "create";
+  mode: "noop" | "update" | "create";
   personaId: string;
   activeGear?: CompanionGear;
   boundWorldId?: string | null;
@@ -253,6 +361,15 @@ export function resolvePersonaSwitchSessionPatch(input: {
   bookScope?: CompanionBookScope | null;
 } {
   const { persona, session, isEmptySession, npcWorldBookId, npcFallbackLineId } = input;
+  if (
+    session.personaId &&
+    normalizeCompanionPersonaId(persona.id) === normalizeCompanionPersonaId(session.personaId)
+  ) {
+    return {
+      mode: "noop",
+      personaId: persona.id,
+    };
+  }
   const npc = isNpcPersona(persona);
   const personaLineId =
     persona.boundLineId ??
@@ -427,6 +544,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
   const agentClient = useMemo(() => new AgentClient(game), [game]);
 
   const [personas, setPersonas] = useState<CompanionPersona[]>(BUILTIN_PERSONAS);
+  const [sessionPersona, setSessionPersona] = useState<CompanionPersona | null>(null);
   const [sessions, setSessions] = useState<CompanionSession[]>([]);
   const [session, setSession] = useState<CompanionSession | null>(null);
   const [messages, setMessages] = useState<CompanionMessage[]>([]);
@@ -438,6 +556,8 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
   const [budgetTick, setBudgetTick] = useState(0);
 
   const [input, setInput] = useState(props.handoff?.draftQuestion ?? props.prompt ?? "");
+  const inputRef = useRef(input);
+  inputRef.current = input;
   const [sessionQuery, setSessionQuery] = useState("");
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState("");
@@ -496,15 +616,16 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
   const stickBottomRef = useRef(true);
   const [atBottom, setAtBottom] = useState(true);
 
-  const activePersona = useMemo(() => {
-    const id = session?.personaId ?? props.personaId ?? lastPersonaId ?? "lingxi";
-    return (
-      personas.find((p) => p.id === id) ??
-      getBuiltinPersona(id) ??
-      personas[0] ??
-      BUILTIN_PERSONAS[0]
-    );
-  }, [personas, session?.personaId, props.personaId, lastPersonaId]);
+  const activePersona = useMemo(
+    () =>
+      resolveSessionPersona(
+        session,
+        personas,
+        sessionPersona,
+        props.personaId ?? lastPersonaId ?? DEFAULT_PERSONA_ID,
+      ),
+    [personas, session, sessionPersona, props.personaId, lastPersonaId],
+  );
   // A role set to 不记长期记忆 uses none of them, so no count is shown for it (R43 E25).
   const memoryCount = activePersona?.memoryScope === "off" ? 0 : storedMemoryCount;
 
@@ -544,25 +665,49 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
     return { briefs, bookList };
   }, [game]);
 
+  useEffect(() => {
+    if (typeof game.subscribe !== "function") return;
+    return game.subscribe((wid) => {
+      if (!wid || !session?.boundWorldId || wid === session.boundWorldId) {
+        void refreshReferenceLists().catch(() => {});
+      }
+    });
+  }, [game, refreshReferenceLists, session?.boundWorldId]);
+
   // The search runs on the stored chats (titles and what was said); the role's name is matched
-  // here, since the store does not know it. All pages, not only the newest 40 (R43 E1, E5).
+  // here too, including historical snapshot names of deleted custom personas. Monotonic request
+  // sequencing keeps out-of-order async replies from scrambling search results (R43 E1/E5, R44 E19/E20).
   const [sessionsQuery, setSessionsQuery] = useState("");
   const allSessionsRef = useRef<CompanionSession[]>([]);
+  const searchReqSeqRef = useRef(0);
   const refreshSessions = useCallback(
     async (query = sessionQuery) => {
       const q = query.trim();
+      const reqSeq = ++searchReqSeqRef.current;
       let list: CompanionSession[];
       if (q) {
-        const hits = await listAllSessions(game, { query: q });
+        const [hits, fullList] = await Promise.all([
+          listAllSessions(game, { query: q }),
+          allSessionsRef.current.length > 0
+            ? Promise.resolve(allSessionsRef.current)
+            : listAllSessions(game),
+        ]);
+        if (allSessionsRef.current.length === 0) {
+          allSessionsRef.current = [...fullList].sort(compareCompanionSessions);
+        }
         const seen = new Set(hits.map((s) => s.id));
-        const byRole = new Set(personas.filter((p) => localFind(q, p.name)).map((p) => p.id));
-        list = [...hits, ...allSessionsRef.current.filter((s) => !seen.has(s.id) && byRole.has(s.personaId))]
-          .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+        const roleMatches = fullList.filter(
+          (s) => !seen.has(s.id) && localFind(q, resolveSessionPersonaName(s, personas)),
+        );
+        list = [...hits, ...roleMatches].sort(compareCompanionSessions);
       } else {
-        list = await listAllSessions(game);
+        list = (await listAllSessions(game)).sort(compareCompanionSessions);
         allSessionsRef.current = list;
       }
-      if (aliveRef.current) { setSessions(list); setSessionsQuery(q); }
+      if (aliveRef.current && reqSeq === searchReqSeqRef.current) {
+        setSessions(list);
+        setSessionsQuery(q);
+      }
       return list;
     },
     [game, sessionQuery, personas],
@@ -617,10 +762,14 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
           if (attachedRunRef.current?.runId === runId) attachedRunRef.current = null;
           if (!aliveRef.current) return;
           setLiveStream((prev) => (prev?.sessionId === sid && prev.runId === runId ? null : prev));
-          if (activeSessionRef.current === sid) {
-            await loadSessionRef.current(sid);
+          try {
+            if (activeSessionRef.current === sid) {
+              await loadSessionRef.current(sid);
+            }
+            await refreshSessions();
+          } catch {
+            /* non-fatal refresh error */
           }
-          await refreshSessions();
           setBudgetTick((n) => n + 1);
         });
     },
@@ -645,6 +794,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
         committedTaskIdsRef.current.clear();
       }
       setSession(detail.session);
+      setSessionPersona(detail.persona);
       setMessages(detail.messages);
       setPiTaskSummaries(detail.piTasks ?? []);
       const activeRunId = detail.activeRunId ?? detail.session.activeRunId ?? null;
@@ -751,11 +901,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
       const chosenBootPersona = availPersonas.find((p) => p.id === defaultPersonaId) as
         | (CompanionPersona & { boundLineId?: string | null })
         | undefined;
-      const personaBoundLineId =
-        chosenBootPersona?.boundLineId ??
-        (typeof chosenBootPersona?.metadata?.boundLineId === "string"
-          ? chosenBootPersona.metadata.boundLineId
-          : null);
+      const personaBoundLineId = extractPersonaBoundLineId(chosenBootPersona, props.worldId ?? null);
       const worldMatch = props.worldId
         ? refs.briefs.find((item) => item.world.id === props.worldId) ?? null
         : null;
@@ -1175,8 +1321,13 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
 
     const handle = sendCompanionMessage(game, sendInput, (u) => {
       if (!aliveRef.current || activeSessionRef.current !== sessionId) return;
+      if (u.runId && attachedRunRef.current?.sessionId === sessionId) {
+        attachedRunRef.current = { sessionId, runId: u.runId };
+      }
       setLiveStream((prev) =>
-        prev && prev.sessionId === sessionId ? { ...prev, update: u } : prev,
+        prev && prev.sessionId === sessionId
+          ? { ...prev, ...(u.runId ? { runId: u.runId } : {}), update: u }
+          : prev,
       );
     });
     handleRef.current = handle;
@@ -1201,10 +1352,14 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
         if (attachedRunRef.current?.sessionId === sessionId) attachedRunRef.current = null;
         if (!aliveRef.current) return;
         setLiveStream((prev) => (prev?.sessionId === sessionId ? null : prev));
-        if (activeSessionRef.current === sessionId) {
-          await loadActiveSession(sessionId);
+        try {
+          if (activeSessionRef.current === sessionId) {
+            await loadActiveSession(sessionId);
+          }
+          await refreshSessions();
+        } catch {
+          /* non-fatal refresh error */
         }
-        await refreshSessions();
         setBudgetTick((n) => n + 1);
       });
   }
@@ -1215,15 +1370,20 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
     messages.some((m) => m.status === "streaming");
 
   const handleStop = () => {
-    handleRef.current?.stop();
+    const activeHandle = handleRef.current;
+    if (activeHandle) {
+      activeHandle.stop();
+      return;
+    }
     if (session?.id) {
       const runId =
         (liveStream?.sessionId === session.id ? liveStream.runId : null) ??
         session.activeRunId ??
         messages.find((m) => m.status === "streaming")?.id ??
         undefined;
+      if (!runId) return;
       void stopCompanionRun(game, {
-        ...(runId ? { runId } : {}),
+        runId,
         sessionId: session.id,
       })
         .then(() => {
@@ -1504,17 +1664,25 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
       npcWorldBookId,
       npcFallbackLineId,
     });
-    if (patch.mode === "update") {
-      const { mode: _mode, ...updateFields } = patch;
-      const updated = await updateSession(game, session.id, updateFields);
-      setSession(updated);
-      await refreshSessions();
-    } else {
-      const { mode: _mode, ...createFields } = patch;
-      const created = await createSession(game, createFields);
-      await refreshSessions();
-      await loadActiveSession(created.id);
-      toast(`已与「${persona.name}」新开对话`);
+    if (patch.mode === "noop") {
+      return;
+    }
+    try {
+      if (patch.mode === "update") {
+        const { mode: _mode, ...updateFields } = patch;
+        const updated = await updateSession(game, session.id, updateFields);
+        setSession(updated);
+        setSessionPersona(persona);
+        await refreshSessions();
+      } else {
+        const { mode: _mode, ...createFields } = patch;
+        const created = await createSession(game, createFields);
+        await refreshSessions();
+        await loadActiveSession(created.id);
+        toast(`已与「${persona.name}」新开对话`);
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "切换角色未成功，请重试");
     }
   };
 
@@ -1599,20 +1767,24 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
     });
     if (!ok) return;
     if (session?.id === target.id && isStreaming) handleStop();
-    await deleteSession(game, target.id);
-    const rest = await refreshSessions();
-    if (session?.id === target.id) {
-      if (rest.length > 0) {
-        await loadActiveSession(rest[0].id);
-      } else {
-        const fresh = await createSession(game, {
-          personaId: !isNpcPersona(activePersona) ? activePersona.id : preferredNonNpcPersonaId,
-        });
-        await refreshSessions();
-        await loadActiveSession(fresh.id);
+    try {
+      await deleteSession(game, target.id);
+      const rest = await refreshSessions();
+      if (session?.id === target.id) {
+        if (rest.length > 0) {
+          await loadActiveSession(rest[0].id);
+        } else {
+          const fresh = await createSession(game, {
+            personaId: !isNpcPersona(activePersona) ? activePersona.id : preferredNonNpcPersonaId,
+          });
+          await refreshSessions();
+          await loadActiveSession(fresh.id);
+        }
       }
+      toast("对话已删除");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "删除对话未成功");
     }
-    toast("对话已删除");
   };
 
   const handleCompactSession = async () => {
@@ -1799,12 +1971,13 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
   // Filter sessions for sidebar & sheet.
   const filteredSessions = useMemo(
     () =>
-      // Results already searched for this text are kept as they are (they include matches inside
-      // the chat); while a new search is on its way, the list narrows by title and role at once.
-      sessionsQuery === sessionQuery.trim() ? sessions : sessions.filter((s) => {
-        const pName = personas.find((p) => p.id === s.personaId)?.name ?? "";
-        return localFind(sessionQuery, s.title, pName);
-      }),
+      // Results already searched for this text are kept in deterministic `updated_at DESC` order;
+      // while a new search is in flight, narrow client-side without scrambling sort order (R44 E20).
+      sessionsQuery === sessionQuery.trim()
+        ? sessions
+        : sessions
+            .filter((s) => localFind(sessionQuery, s.title, resolveSessionPersonaName(s, personas)))
+            .sort(compareCompanionSessions),
     [sessions, personas, sessionQuery, sessionsQuery],
   );
   const pinnedSessions = useMemo(() => filteredSessions.filter((s) => s.pinned), [filteredSessions]);
@@ -1885,7 +2058,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
           className="companion-branch-btn"
           aria-label="上一分支"
           disabled={isStreaming || currentIdx <= 0}
-          onClick={() => void handleSwitchBranch(siblings[currentIdx - 1])}
+          onClick={() => void msgItemHandlersRef.current.handleSwitchBranch(siblings[currentIdx - 1])}
         >
           ‹
         </button>
@@ -1897,7 +2070,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
           className="companion-branch-btn"
           aria-label="下一分支"
           disabled={isStreaming || currentIdx >= siblings.length - 1}
-          onClick={() => void handleSwitchBranch(siblings[currentIdx + 1])}
+          onClick={() => void msgItemHandlersRef.current.handleSwitchBranch(siblings[currentIdx + 1])}
         >
           ›
         </button>
@@ -1961,7 +2134,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
                   key={`${cite.title}-${idx}`}
                   type="button"
                   className="companion-citation-card"
-                  onClick={() => void handleOpenCitation(cite)}
+                  onClick={() => void msgItemHandlersRef.current.handleOpenCitation(cite)}
                 >
                   <span className="companion-citation-head">
                     <span className="companion-citation-kind">
@@ -2068,13 +2241,16 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
           });
           if (!ok) return;
         }
-        const extraText = input.trim() || undefined;
+        const extraText = inputRef.current.trim() || undefined;
         await directAgent.resume?.({
           taskId: task.id,
           recheck: headMoved,
           ...(extraText ? { text: extraText } : {}),
         });
-        if (extraText) setInput("");
+        if (extraText) {
+          inputRef.current = "";
+          setInput("");
+        }
         await refreshPiSessionNow();
         return;
       }
@@ -2127,7 +2303,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
         : task.model;
       const resolvedProfileId = (resolvedModel as { profileId?: string } | undefined)?.profileId;
       const staleProfile = Boolean(prefs.profileId && prefs.profileId !== resolvedProfileId);
-      const extraText = input.trim() || undefined;
+      const extraText = inputRef.current.trim() || undefined;
       await agentClient.continue(
         task.id,
         extraText,
@@ -2139,13 +2315,128 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
         resolvedProfileId,
         prefs.thinkingMode,
       );
-      if (extraText) setInput("");
+      if (extraText) {
+        inputRef.current = "";
+        setInput("");
+      }
       await refreshPiSessionNow();
     } catch (e) {
       toast(e instanceof Error ? e.message : "继续执行未成功");
     } finally {
       if (aliveRef.current) setAgentBusy(false);
     }
+  };
+
+  const handleApplyAgentTask = (task: AgentTask) => {
+    if (agentBusy) return;
+    setAgentBusy(true);
+    void agentClient
+      .apply(task.id)
+      .then(async () => {
+        setStalePreviewIds((prev) => {
+          if (!prev.has(task.id)) return prev;
+          const next = new Set(prev);
+          next.delete(task.id);
+          return next;
+        });
+        if (session?.boundWorldId) game.notifyAgentChange(session.boundWorldId);
+        await refreshPiSessionNow();
+        toast("这批修改已采用");
+      })
+      .catch((e) => {
+        const msg = e instanceof Error ? e.message : "采用未成功";
+        if (/已有新进展|已有变化|切换路线|路线已变|stale|重新核对|重新校对/i.test(msg)) {
+          setStalePreviewIds((prev) => new Set(prev).add(task.id));
+          toast("故事已有新变化，请按当前故事重新校对或放弃这批修改");
+        } else {
+          toast(msg);
+        }
+      })
+      .finally(() => {
+        if (aliveRef.current) setAgentBusy(false);
+      });
+  };
+
+  const handleRebaseAgentTask = (task: AgentTask) => {
+    setStalePreviewIds((prev) => {
+      if (!prev.has(task.id)) return prev;
+      const next = new Set(prev);
+      next.delete(task.id);
+      return next;
+    });
+    void handleContinueAgentTask(task);
+  };
+
+  const handleDiscardAgentTask = async (task: AgentTask, mode: "preview" | "drafts") => {
+    if (agentBusy) return;
+    const ok = await ask(
+      mode === "preview"
+        ? {
+            title: "放弃这批修改预览？",
+            message: "放弃后将清空本次暂存的修改草稿并结束预览，正式故事内容不受影响。",
+            confirm: "放弃这批修改",
+            danger: true,
+          }
+        : {
+            title: "清空未采用草稿？",
+            message: "只丢弃尚未采用的草稿，故事已生效的内容不受影响。",
+            confirm: "清空草稿",
+            danger: true,
+          },
+    );
+    if (!ok || agentBusy) return;
+    setAgentBusy(true);
+    try {
+      if (mode === "preview") {
+        await agentClient.discardDrafts(task.id);
+        setStalePreviewIds((prev) => {
+          if (!prev.has(task.id)) return prev;
+          const next = new Set(prev);
+          next.delete(task.id);
+          return next;
+        });
+        await refreshPiSessionNow();
+        toast("已放弃这批修改预览");
+      } else {
+        await agentClient.discardDrafts(task.id).catch(() => null);
+        await refreshPiSessionNow();
+        toast("未采用草稿已清空");
+      }
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "未能放弃修改预览");
+    } finally {
+      if (aliveRef.current) setAgentBusy(false);
+    }
+  };
+
+  const handleUndoAgentTask = (task: AgentTask) => {
+    if (agentBusy) return;
+    setAgentBusy(true);
+    void agentClient
+      .undo(task.id)
+      .then(async () => {
+        if (session?.boundWorldId) game.notifyAgentChange(session.boundWorldId);
+        await refreshPiSessionNow();
+        toast("已撤回这批修改");
+      })
+      .catch((e) => toast(e instanceof Error ? e.message : "撤回未成功"))
+      .finally(() => {
+        if (aliveRef.current) setAgentBusy(false);
+      });
+  };
+
+  const handleOpenRecoveryPoints = () => {
+    if (!session?.boundWorldId || boundWorldMissing) return;
+    void agentClient
+      .recoveryPoints(session.boundWorldId)
+      .then(setRecoveries)
+      .catch(() => toast("暂未读到恢复点"));
+  };
+
+  const handleCopyText = (text: string) => {
+    void navigator.clipboard
+      ?.writeText(text)
+      .then(() => toast("已复制"), () => toast("没能复制"));
   };
 
   const renderAgentTaskCard = (rawTask: AgentTask) => {
@@ -2192,7 +2483,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
           >
             {AGENT_STATUS_TEXT[status] ?? "正在处理改档任务"}
           </span>
-          <button type="button" className="ghost small" onClick={openAgentWorkspace}>
+          <button type="button" className="ghost small" onClick={() => msgItemHandlersRef.current.openAgentWorkspace()}>
             查看修改预览 / 采用 ›
           </button>
         </div>
@@ -2314,7 +2605,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
             <button
               type="button"
               className="primary"
-              onClick={() => void openTaskQuestion(task)}
+              onClick={() => void msgItemHandlersRef.current.openTaskQuestion(task)}
             >
               回答问题
             </button>
@@ -2323,7 +2614,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
             <button
               type="button"
               disabled={status === "stopping"}
-              onClick={() => void handleStopAgentTask(rawTask)}
+              onClick={() => void msgItemHandlersRef.current.handleStopAgentTask(rawTask)}
             >
               {status === "stopping" ? "正在停止…" : "停止"}
             </button>
@@ -2333,30 +2624,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
               type="button"
               className="primary"
               disabled={agentBusy}
-              onClick={() =>
-                void agentClient
-                  .apply(task.id)
-                  .then(async () => {
-                    setStalePreviewIds((prev) => {
-                      if (!prev.has(task.id)) return prev;
-                      const next = new Set(prev);
-                      next.delete(task.id);
-                      return next;
-                    });
-                    if (session?.boundWorldId) game.notifyAgentChange(session.boundWorldId);
-                    await refreshPiSessionNow();
-                    toast("这批修改已采用");
-                  })
-                  .catch((e) => {
-                    const msg = e instanceof Error ? e.message : "采用未成功";
-                    if (/已有新进展|已有变化|切换路线|路线已变|stale|重新核对|重新校对/i.test(msg)) {
-                      setStalePreviewIds((prev) => new Set(prev).add(task.id));
-                      toast("故事已有新变化，请按当前故事重新校对或放弃这批修改");
-                    } else {
-                      toast(msg);
-                    }
-                  })
-              }
+              onClick={() => msgItemHandlersRef.current.handleApplyAgentTask(task)}
             >
               采用这批修改
             </button>
@@ -2365,7 +2633,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
             <button
               type="button"
               disabled={agentBusy}
-              onClick={() => void handleContinueAgentTask(task)}
+              onClick={() => void msgItemHandlersRef.current.handleContinueAgentTask(task)}
             >
               继续执行
             </button>
@@ -2375,15 +2643,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
               type="button"
               className="primary"
               disabled={agentBusy}
-              onClick={() => {
-                setStalePreviewIds((prev) => {
-                  if (!prev.has(task.id)) return prev;
-                  const next = new Set(prev);
-                  next.delete(task.id);
-                  return next;
-                });
-                void handleContinueAgentTask(task);
-              }}
+              onClick={() => msgItemHandlersRef.current.handleRebaseAgentTask(task)}
             >
               按当前故事重新校对
             </button>
@@ -2392,28 +2652,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
             <button
               type="button"
               disabled={agentBusy}
-              onClick={async () => {
-                const ok = await ask({
-                  title: "放弃这批修改预览？",
-                  message: "放弃后将清空本次暂存的修改草稿并结束预览，正式故事内容不受影响。",
-                  confirm: "放弃这批修改",
-                  danger: true,
-                });
-                if (!ok) return;
-                try {
-                  await agentClient.discardDrafts(task.id);
-                  setStalePreviewIds((prev) => {
-                    if (!prev.has(task.id)) return prev;
-                    const next = new Set(prev);
-                    next.delete(task.id);
-                    return next;
-                  });
-                  await refreshPiSessionNow();
-                  toast("已放弃这批修改预览");
-                } catch (e) {
-                  toast(e instanceof Error ? e.message : "未能放弃修改预览");
-                }
-              }}
+              onClick={() => void msgItemHandlersRef.current.handleDiscardAgentTask(task, "preview")}
             >
               放弃这批修改
             </button>
@@ -2421,16 +2660,8 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
           {!running && task.canUndo && (
             <button
               type="button"
-              onClick={() =>
-                void agentClient
-                  .undo(task.id)
-                  .then(async () => {
-                    if (session?.boundWorldId) game.notifyAgentChange(session.boundWorldId);
-                    await refreshPiSessionNow();
-                    toast("已撤回这批修改");
-                  })
-              .catch((e) => toast(e instanceof Error ? e.message : "撤回未成功"))
-              }
+              disabled={agentBusy}
+              onClick={() => msgItemHandlersRef.current.handleUndoAgentTask(task)}
             >
               撤回修改
             </button>
@@ -2439,7 +2670,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
             <button
               type="button"
               disabled={agentBusy}
-              onClick={() => void handleContinueAgentTask(task)}
+              onClick={() => void msgItemHandlersRef.current.handleContinueAgentTask(task)}
             >
               继续执行
             </button>
@@ -2447,18 +2678,8 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
           {resumable && draftCount > 0 && (
             <button
               type="button"
-              onClick={async () => {
-                const ok = await ask({
-                  title: "清空未采用草稿？",
-                  message: "只丢弃尚未采用的草稿，故事已生效的内容不受影响。",
-                  confirm: "清空草稿",
-                  danger: true,
-                });
-                if (!ok) return;
-                await agentClient.discardDrafts(task.id).catch(() => null);
-                await refreshPiSessionNow();
-                toast("未采用草稿已清空");
-              }}
+              disabled={agentBusy}
+              onClick={() => void msgItemHandlersRef.current.handleDiscardAgentTask(task, "drafts")}
             >
               清空草稿
             </button>
@@ -2467,12 +2688,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
             <button
               type="button"
               className="ghost"
-              onClick={() =>
-                void agentClient
-                  .recoveryPoints(session.boundWorldId!)
-                  .then(setRecoveries)
-                  .catch(() => toast("暂未读到恢复点"))
-              }
+              onClick={() => msgItemHandlersRef.current.handleOpenRecoveryPoints()}
             >
               恢复点
             </button>
@@ -2484,7 +2700,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
 
   const renderSessionRow = (item: CompanionSession) => {
     const active = item.id === session?.id;
-    const p = personas.find((x) => x.id === item.personaId) ?? getBuiltinPersona(item.personaId);
+    const roleLabel = resolveSessionPersonaName(item, personas);
     const w = item.boundWorldId ? worlds.find((x) => x.world.id === item.boundWorldId) : null;
     return (
       <div key={item.id} className={`companion-session-row${active ? " active" : ""}`}>
@@ -2498,7 +2714,7 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
             <span>{item.title || "新对话"}</span>
           </span>
           <span className="companion-session-meta">
-            {p?.name ?? "灵犀"}
+            {roleLabel}
             {w ? ` · 《${w.world.title}》` : ""}
           </span>
         </button>
@@ -2571,9 +2787,390 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
           )}
         </div>
       ))}
-      {turn.task && renderAgentTaskCard(turn.task)}
+      {turn.task && msgItemHandlersRef.current.renderAgentTaskCard(turn.task)}
     </div>
   );
+
+  const renderMessageItem = (
+    msg: CompanionMessage,
+    msgIdx: number,
+    streamState: LiveStreamState | null,
+  ) => {
+    const trailingPiTurns = unlinkedTurnBuckets.afterByIndex.get(msgIdx);
+    const renderWithTrailing = (node: ReturnType<typeof CompanionMarkdown>) =>
+      trailingPiTurns?.length ? (
+        <Fragment key={msg.id}>
+          {node}
+          {trailingPiTurns.map((turn) => msgItemHandlersRef.current.renderUnlinkedPiTurn(turn))}
+        </Fragment>
+      ) : (
+        node
+      );
+
+    if (msg.role === "system_note") {
+      return renderWithTrailing(
+        <div key={msg.id} className="companion-msg system_note" data-message-id={msg.id}>
+          <span className="companion-note-pill">{msg.content}</span>
+        </div>,
+      );
+    }
+
+    if (msg.role === "user") {
+      const isEditingThis = editingMsgId === msg.id;
+      return renderWithTrailing(
+        <div key={msg.id} className="companion-msg user" data-message-id={msg.id}>
+          {isEditingThis ? (
+            <div className="companion-inline-editor">
+              <textarea
+                rows={3}
+                aria-label="编辑并另起分支重发"
+                value={editingText}
+                onChange={(e) => setEditingText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (
+                    e.key === "Enter" &&
+                    !e.shiftKey &&
+                    !e.nativeEvent.isComposing &&
+                    e.keyCode !== 229 &&
+                    hasFinePointer()
+                  ) {
+                    e.preventDefault();
+                    msgItemHandlersRef.current.handleEditResend(msg);
+                  }
+                }}
+              />
+              <div className="row between">
+                <small className="muted">保存后将另起一条新分支，原分支保留</small>
+                <div className="row">
+                  <button
+                    type="button"
+                    className="ghost small"
+                    onClick={() => {
+                      setEditingMsgId(null);
+                      setEditingText("");
+                    }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="primary small"
+                    disabled={!editingText.trim() || isStreaming}
+                    onClick={() => msgItemHandlersRef.current.handleEditResend(msg)}
+                  >
+                    重发
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="companion-user-bubble">{msg.content}</div>
+              <div className="companion-msg-tools">
+                {msgItemHandlersRef.current.renderBranchNav(msg)}
+                <button
+                  type="button"
+                  className="companion-action-btn"
+                  disabled={isStreaming}
+                  onClick={() => {
+                    setEditingMsgId(msg.id);
+                    setEditingText(msg.content);
+                  }}
+                >
+                  <Icon name="pen" size={14} />
+                  编辑重发
+                </button>
+                <button
+                  type="button"
+                  className="companion-action-btn"
+                  onClick={() => msgItemHandlersRef.current.handleCopyText(msg.content)}
+                >
+                  <Icon name="copy" size={14} />
+                  复制
+                </button>
+              </div>
+            </>
+          )}
+        </div>,
+      );
+    }
+
+    const useLive =
+      msg.status === "streaming" &&
+      streamState &&
+      streamState.sessionId === session?.id;
+    const effStatus = useLive ? streamState.update.status : msg.status;
+    const linkedTaskRaw = msg.piTaskId ? piTasksById.get(msg.piTaskId) : undefined;
+    const linkedTask = linkedTaskRaw
+      ? agentTaskProjection(linkedTaskRaw, piSnapshots[linkedTaskRaw.runId])
+      : undefined;
+    const linkedSummaryRow = msg.piTaskId ? piSummaryById.get(msg.piTaskId) : undefined;
+    const linkedAssistantProse = msg.piTaskId
+      ? piAssistantMsgsByTaskId.get(msg.piTaskId)?.text ?? ""
+      : "";
+    const linkedSubstantiveText =
+      linkedTask?.summary?.trim() ||
+      linkedSummaryRow?.summary?.trim() ||
+      linkedAssistantProse.trim();
+    const effText =
+      useLive && streamState.update.text
+        ? streamState.update.text
+        : msg.piTaskId
+          ? linkedSubstantiveText || msg.content
+          : msg.content;
+    const showProseBubble = Boolean(
+      effText && !(linkedTaskRaw && (linkedTask?.summary?.trim() || linkedAssistantProse.trim())),
+    );
+    const effMsgForActions =
+      effText !== msg.content ? { ...msg, content: effText } : msg;
+    const effThinking =
+      useLive && streamState.update.thinking ? streamState.update.thinking : msg.thinking;
+    const effSteps =
+      useLive && streamState.update.steps.length ? streamState.update.steps : msg.steps;
+    const effCitations =
+      useLive && streamState.update.citations.length
+        ? streamState.update.citations
+        : msg.citations;
+
+    return renderWithTrailing(
+      <article key={msg.id} className="companion-msg assistant" data-message-id={msg.id}>
+        <div className="companion-msg-head">
+          <span
+            className={`companion-avatar mini${activePersona.roleKind === "npc" ? " role-npc" : ""}`}
+            aria-hidden="true"
+          >
+            {personaAvatarText}
+          </span>
+          <span className="companion-msg-author">{activePersona.name}</span>
+          {msg.gear !== "chat" && (
+            <span className="companion-gear-tag">{GEAR_BADGE[msg.gear]}</span>
+          )}
+        </div>
+
+        {msgItemHandlersRef.current.renderThoughtDrawer(
+          effStatus,
+          effThinking,
+          effSteps,
+          effCitations,
+          Boolean(effText.trim()),
+        )}
+
+        {showProseBubble && (
+          <div className="companion-msg-prose">
+            <CompanionMarkdown
+              text={effText}
+              streaming={effStatus === "streaming"}
+            />
+          </div>
+        )}
+
+        {!effText.trim() && (effStatus === "cancelled" || effStatus === "interrupted") && !linkedTaskRaw && !msg.piTaskId && (
+          <p className="muted m-0">（已停止生成）</p>
+        )}
+
+        {linkedTaskRaw && msgItemHandlersRef.current.renderAgentTaskCard(linkedTaskRaw)}
+
+        {!linkedTaskRaw && msg.piTaskId && session?.boundWorldId && !boundWorldMissing && (
+          <div className="companion-agent-card">
+            <div className="companion-agent-head">
+              <span className="companion-agent-status">
+                {linkedSummaryRow
+                  ? AGENT_STATUS_TEXT[linkedSummaryRow.status] ?? "已提交改档任务"
+                  : "已提交改档任务"}
+              </span>
+              <button type="button" className="primary small" onClick={() => msgItemHandlersRef.current.openAgentWorkspace()}>
+                查看修改预览 / 采用 ›
+              </button>
+            </div>
+          </div>
+        )}
+
+        {msg.errorText && effStatus !== "streaming" && (
+          <p className="field-hint warn m-0" role="alert">
+            {msg.errorText}
+          </p>
+        )}
+
+        {devMode && msg.usage && effStatus !== "streaming" && (
+          <div className="companion-dev-usage">
+            开发者统计：{msg.modelId || "默认模型"} · 输入 {msg.usage.promptTokens ?? "?"} tokens · 输出{" "}
+            {msg.usage.completionTokens ?? "?"} tokens
+          </div>
+        )}
+
+        {effStatus !== "streaming" && (
+          <div className="companion-msg-tools">
+            {msgItemHandlersRef.current.renderBranchNav(msg)}
+            {!msg.piTaskId && (
+              <button
+                type="button"
+                className="companion-action-btn"
+                disabled={isStreaming}
+                onClick={() => msgItemHandlersRef.current.handleRegenerate(msg)}
+              >
+                <Icon name="refresh" size={14} />
+                换个回答
+              </button>
+            )}
+            {effText && (
+              <button
+                type="button"
+                className="companion-action-btn"
+                onClick={() => msgItemHandlersRef.current.handleCopyText(effText)}
+              >
+                <Icon name="copy" size={14} />
+                复制
+              </button>
+            )}
+            {effText && (
+              <button
+                type="button"
+                className="companion-action-btn"
+                onClick={() => void msgItemHandlersRef.current.handleRememberMessage(effMsgForActions)}
+              >
+                <Icon name="bookmark" size={14} />
+                记住这条
+              </button>
+            )}
+            {effText && canSaveNote && (
+              <button
+                type="button"
+                className="companion-action-btn bridge"
+                onClick={() => void msgItemHandlersRef.current.handleSaveAsNote(effMsgForActions)}
+              >
+                <Icon name="memo" size={14} />
+                存进札记
+              </button>
+            )}
+            {effText && (
+              <button
+                type="button"
+                className="companion-action-btn bridge"
+                onClick={() => void msgItemHandlersRef.current.handleDraftNewGame(effMsgForActions)}
+              >
+                <Icon name="sparkle" size={14} />
+                拿去开新局
+              </button>
+            )}
+          </div>
+        )}
+      </article>,
+    );
+  };
+
+  const msgItemHandlersRef = useRef({
+    handleEditResend,
+    handleRegenerate,
+    handleSwitchBranch,
+    handleOpenCitation,
+    handleRememberMessage,
+    handleSaveAsNote,
+    handleDraftNewGame,
+    handleCopyText,
+    openAgentWorkspace,
+    openTaskQuestion,
+    handleStopAgentTask,
+    handleContinueAgentTask,
+    handleApplyAgentTask,
+    handleRebaseAgentTask,
+    handleDiscardAgentTask,
+    handleUndoAgentTask,
+    handleOpenRecoveryPoints,
+    renderBranchNav,
+    renderThoughtDrawer,
+    renderAgentTaskCard,
+    renderUnlinkedPiTurn,
+    renderMessageItem,
+  });
+  msgItemHandlersRef.current = {
+    handleEditResend,
+    handleRegenerate,
+    handleSwitchBranch,
+    handleOpenCitation,
+    handleRememberMessage,
+    handleSaveAsNote,
+    handleDraftNewGame,
+    handleCopyText,
+    openAgentWorkspace,
+    openTaskQuestion,
+    handleStopAgentTask,
+    handleContinueAgentTask,
+    handleApplyAgentTask,
+    handleRebaseAgentTask,
+    handleDiscardAgentTask,
+    handleUndoAgentTask,
+    handleOpenRecoveryPoints,
+    renderBranchNav,
+    renderThoughtDrawer,
+    renderAgentTaskCard,
+    renderUnlinkedPiTurn,
+    renderMessageItem,
+  };
+
+  // R44 C4: Memoize all settled historical messages so SSE token deltas (`liveStream`),
+  // textarea typing (`input`), scroll ticks (`atBottom`), and drawer switches do not re-render history.
+  const streamingMsgIndex = useMemo(
+    () => messages.findIndex((m) => m.status === "streaming"),
+    [messages],
+  );
+  const settledPrefixMessages = useMemo(() => {
+    const end = streamingMsgIndex < 0 ? messages.length : streamingMsgIndex;
+    return messages.slice(0, end).map((m, idx) => msgItemHandlersRef.current.renderMessageItem(m, idx, null));
+  }, [
+    activePersona.name,
+    activePersona.roleKind,
+    agentBusy,
+    boundWorldBrief,
+    boundWorldMissing,
+    canSaveNote,
+    devMode,
+    editingMsgId,
+    editingText,
+    isStreaming,
+    messages,
+    personaAvatarText,
+    piAssistantMsgsByTaskId,
+    piSnapshots,
+    piSummaryById,
+    piTasksById,
+    session?.boundLineId,
+    session?.boundWorldId,
+    session?.id,
+    session?.piSessionId,
+    stalePreviewIds,
+    streamingMsgIndex,
+    unlinkedTurnBuckets,
+  ]);
+  const settledSuffixMessages = useMemo(() => {
+    if (streamingMsgIndex < 0 || streamingMsgIndex + 1 >= messages.length) return null;
+    return messages
+      .slice(streamingMsgIndex + 1)
+      .map((m, offset) => msgItemHandlersRef.current.renderMessageItem(m, streamingMsgIndex + 1 + offset, null));
+  }, [
+    activePersona.name,
+    activePersona.roleKind,
+    agentBusy,
+    boundWorldBrief,
+    boundWorldMissing,
+    canSaveNote,
+    devMode,
+    editingMsgId,
+    editingText,
+    isStreaming,
+    messages,
+    personaAvatarText,
+    piAssistantMsgsByTaskId,
+    piSnapshots,
+    piSummaryById,
+    piTasksById,
+    session?.boundLineId,
+    session?.boundWorldId,
+    session?.id,
+    session?.piSessionId,
+    stalePreviewIds,
+    streamingMsgIndex,
+    unlinkedTurnBuckets,
+  ]);
 
   return (
     <div className={`companion-layout${isDesktop ? " is-desktop" : ""}`}>
@@ -2796,271 +3393,11 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
               {unlinkedTurnBuckets.beforeFirst.map(renderUnlinkedPiTurn)}
 
               {/* Main tree-projected CompanionMessages + interleaved unlinked Pi turns */}
-              {messages.map((msg, msgIdx) => {
-                const trailingPiTurns = unlinkedTurnBuckets.afterByIndex.get(msgIdx);
-                const renderWithTrailing = (node: ReturnType<typeof CompanionMarkdown>) =>
-                  trailingPiTurns?.length ? (
-                    <Fragment key={msg.id}>
-                      {node}
-                      {trailingPiTurns.map(renderUnlinkedPiTurn)}
-                    </Fragment>
-                  ) : (
-                    node
-                  );
-
-                if (msg.role === "system_note") {
-                  return renderWithTrailing(
-                    <div key={msg.id} className="companion-msg system_note" data-message-id={msg.id}>
-                      <span className="companion-note-pill">{msg.content}</span>
-                    </div>,
-                  );
-                }
-
-                if (msg.role === "user") {
-                  const isEditingThis = editingMsgId === msg.id;
-                  return renderWithTrailing(
-                    <div key={msg.id} className="companion-msg user" data-message-id={msg.id}>
-                      {isEditingThis ? (
-                        <div className="companion-inline-editor">
-                          <textarea
-                            rows={3}
-                            aria-label="编辑并另起分支重发"
-                            value={editingText}
-                            onChange={(e) => setEditingText(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (
-                                e.key === "Enter" &&
-                                !e.shiftKey &&
-                                !e.nativeEvent.isComposing &&
-                                e.keyCode !== 229 &&
-                                hasFinePointer()
-                              ) {
-                                e.preventDefault();
-                                handleEditResend(msg);
-                              }
-                            }}
-                          />
-                          <div className="row between">
-                            <small className="muted">保存后将另起一条新分支，原分支保留</small>
-                            <div className="row">
-                              <button
-                                type="button"
-                                className="ghost small"
-                                onClick={() => {
-                                  setEditingMsgId(null);
-                                  setEditingText("");
-                                }}
-                              >
-                                取消
-                              </button>
-                              <button
-                                type="button"
-                                className="primary small"
-                                disabled={!editingText.trim() || isStreaming}
-                                onClick={() => handleEditResend(msg)}
-                              >
-                                重发
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="companion-user-bubble">{msg.content}</div>
-                          <div className="companion-msg-tools">
-                            {renderBranchNav(msg)}
-                            <button
-                              type="button"
-                              className="companion-action-btn"
-                              disabled={isStreaming}
-                              onClick={() => {
-                                setEditingMsgId(msg.id);
-                                setEditingText(msg.content);
-                              }}
-                            >
-                              <Icon name="pen" size={14} />
-                              编辑重发
-                            </button>
-                            <button
-                              type="button"
-                              className="companion-action-btn"
-                              onClick={() =>
-                                void navigator.clipboard
-                                  ?.writeText(msg.content)
-                                  .then(() => toast("已复制"), () => toast("没能复制"))
-                              }
-                            >
-                              <Icon name="copy" size={14} />
-                              复制
-                            </button>
-                          </div>
-                        </>
-                      )}
-                    </div>,
-                  );
-                }
-
-                // Assistant message
-                const useLive =
-                  msg.status === "streaming" &&
-                  liveStream &&
-                  liveStream.sessionId === session?.id;
-                const effStatus = useLive ? liveStream.update.status : msg.status;
-                const linkedTaskRaw = msg.piTaskId ? piTasksById.get(msg.piTaskId) : undefined;
-                const linkedTask = linkedTaskRaw
-                  ? agentTaskProjection(linkedTaskRaw, piSnapshots[linkedTaskRaw.runId])
-                  : undefined;
-                const linkedSummaryRow = msg.piTaskId ? piSummaryById.get(msg.piTaskId) : undefined;
-                const linkedAssistantProse = msg.piTaskId
-                  ? piAssistantMsgsByTaskId.get(msg.piTaskId)?.text ?? ""
-                  : "";
-                const linkedSubstantiveText =
-                  linkedTask?.summary?.trim() ||
-                  linkedSummaryRow?.summary?.trim() ||
-                  linkedAssistantProse.trim();
-                const effText =
-                  useLive && liveStream.update.text
-                    ? liveStream.update.text
-                    : msg.piTaskId
-                      ? linkedSubstantiveText || msg.content
-                      : msg.content;
-                const showProseBubble = Boolean(
-                  effText && !(linkedTaskRaw && (linkedTask?.summary?.trim() || linkedAssistantProse.trim())),
-                );
-                const effMsgForActions =
-                  effText !== msg.content ? { ...msg, content: effText } : msg;
-                const effThinking =
-                  useLive && liveStream.update.thinking ? liveStream.update.thinking : msg.thinking;
-                const effSteps =
-                  useLive && liveStream.update.steps.length ? liveStream.update.steps : msg.steps;
-                const effCitations =
-                  useLive && liveStream.update.citations.length
-                    ? liveStream.update.citations
-                    : msg.citations;
-
-                return renderWithTrailing(
-                  <article key={msg.id} className="companion-msg assistant" data-message-id={msg.id}>
-                    <div className="companion-msg-head">
-                      <span
-                        className={`companion-avatar mini${activePersona.roleKind === "npc" ? " role-npc" : ""}`}
-                        aria-hidden="true"
-                      >
-                        {personaAvatarText}
-                      </span>
-                      <span className="companion-msg-author">{activePersona.name}</span>
-                      {msg.gear !== "chat" && (
-                        <span className="companion-gear-tag">{GEAR_BADGE[msg.gear]}</span>
-                      )}
-                    </div>
-
-                    {renderThoughtDrawer(effStatus, effThinking, effSteps, effCitations, Boolean(effText.trim()))}
-
-                    {showProseBubble && (
-                      <div className="companion-msg-prose">
-                        <CompanionMarkdown
-                          text={effText}
-                          streaming={effStatus === "streaming"}
-                        />
-                      </div>
-                    )}
-
-                    {!effText.trim() && (effStatus === "cancelled" || effStatus === "interrupted") && !linkedTaskRaw && !msg.piTaskId && (
-                      <p className="muted m-0">（已停止生成）</p>
-                    )}
-
-                    {linkedTaskRaw && renderAgentTaskCard(linkedTaskRaw)}
-
-                    {!linkedTaskRaw && msg.piTaskId && session?.boundWorldId && !boundWorldMissing && (
-                      <div className="companion-agent-card">
-                        <div className="companion-agent-head">
-                          <span className="companion-agent-status">
-                            {linkedSummaryRow
-                              ? AGENT_STATUS_TEXT[linkedSummaryRow.status] ?? "已提交改档任务"
-                              : "已提交改档任务"}
-                          </span>
-                          <button type="button" className="primary small" onClick={openAgentWorkspace}>
-                            查看修改预览 / 采用 ›
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {msg.errorText && effStatus !== "streaming" && (
-                      <p className="field-hint warn m-0" role="alert">
-                        {msg.errorText}
-                      </p>
-                    )}
-
-                    {devMode && msg.usage && effStatus !== "streaming" && (
-                      <div className="companion-dev-usage">
-                        开发者统计：{msg.modelId || "默认模型"} · 输入 {msg.usage.promptTokens ?? "?"} tokens · 输出{" "}
-                        {msg.usage.completionTokens ?? "?"} tokens
-                      </div>
-                    )}
-
-                    {effStatus !== "streaming" && (
-                      <div className="companion-msg-tools">
-                        {renderBranchNav(msg)}
-                        {!msg.piTaskId && (
-                          <button
-                            type="button"
-                            className="companion-action-btn"
-                            disabled={isStreaming}
-                            onClick={() => handleRegenerate(msg)}
-                          >
-                            <Icon name="refresh" size={14} />
-                            换个回答
-                          </button>
-                        )}
-                        {effText && (
-                          <button
-                            type="button"
-                            className="companion-action-btn"
-                            onClick={() =>
-                              void navigator.clipboard
-                                ?.writeText(effText)
-                                .then(() => toast("已复制"), () => toast("没能复制"))
-                            }
-                          >
-                            <Icon name="copy" size={14} />
-                            复制
-                          </button>
-                        )}
-                        {effText && (
-                          <button
-                            type="button"
-                            className="companion-action-btn"
-                            onClick={() => void handleRememberMessage(effMsgForActions)}
-                          >
-                            <Icon name="bookmark" size={14} />
-                            记住这条
-                          </button>
-                        )}
-                        {effText && canSaveNote && (
-                          <button
-                            type="button"
-                            className="companion-action-btn bridge"
-                            onClick={() => void handleSaveAsNote(effMsgForActions)}
-                          >
-                            <Icon name="memo" size={14} />
-                            存进札记
-                          </button>
-                        )}
-                        {effText && (
-                          <button
-                            type="button"
-                            className="companion-action-btn bridge"
-                            onClick={() => void handleDraftNewGame(effMsgForActions)}
-                          >
-                            <Icon name="sparkle" size={14} />
-                            拿去开新局
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </article>,
-                );
-              })}
+              {settledPrefixMessages}
+              {streamingMsgIndex >= 0 &&
+                messages[streamingMsgIndex] &&
+                renderMessageItem(messages[streamingMsgIndex]!, streamingMsgIndex, liveStream)}
+              {settledSuffixMessages}
 
               {/* Optimistic pair before SQLite row roundtrip lands */}
               {showOptimisticPair && liveStream && (
@@ -3219,7 +3556,10 @@ export function CompanionScreen(props: CompanionScreenProps = {}) {
                       ? `向${activePersona.name}查原著、设定或史料…`
                       : `和${activePersona.name}聊聊想法或对戏…`
                 }
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => {
+                  inputRef.current = e.target.value;
+                  setInput(e.target.value);
+                }}
                 onKeyDown={(e) => {
                   if (
                     e.key === "Enter" &&

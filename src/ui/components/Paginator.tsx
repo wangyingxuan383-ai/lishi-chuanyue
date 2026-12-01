@@ -14,7 +14,7 @@ import {
   type ReactNode,
 } from "react";
 import type { PageTurnAnim, ReaderTapZones } from "../app/context";
-import { motionOn } from "../app/motion";
+import { motionOn, triggerUiHaptic } from "../app/motion";
 import { Icon } from "./Icon";
 import "./paginator.css";
 
@@ -136,6 +136,123 @@ function measureCharRectInElement(el: HTMLElement, nodes: Text[], charOffset: nu
   }
 }
 
+function isElementNode(node: unknown): node is HTMLElement {
+  return !!node && typeof node === "object" && (node as { nodeType?: number }).nodeType === 1;
+}
+
+function sanitizeCoverCloneNode(root: HTMLElement): void {
+  root.removeAttribute("id");
+  for (const el of root.querySelectorAll(
+    "[id],[data-node-id],[data-para-index],[role],[aria-live],[aria-label],button,input,textarea,select,a",
+  )) {
+    el.removeAttribute("id");
+    el.removeAttribute("data-node-id");
+    el.removeAttribute("data-para-index");
+    el.removeAttribute("role");
+    el.removeAttribute("aria-live");
+    el.removeAttribute("aria-label");
+    if ("tabIndex" in el) (el as HTMLElement).tabIndex = -1;
+  }
+}
+
+/**
+ * Builds a lightweight read-only DOM clone for `.paginator-cover-viewport` containing ONLY
+ * the block elements touching `targetPage` (instead of deep-cloning multi-thousand-paragraph chapters, R43 G14).
+ */
+export function buildCoverLeafClone(
+  source: HTMLDivElement,
+  targetPage: number,
+  colW: number,
+  colH: number,
+): HTMLDivElement {
+  const s = colW + COLUMN_GAP;
+  const applyColumnStyles = (el: HTMLDivElement, pageOffset: number) => {
+    el.style.width = `${colW}px`;
+    el.style.height = `${colH}px`;
+    el.style.columnWidth = `${colW}px`;
+    el.style.columnGap = `${COLUMN_GAP}px`;
+    el.style.transition = "none";
+    el.style.animation = "none";
+    el.style.transform = `translate3d(${-pageOffset * s}px, 0, 0)`;
+  };
+
+  const directEls = Array.from(source.childNodes).filter(isElementNode);
+  const hasSingleWrapper =
+    directEls.length === 1 && Array.from(directEls[0]!.childNodes).filter(isElementNode).length > 1;
+  const container = hasSingleWrapper ? directEls[0]! : source;
+  const blocks = Array.from(container.childNodes).filter(isElementNode);
+
+  if (blocks.length > 24 && s > 0) {
+    const colsRect = source.getBoundingClientRect();
+    if (colsRect.width > 0) {
+      const colSpanOf = (el: HTMLElement) => {
+        const rects = el.getClientRects?.();
+        const firstR = (rects && rects.length > 0 ? rects[0] : null) ?? el.getBoundingClientRect();
+        const lastR = rects && rects.length > 0 ? rects[rects.length - 1]! : firstR;
+        const firstCol = Math.max(0, Math.floor((firstR.left - colsRect.left + COLUMN_GAP * 0.35) / s));
+        const rightEdge = Math.max(firstR.left, lastR.right - 1);
+        const lastCol = Math.max(firstCol, Math.floor((rightEdge - colsRect.left + COLUMN_GAP * 0.35) / s));
+        const topPx = Math.max(0, Math.round(firstR.top - colsRect.top));
+        return { firstCol, lastCol, topPx };
+      };
+
+      let lo = 0;
+      let hi = blocks.length - 1;
+      let startIdx = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const span = colSpanOf(blocks[mid]!);
+        if (span.lastCol >= targetPage) {
+          startIdx = mid;
+          hi = mid - 1;
+        } else {
+          lo = mid + 1;
+        }
+      }
+
+      if (startIdx >= 0) {
+        const firstSpan = colSpanOf(blocks[startIdx]!);
+        if (firstSpan.firstCol <= targetPage) {
+          const sourceClone = source.cloneNode(false) as HTMLDivElement;
+          let targetContainer: HTMLElement = sourceClone;
+          if (hasSingleWrapper) {
+            const wrapperClone = container.cloneNode(false) as HTMLElement;
+            sourceClone.appendChild(wrapperClone);
+            targetContainer = wrapperClone;
+          }
+          if (startIdx > 0 && firstSpan.topPx > 0) {
+            const doc = (source.ownerDocument ?? document) as Document;
+            const spacer = doc.createElement("div");
+            spacer.setAttribute("aria-hidden", "true");
+            spacer.style.height = `${firstSpan.topPx}px`;
+            spacer.style.margin = "0";
+            spacer.style.padding = "0";
+            spacer.style.breakInside = "avoid";
+            targetContainer.appendChild(spacer);
+          }
+          for (let i = startIdx; i < blocks.length; i++) {
+            const span = i === startIdx ? firstSpan : colSpanOf(blocks[i]!);
+            if (span.firstCol > targetPage) break;
+            const childClone = blocks[i]!.cloneNode(true) as HTMLElement;
+            if (i === startIdx && startIdx > 0) {
+              childClone.style.marginTop = "0px";
+            }
+            targetContainer.appendChild(childClone);
+          }
+          sanitizeCoverCloneNode(sourceClone);
+          applyColumnStyles(sourceClone, Math.max(0, targetPage - firstSpan.firstCol));
+          return sourceClone;
+        }
+      }
+    }
+  }
+
+  const clone = source.cloneNode(true) as HTMLDivElement;
+  sanitizeCoverCloneNode(clone);
+  applyColumnStyles(clone, targetPage);
+  return clone;
+}
+
 export interface PaginatorHandle {
   page: number;
   totalPages: number;
@@ -159,6 +276,10 @@ export interface PaginatorProps {
   initialPage?: number | "last";
   /** Optional selector to jump to once rendered (e.g. `[data-node-id="..."]`). */
   initialSelector?: string | null;
+  /** Saved paragraph anchor selector used when `initialPage` came from scroll mode (`0` + `initialRatio > 0`) or after font-size change (R43 G16). */
+  fallbackSelector?: string | null;
+  /** Saved proportional chapter progress (`0..1`) used as fallback when restoring scroll-mode progress or rescaled pages (R43 G16). */
+  initialRatio?: number | null;
   /** Whether new streaming words are currently arriving at the tail. */
   streaming?: boolean;
   /** Follow newly generated pages automatically when on/following the tail. */
@@ -212,6 +333,8 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
     jumpNonce,
     initialPage = 0,
     initialSelector,
+    fallbackSelector = null,
+    initialRatio = null,
     streaming = false,
     autoFollow = false,
     headerTitle,
@@ -377,6 +500,77 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
       }
     },
     [box.w],
+  );
+
+  const pageSpanOfSelector = useCallback(
+    (selector: string, maxPage: number): { start: number; end: number } | null => {
+      const cols = columnsRef.current;
+      if (!cols || stride <= 0) return null;
+      const el = cols.querySelector(selector);
+      if (!el) return null;
+      const colsRect = cols.getBoundingClientRect();
+      const rawRects = el.getClientRects?.();
+      const rects = rawRects && rawRects.length > 0 ? Array.from(rawRects) : [el.getBoundingClientRect()];
+      let start = Infinity;
+      let end = 0;
+      for (let i = 0; i < rects.length; i++) {
+        const p = Math.max(0, Math.floor((rects[i]!.left - colsRect.left + COLUMN_GAP * 0.35) / stride));
+        if (p < start) start = p;
+        if (p > end) end = p;
+      }
+      if (!Number.isFinite(start)) return null;
+      return { start: Math.min(maxPage, start), end: Math.min(maxPage, end) };
+    },
+    [stride],
+  );
+
+  const resolveInitialTargetPage = useCallback(
+    (count: number): number => {
+      const maxPage = Math.max(0, count - 1);
+      if (maxPage <= 0) return 0;
+      if (initialPage === "last") return maxPage;
+      const ratio =
+        initialRatio != null && Number.isFinite(initialRatio)
+          ? Math.min(1, Math.max(0, initialRatio))
+          : null;
+      const ratioPage = ratio !== null ? Math.round(ratio * maxPage) : null;
+
+      // Scroll-mode saved progress (`pageIndex === 0` with positive `scrollRatio` or non-zero paragraph anchor)
+      if (initialPage === 0) {
+        if (ratio !== null && ratio > 0) {
+          const span = fallbackSelector ? pageSpanOfSelector(fallbackSelector, maxPage) : null;
+          if (span) {
+            return ratioPage !== null && ratioPage >= span.start && ratioPage <= span.end
+              ? ratioPage
+              : span.start;
+          }
+          return ratioPage ?? 0;
+        }
+        return 0;
+      }
+
+      // Paged-mode saved progress (`initialPage > 0`): keep exact page when layout matches,
+      // otherwise re-anchor via paragraph selector / proportional ratio after font-size or viewport change.
+      if (ratio !== null && ratio > 0 && ratioPage !== null) {
+        const span = fallbackSelector ? pageSpanOfSelector(fallbackSelector, maxPage) : null;
+        const alignedWithRatio = initialPage <= maxPage && Math.abs(initialPage - ratioPage) <= 1;
+        const alignedWithSpan = !span || (initialPage >= span.start - 1 && initialPage <= span.end + 1);
+        if (alignedWithRatio && alignedWithSpan) {
+          return initialPage;
+        }
+        if (span) {
+          return ratioPage >= span.start && ratioPage <= span.end ? ratioPage : span.start;
+        }
+        return ratioPage;
+      }
+
+      if (initialPage > maxPage && fallbackSelector) {
+        const span = pageSpanOfSelector(fallbackSelector, maxPage);
+        if (span) return span.start;
+      }
+      return Math.max(0, Math.min(maxPage, initialPage));
+    },
+    [fallbackSelector, initialPage, initialRatio, pageSpanOfSelector],
   );
 
   const pageOfElement = useCallback(
@@ -635,11 +829,13 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
           followTailRef.current = false;
           goToPage(cur - 1);
         } else {
+          triggerUiHaptic("boundary");
           onBoundaryStart?.();
         }
       } else if (cur < last) {
         goToPage(cur + 1);
       } else {
+        triggerUiHaptic("boundary");
         onBoundaryEnd?.();
       }
     },
@@ -682,13 +878,41 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
         setBox({ w, h });
       }
     }
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
-      measureColumns();
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            measureColumns();
+          })
+        : null;
+    if (ro) {
+      ro.observe(stage);
+      ro.observe(cols);
+    }
+    let rafId: number | null = null;
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            if (rafId !== null) return;
+            rafId = requestAnimationFrame(() => {
+              rafId = null;
+              measureColumns();
+            });
+          })
+        : null;
+    mo?.observe(cols, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["open", "hidden", "class", "aria-expanded"],
     });
-    ro.observe(stage);
-    ro.observe(cols);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      mo?.disconnect();
+      ro?.disconnect();
+    };
   }, [box.h, box.w, measureColumns]);
 
   // Re-measure whenever content, typography variables, jumpNonce, or box dimensions change
@@ -722,16 +946,8 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
       appliedJumpNonceRef.current = jumpNonce;
       anchorBeforeResizeRef.current = null;
       if (initialSelector && jumpToSelector(initialSelector, false)) return;
-      if (initialPage === "last") {
-        followTailRef.current = true;
-        const last = Math.max(0, count - 1);
-        pageRef.current = last;
-        setPage(last);
-        updateSettledAnchor(last);
-        return;
-      }
-      const start = Math.max(0, Math.min(count - 1, initialPage));
-      followTailRef.current = start >= Math.max(0, count - 1);
+      const start = resolveInitialTargetPage(count);
+      followTailRef.current = initialPage === "last" || start >= Math.max(0, count - 1);
       pageRef.current = start;
       setPage(start);
       updateSettledAnchor(start);
@@ -741,18 +957,8 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
       appliedJumpNonceRef.current = jumpNonce;
       anchorBeforeResizeRef.current = null;
       if (initialSelector && jumpToSelector(initialSelector, true)) return;
-      if (initialPage === "last") {
-        followTailRef.current = true;
-        const last = Math.max(0, count - 1);
-        const prev = pageRef.current;
-        pageRef.current = last;
-        setPage(last);
-        updateSettledAnchor(last);
-        triggerTurnVisual(prev, last);
-        return;
-      }
-      const target = Math.max(0, Math.min(count - 1, initialPage));
-      followTailRef.current = target >= Math.max(0, count - 1);
+      const target = resolveInitialTargetPage(count);
+      followTailRef.current = initialPage === "last" || target >= Math.max(0, count - 1);
       const prev = pageRef.current;
       pageRef.current = target;
       setPage(target);
@@ -790,11 +996,14 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
     box.w,
     captureReadingAnchor,
     contentKey,
+    fallbackSelector,
     initialPage,
+    initialRatio,
     initialSelector,
     jumpNonce,
     jumpToSelector,
     measureColumns,
+    resolveInitialTargetPage,
     restoreReadingAnchor,
     sectionKey,
     streaming,
@@ -841,7 +1050,7 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
     ) {
       return true;
     }
-    return !!document.querySelector(".sheet-layer, .dialog, .panel:not(.docked)");
+    return !!document.querySelector(".sheet-layer, .dialog, .panel:not(.docked), .mode-popover");
   };
 
   // Keyboard navigation (ArrowLeft/PageUp = prev, ArrowRight/PageDown/Space = next)
@@ -1038,26 +1247,7 @@ export const Paginator = forwardRef<PaginatorHandle, PaginatorProps>(function Pa
     host.replaceChildren();
     if (activeCoverLeafPage === null || !source || box.w <= 0 || box.h <= 0) return;
 
-    const clone = source.cloneNode(true) as HTMLDivElement;
-    clone.removeAttribute("id");
-    for (const el of clone.querySelectorAll(
-      "[id],[data-node-id],[data-para-index],[role],[aria-live],[aria-label],button,input,textarea,select,a",
-    )) {
-      el.removeAttribute("id");
-      el.removeAttribute("data-node-id");
-      el.removeAttribute("data-para-index");
-      el.removeAttribute("role");
-      el.removeAttribute("aria-live");
-      el.removeAttribute("aria-label");
-      if (el instanceof HTMLElement) el.tabIndex = -1;
-    }
-    clone.style.width = `${box.w}px`;
-    clone.style.height = `${box.h}px`;
-    clone.style.columnWidth = `${box.w}px`;
-    clone.style.columnGap = `${COLUMN_GAP}px`;
-    clone.style.transition = "none";
-    clone.style.animation = "none";
-    clone.style.transform = `translate3d(${-activeCoverLeafPage * (box.w + COLUMN_GAP)}px, 0, 0)`;
+    const clone = buildCoverLeafClone(source, activeCoverLeafPage, box.w, box.h);
     host.appendChild(clone);
 
     return () => {

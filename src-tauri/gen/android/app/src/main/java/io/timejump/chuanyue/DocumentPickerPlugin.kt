@@ -17,6 +17,7 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -81,12 +82,28 @@ internal fun sanitizeExportDisplayName(raw: String?, fallback: String): String {
         trimmedRaw.split('/', '\\').any { it == "." || it == ".." }
     val source = if (looksLikePath) trimmedRaw.substringAfterLast('/').substringAfterLast('\\') else trimmedRaw
     val filtered = buildString(source.length) {
-        for (ch in source) {
-            if (Character.isISOControl(ch)) continue
+        var i = 0
+        while (i < source.length) {
+            val ch = source[i]
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 < source.length && Character.isLowSurrogate(source[i + 1])) {
+                    append(ch)
+                    append(source[i + 1])
+                    i += 2
+                    continue
+                }
+                i++
+                continue
+            }
+            if (Character.isLowSurrogate(ch) || Character.isISOControl(ch)) {
+                i++
+                continue
+            }
             when (ch) {
                 '/', '\\', ':', '*', '?', '"', '<', '>', '|' -> append('_')
                 else -> append(ch)
             }
+            i++
         }
     }.trim().trimEnd('.', ' ')
     if (filtered.isEmpty() || filtered == "." || filtered == "..") return fallback
@@ -117,6 +134,8 @@ internal fun sanitizeExportDisplayName(raw: String?, fallback: String): String {
     if (stem.length > maxChars) {
         val cut = takeSurrogateSafe(stem, maxChars)
         stem = cut.trimEnd('.', ' ').ifEmpty { fallbackStem }
+        val postCutSeg = stem.substringBefore('.').trim(' ', '.').uppercase()
+        if (postCutSeg in WINDOWS_RESERVED_STEMS) stem = "_$stem"
     }
     return "$stem$ext"
 }
@@ -223,6 +242,7 @@ class DocumentPickerPlugin(private val ownerActivity: Activity) : Plugin(ownerAc
     }
 
     private val handler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private class Pending(
         val token: Long,
         val invoke: Invoke,
@@ -366,36 +386,58 @@ class DocumentPickerPlugin(private val ownerActivity: Activity) : Plugin(ownerAc
         handler.post {
             val current = pending ?: return@post
             if (current.invoke !== invoke) return@post
+            val expectedToken = current.token
             current.callbackReceived = true
+            handler.removeCallbacks(current.timeout)
             handler.removeCallbacks(current.quarantineWatch)
             if (current.timedOut || current.gate.isResolved()) {
                 finish(current, documentPickerFailure("file_unconfirmed"))
                 return@post
             }
-            val reply = try {
-                val decoded = decodeDocumentPickerResult(result)
-                if (!current.gate.isResolved() && decoded.optString("status") == "selected") {
-                    val uri = Uri.parse(decoded.getString("uri"))
-                    if (current.grant) {
-                        val requestedFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or if (current.writable) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0
-                        val flags = (result.data?.flags ?: 0) and requestedFlags
+            val decoded = try {
+                decodeDocumentPickerResult(result)
+            } catch (_: Exception) {
+                documentPickerFailure("file_unavailable")
+            }
+            if (decoded.optString("status") != "selected") {
+                finish(current, decoded)
+                return@post
+            }
+            val uriText = decoded.optString("uri")
+            val rawFlags = result.data?.flags ?: 0
+            val isGrant = current.grant
+            val isWritable = current.writable
+            val isDirectory = current.directory
+            val resolver = ownerActivity.applicationContext.contentResolver
+            // Query SAF display name & persistable grants off the main UI thread so slow cloud providers never ANR (R43 H15).
+            ioExecutor.execute {
+                val reply = try {
+                    val uri = Uri.parse(uriText)
+                    if (isGrant) {
+                        val requestedFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or if (isWritable) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0
+                        val flags = rawFlags and requestedFlags
                         if (flags and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) throw SecurityException("read grant missing")
-                        ownerActivity.contentResolver.takePersistableUriPermission(uri, flags)
-                        val document = if (current.directory) DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri)) else uri
-                        val name = resolveDocumentDisplayName(ownerActivity.contentResolver, document)
-                            ?: if (current.directory) "资料目录" else "资料文件"
+                        resolver.takePersistableUriPermission(uri, flags)
+                        val document = if (isDirectory) DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri)) else uri
+                        val name = resolveDocumentDisplayName(resolver, document)
+                            ?: if (isDirectory) "资料目录" else "资料文件"
                         decoded.put("name", name)
-                        decoded.put("writable", current.writable && (flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0)
+                        decoded.put("writable", isWritable && (flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0)
                     } else {
-                        resolveDocumentDisplayName(ownerActivity.contentResolver, uri)?.let { name ->
+                        resolveDocumentDisplayName(resolver, uri)?.let { name ->
                             decoded.put("name", name)
                         }
                     }
+                    decoded
+                } catch (_: Exception) {
+                    documentPickerFailure("file_unavailable")
                 }
-                decoded
+                handler.post {
+                    if (pending === current && current.token == expectedToken) {
+                        finish(current, reply)
+                    }
+                }
             }
-                catch (_: Exception) { documentPickerFailure("file_unavailable") }
-            finish(current, reply)
         }
     }
 
@@ -440,5 +482,6 @@ class DocumentPickerPlugin(private val ownerActivity: Activity) : Plugin(ownerAc
     override fun onDestroy(activity: AppCompatActivity) {
         if (activity !== ownerActivity) return
         pending?.let { finish(it, documentPickerFailure("file_unconfirmed")) }
+        ioExecutor.shutdown()
     }
 }

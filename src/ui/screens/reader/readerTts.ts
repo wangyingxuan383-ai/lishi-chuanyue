@@ -21,6 +21,7 @@ export const TTS_SLEEP_OPTIONS: [TtsSleepMode, string][] = [
 
 const MISSING_TTS_MSG = "当前设备未安装系统语音朗读引擎";
 const MAX_CONSECUTIVE_EMPTY_SECTIONS = 12;
+export const TTS_MAX_CHUNK_CHARS = 1800;
 
 export interface TtsParagraphInput {
   kind: string;
@@ -30,6 +31,60 @@ export interface TtsParagraphInput {
 export function isSpeakableParagraph(p: TtsParagraphInput | undefined): boolean {
   if (!p || p.kind === "divider") return false;
   return /[\p{L}\p{N}]/u.test(p.text);
+}
+
+/**
+ * Splits >1,800-char paragraphs at sentence/clause boundaries (falling back to surrogate-safe hard chunks)
+ * so Android `TextToSpeech.getMaxSpeechInputLength()` (~4,000 chars) never truncates or skips long paragraphs (R43 G17).
+ */
+export function splitTtsParagraphChunks(rawText: string, maxChunkChars = TTS_MAX_CHUNK_CHARS): string[] {
+  const text = rawText.trim();
+  if (!text) return [];
+  const limit = Math.max(64, Math.trunc(maxChunkChars));
+  if (text.length <= limit) return [text];
+
+  const chunks: string[] = [];
+  let pos = 0;
+  const minBoundaryOffset = Math.floor(limit * 0.35);
+
+  while (pos < text.length) {
+    while (pos < text.length && /\s/.test(text[pos]!)) pos++;
+    if (pos >= text.length) break;
+    if (text.length - pos <= limit) {
+      const tail = text.slice(pos).trim();
+      if (tail && /[\p{L}\p{N}]/u.test(tail)) chunks.push(tail);
+      break;
+    }
+
+    const slice = text.slice(pos, pos + limit);
+    let cutLen = -1;
+
+    for (const m of slice.matchAll(/[。！？!?；;\n][”’」』）》)\]]*/g)) {
+      const end = m.index! + m[0].length;
+      if (end >= minBoundaryOffset) cutLen = end;
+    }
+    if (cutLen < 0) {
+      for (const m of slice.matchAll(/[，,、：:][”’」』）》)\]]*/g)) {
+        const end = m.index! + m[0].length;
+        if (end >= minBoundaryOffset) cutLen = end;
+      }
+    }
+    if (cutLen < 0) {
+      cutLen = limit;
+      const lastCode = slice.charCodeAt(cutLen - 1);
+      if (cutLen > 1 && lastCode >= 0xd800 && lastCode <= 0xdbff) {
+        cutLen -= 1;
+      }
+    }
+
+    const piece = text.slice(pos, pos + cutLen).trim();
+    if (piece && /[\p{L}\p{N}]/u.test(piece)) {
+      chunks.push(piece);
+    }
+    pos += cutLen;
+  }
+
+  return chunks.length > 0 ? chunks : [text.slice(0, limit)];
 }
 
 export function formatSleepRemaining(seconds: number | null): string {
@@ -144,6 +199,8 @@ export function useReaderTts({
 
   const seqRef = useRef(0);
   const activeUtteranceIdRef = useRef<string | null>(null);
+  const activeChunksRef = useRef<string[]>([]);
+  const activeChunkIdxRef = useRef(0);
   const webPausedUtteranceRef = useRef(false);
   const webGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sleepDeadlineRef = useRef<number | null>(null);
@@ -188,6 +245,8 @@ export function useReaderTts({
 
   const markUnavailable = useCallback(() => {
     cancelEngines();
+    activeChunksRef.current = [];
+    activeChunkIdxRef.current = 0;
     pendingSectionContinueRef.current = false;
     setStatus("unavailable");
     statusRef.current = "unavailable";
@@ -208,6 +267,8 @@ export function useReaderTts({
   const stop = useCallback(() => {
     cancelEngines();
     clearSleepTimer();
+    activeChunksRef.current = [];
+    activeChunkIdxRef.current = 0;
     pendingSectionContinueRef.current = false;
     awaitingAdvanceFromSectionRef.current = null;
     pendingJumpParaRef.current = null;
@@ -271,6 +332,7 @@ export function useReaderTts({
   );
 
   const speakAtRef = useRef<(idx: number) => void>(() => {});
+  const speakSubChunkRef = useRef<(idx: number, chunkIdx: number, focusParagraph: boolean) => void>(() => {});
 
   const handleParagraphFinished = useCallback(
     (finishedIdx: number) => {
@@ -291,8 +353,22 @@ export function useReaderTts({
     [advanceNextSectionOrStop, findSpeakable, stop],
   );
 
+  const handleChunkFinished = useCallback(
+    (idx: number, finishedChunkIdx: number) => {
+      if (statusRef.current !== "playing") return;
+      if (indexRef.current === idx && finishedChunkIdx + 1 < activeChunksRef.current.length) {
+        speakSubChunkRef.current(idx, finishedChunkIdx + 1, false);
+        return;
+      }
+      activeChunksRef.current = [];
+      activeChunkIdxRef.current = 0;
+      handleParagraphFinished(idx);
+    },
+    [handleParagraphFinished],
+  );
+
   const speakWithWeb = useCallback(
-    async (idx: number, text: string, seq: number) => {
+    async (idx: number, chunkIdx: number, text: string, seq: number) => {
       if (!hasWebSpeech()) {
         markUnavailable();
         return;
@@ -346,7 +422,7 @@ export function useReaderTts({
           webGuardTimerRef.current = null;
         }
         if (seq !== seqRef.current) return;
-        handleParagraphFinished(idx);
+        handleChunkFinished(idx, chunkIdx);
       };
       utter.onerror = (ev) => {
         startedOrEnded = true;
@@ -392,13 +468,88 @@ export function useReaderTts({
         }, 1400);
       }
     },
-    [handleParagraphFinished, markUnavailable],
+    [handleChunkFinished, markUnavailable],
   );
+
+  const speakSubChunk = useCallback(
+    (targetIdx: number, chunkIdx: number, focusParagraph: boolean) => {
+      const existingChunks =
+        chunkIdx > 0 && indexRef.current === targetIdx && activeChunksRef.current.length > chunkIdx
+          ? activeChunksRef.current
+          : splitTtsParagraphChunks(paragraphsRef.current[targetIdx]?.text ?? "");
+      if (!existingChunks.length) {
+        activeChunksRef.current = [];
+        activeChunkIdxRef.current = 0;
+        if (onSectionEndRef.current) {
+          emptySectionStreakRef.current += 1;
+          advanceNextSectionOrStop({ skipEmptySection: true });
+          return;
+        }
+        stop();
+        return;
+      }
+
+      emptySectionStreakRef.current = 0;
+      const safeChunkIdx = Math.max(0, Math.min(existingChunks.length - 1, chunkIdx));
+      activeChunksRef.current = existingChunks;
+      activeChunkIdxRef.current = safeChunkIdx;
+      const chunkText = existingChunks[safeChunkIdx]!;
+
+      const nativeTtsSpeak =
+        platform.name === "android" && typeof platform.system.ttsSpeak === "function"
+          ? platform.system.ttsSpeak.bind(platform.system)
+          : null;
+      cancelEngines({ skipNativeStop: nativeTtsSpeak !== null });
+      const seq = ++seqRef.current;
+      setStatus("playing");
+      statusRef.current = "playing";
+      setSpeakingIndex(targetIdx);
+      indexRef.current = targetIdx;
+      if (focusParagraph) {
+        onFocusRef.current?.(targetIdx);
+      }
+
+      if (nativeTtsSpeak) {
+        const utteranceId =
+          existingChunks.length > 1
+            ? `tts-${seq}-${targetIdx}-${safeChunkIdx}`
+            : `tts-${seq}-${targetIdx}`;
+        activeUtteranceIdRef.current = utteranceId;
+        void nativeTtsSpeak({ utteranceId, text: chunkText, rate: rateRef.current })
+          .then((ok) => {
+            if (seq !== seqRef.current) return;
+            if (!ok) {
+              activeUtteranceIdRef.current = null;
+              markUnavailable();
+            }
+          })
+          .catch(() => {
+            if (seq !== seqRef.current) return;
+            activeUtteranceIdRef.current = null;
+            markUnavailable();
+          });
+        return;
+      }
+
+      void speakWithWeb(targetIdx, safeChunkIdx, chunkText, seq);
+    },
+    [
+      advanceNextSectionOrStop,
+      cancelEngines,
+      markUnavailable,
+      platform.name,
+      platform.system,
+      speakWithWeb,
+      stop,
+    ],
+  );
+
+  speakSubChunkRef.current = speakSubChunk;
 
   const speakAt = useCallback(
     (rawIdx: number) => {
       const clampedStart = Math.max(0, Math.trunc(rawIdx));
-      let targetIdx = findSpeakable(clampedStart, 1);
+      const targetIdx = findSpeakable(clampedStart, 1);
       if (targetIdx === null && clampedStart > 0) {
         // If user jumped to a trailing divider paragraph, try advancing to next chapter
         // rather than yanking back to paragraph 0.
@@ -421,62 +572,11 @@ export function useReaderTts({
         stop();
         return;
       }
-      const text = paragraphsRef.current[targetIdx]?.text?.trim() ?? "";
-      if (!text) {
-        if (onSectionEndRef.current) {
-          emptySectionStreakRef.current += 1;
-          advanceNextSectionOrStop({ skipEmptySection: true });
-          return;
-        }
-        stop();
-        return;
-      }
-
-      emptySectionStreakRef.current = 0;
-
-      const nativeTtsSpeak =
-        platform.name === "android" && typeof platform.system.ttsSpeak === "function"
-          ? platform.system.ttsSpeak.bind(platform.system)
-          : null;
-      cancelEngines({ skipNativeStop: nativeTtsSpeak !== null });
-      const seq = ++seqRef.current;
-      setStatus("playing");
-      statusRef.current = "playing";
-      setSpeakingIndex(targetIdx);
-      indexRef.current = targetIdx;
-      onFocusRef.current?.(targetIdx);
-
-      if (nativeTtsSpeak) {
-        const utteranceId = `tts-${seq}-${targetIdx}`;
-        activeUtteranceIdRef.current = utteranceId;
-        void nativeTtsSpeak({ utteranceId, text, rate: rateRef.current })
-          .then((ok) => {
-            if (seq !== seqRef.current) return;
-            if (!ok) {
-              activeUtteranceIdRef.current = null;
-              markUnavailable();
-            }
-          })
-          .catch(() => {
-            if (seq !== seqRef.current) return;
-            activeUtteranceIdRef.current = null;
-            markUnavailable();
-          });
-        return;
-      }
-
-      void speakWithWeb(targetIdx, text, seq);
+      activeChunksRef.current = [];
+      activeChunkIdxRef.current = 0;
+      speakSubChunk(targetIdx, 0, true);
     },
-    [
-      advanceNextSectionOrStop,
-      cancelEngines,
-      findSpeakable,
-      markUnavailable,
-      platform.name,
-      platform.system,
-      speakWithWeb,
-      stop,
-    ],
+    [advanceNextSectionOrStop, findSpeakable, speakSubChunk, stop],
   );
 
   speakAtRef.current = speakAt;
@@ -494,7 +594,7 @@ export function useReaderTts({
       activeUtteranceIdRef.current = null;
       const curIdx = indexRef.current ?? 0;
       if (detail.state === "done") {
-        handleParagraphFinished(curIdx);
+        handleChunkFinished(curIdx, activeChunkIdxRef.current);
       } else if (detail.state === "interrupted" || detail.state === "stopped") {
         if (statusRef.current === "playing") {
           pendingSectionContinueRef.current = false;
@@ -502,9 +602,11 @@ export function useReaderTts({
           setStatus("paused");
         }
       } else {
-        const text = paragraphsRef.current[curIdx]?.text?.trim() ?? "";
+        const chunkIdx = activeChunkIdxRef.current;
+        const text =
+          activeChunksRef.current[chunkIdx] ?? paragraphsRef.current[curIdx]?.text?.trim() ?? "";
         if (text && hasWebSpeech()) {
-          void speakWithWeb(curIdx, text, seqRef.current);
+          void speakWithWeb(curIdx, chunkIdx, text, seqRef.current);
         } else {
           markUnavailable();
         }
@@ -512,7 +614,7 @@ export function useReaderTts({
     };
     window.addEventListener("lishi:tts-event", onNativeTts);
     return () => window.removeEventListener("lishi:tts-event", onNativeTts);
-  }, [handleParagraphFinished, markUnavailable, speakWithWeb]);
+  }, [handleChunkFinished, markUnavailable, speakWithWeb]);
 
   // Unified section-transition & external-jump effect so simultaneous `(sectionIndex, jumpTarget)`
   // updates in a single React commit never overwrite `jumpTarget.paragraphIndex` back to `0`.
@@ -552,6 +654,8 @@ export function useReaderTts({
         }
       } else if (statusRef.current === "paused") {
         cancelEngines();
+        activeChunksRef.current = [];
+        activeChunkIdxRef.current = 0;
         if (pendingJumpParaRef.current?.sectionIndex === sectionIndex) {
           pendingJumpParaRef.current = null;
         }
@@ -573,6 +677,8 @@ export function useReaderTts({
         }
       } else if (statusRef.current === "paused") {
         cancelEngines();
+        activeChunksRef.current = [];
+        activeChunkIdxRef.current = 0;
         pendingJumpParaRef.current = null;
         setSpeakingIndex(targetPara);
         indexRef.current = targetPara;
@@ -699,8 +805,13 @@ export function useReaderTts({
       }
     }
     webPausedUtteranceRef.current = false;
-    speakAt(indexRef.current ?? 0);
-  }, [platform.name, play, speakAt]);
+    const curIdx = indexRef.current ?? 0;
+    if (activeChunksRef.current.length > 1 && activeChunkIdxRef.current > 0) {
+      speakSubChunk(curIdx, activeChunkIdxRef.current, false);
+      return;
+    }
+    speakAt(curIdx);
+  }, [platform.name, play, speakAt, speakSubChunk]);
 
   const toggle = useCallback(
     (fromIndex?: number) => {
@@ -736,7 +847,12 @@ export function useReaderTts({
       setRateState(next);
       rateRef.current = next;
       if (statusRef.current === "playing") {
-        speakAt(indexRef.current ?? 0);
+        const curIdx = indexRef.current ?? 0;
+        if (activeChunksRef.current.length > 1 && activeChunkIdxRef.current > 0) {
+          speakSubChunk(curIdx, activeChunkIdxRef.current, false);
+        } else {
+          speakAt(curIdx);
+        }
       } else if (statusRef.current === "paused" && hasWebSpeech()) {
         // Cancel & unpause web utterance so resume re-speaks cleanly with the new rate
         webPausedUtteranceRef.current = false;
@@ -747,7 +863,7 @@ export function useReaderTts({
         }
       }
     },
-    [speakAt],
+    [speakAt, speakSubChunk],
   );
 
   const setSleepMode = useCallback((mode: TtsSleepMode) => {

@@ -8,10 +8,11 @@ import { DEPTH_LABEL } from "../../engine/depth";
 import { DepthCards } from "./play/DepthSheet";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { deleteProfile, listProfiles, saveProfile, type Profile } from "../../engine/llm/providers";
+import { autoContextTokensForWindow, effectiveContextTokens, estimatedRecentTurnsForBudget, modelWindowTokensOf } from "../../engine/contextBudget";
 import type { Intensity, Perspective } from "../../engine/types";
 import { FORTUNE_MODES, FORTUNE_MODE_NOTE } from "../../engine/fortune";
 import type { BackupInfo, BackupInventory, Row } from "../../platform";
-import { FONT_FAMILIES, PAGE_TURN_ANIMS, PAPER_TONES, useApp, useBack, type Reading } from "../app/context";
+import { DEFAULT_READING, FONT_FAMILIES, PAGE_TURN_ANIMS, PAPER_TONES, useApp, useBack, type Reading } from "../app/context";
 import { BUILTIN_DEFAULTS, loadPlayDefaults, savePlayDefaults, type PlayDefaults } from "../app/playDefaults";
 import { REPO_URL, openLink, newer, plainNotes } from "../app/update";
 import { useUpdateNotice } from "../app/updateStore";
@@ -44,9 +45,9 @@ export const SIZES: [number, string][] = [[16, "小"], [18, "中"], [20, "大"],
 const FIND_WORDS: Record<string, string> = {
   services: "连接 模型 服务 Key 密钥 主模型 辅助模型 备用服务 自动接替",
   writing: "文风 篇幅 每段长短 叙述视角 第一人称 第二人称 第三人称 建议选项 写作",
-  memory: "上下文 输入预算 前文 章节摘要 设定集 自动整理 记忆 主线梗概 札记",
-  play: "难度 运势 运气 用词提醒 内容尺度 战斗 感情 死亡",
-  reading: "主题 字号 字体 宋体 黑体 行距 段距 段首空两格 自动滚动 动画 触感 振动 阅读不锁屏 亮屏 翻页 音量键 单手 护眼 青竹 羊皮纸 纯黑 减光 楷体 圆体 页边距 字距 免打扰 画卷 书阁 首页样式",
+  memory: "上下文 输入预算 前文 章节摘要 设定集 自动整理 记忆 主线梗概 札记 自动 前缀缓存 原文",
+  play: "难度 运势 运气 用词提醒 内容尺度 战斗 感情 死亡 选项 点建议选项 直接发送 输入框",
+  reading: "主题 字号 字体 宋体 黑体 行距 段距 段首空两格 自动滚动 动画 触感 振动 阅读不锁屏 亮屏 翻页 音量键 单手 护眼 青竹 羊皮纸 纯黑 减光 楷体 圆体 页边距 字距 免打扰 画卷 书阁 首页样式 回末小结 章末 名词 点查 虚线",
   sources: "原著 同人 书库 参考资料 TXT EPUB PDF DOCX 导入 通读",
   guide: "帮助 操作说明 怎么玩 常见问题",
   notify: "通知 提醒 后台 声音 提示音 振动 静音 悬浮 横幅 自启动 省电 小米 澎湃 vivo OPPO 荣耀 华为 鸿蒙 三星",
@@ -69,11 +70,11 @@ export default function Settings() {
   const [sources, setSources] = useState(false);
   const [query, setQuery] = useState("");
   useEffect(() => {
-    void loadPlayDefaults(game.repo).then(setDefaults);
+    void loadPlayDefaults(game.repo).then(setDefaults).catch(() => {});
     void budgetState(game).then(setSpend).catch(() => setSpend("预算与单价"));
-    void listProfiles(game.repo).then(setProfiles);
+    void listProfiles(game.repo).then(setProfiles).catch(() => {});
     void game.platform.system.notificationStatus().then(setNotify).catch(() => setNotify(null));
-    void game.repo.getSetting("network", { proxy: "none" as const }).then(setNetwork);
+    void game.repo.getSetting("network", { proxy: "none" as const }).then(setNetwork).catch(() => {});
   }, [page]);
   // Back from a page goes to the settings home, not out of settings.
   useBack(() => { if (page === "home") return false; setPage("home"); return true; }, page !== "home");
@@ -82,11 +83,15 @@ export default function Settings() {
   const android = game.platform.name === "android";
   const windows = game.platform.name === "windows";
   const supportsNotify = android || windows;
+  const memoryStateLabel = !profile?.contextTokens || profile.contextTokens <= 0
+    ? "自动（随模型）"
+    : ({ 8000: "省一些", 12000: "标准", 16000: "记得更多", 24000: "记得更多" } as Record<number, string>)[profile.contextTokens]
+      ?? `${profile.contextTokens.toLocaleString()} tokens`;
   const entries: { group: string; items: { page: Page; label: string; state: string; icon: IconName; hidden?: boolean }[] }[] = [
     { group: "AI", items: [
       { page: "services", label: "AI 服务", icon: "chat", state: profile ? `${profile.name} · ${profile.mainModel}` : "还没有连接" },
       { page: "writing", label: "写作与叙事", icon: "feather", state: `${defaults.style} · ${defaults.length}篇幅 · 第${defaults.perspective === "你" ? "二" : defaults.perspective === "我" ? "一" : "三"}人称` },
-      { page: "memory", label: "记忆与整理", icon: "memo", state: `${({ 8000: "省一些", 12000: "标准", 16000: "记得更多" } as Record<number, string>)[profile?.contextTokens ?? 12000] ?? `${profile?.contextTokens?.toLocaleString()} tokens`} · ${defaults.chapterEvery ? `每 ${defaults.chapterEvery} 回合一章` : "不写章节"}` },
+      { page: "memory", label: "记忆与整理", icon: "memo", state: `${memoryStateLabel} · ${defaults.chapterEvery ? `每 ${defaults.chapterEvery} 回合一章` : "不写章节"}` },
     ] },
     { group: "游戏", items: [
       { page: "play", label: "游玩默认", icon: "dice", state: `${DEPTH_LABEL[defaults.depth]}档 · 难度${defaults.difficulty} · 建议选项 ${defaults.choiceCount || "不要"}` },
@@ -282,6 +287,20 @@ function MemoryPage({ defaults, onChange }: { defaults: PlayDefaults; onChange: 
   const { game, profile, setProfile, toast } = useApp();
   const [custom, setCustom] = useState("");
   const [saving, setSaving] = useState(false);
+  const [reportedWindow, setReportedWindow] = useState<number | null>(null);
+  useEffect(() => {
+    let alive = true;
+    if (!profile) { setReportedWindow(null); return; }
+    void game.repo.getSetting<Record<string, unknown> | null>("agent:preferences", null).then((prefs) => {
+      if (!alive) return;
+      if (prefs && prefs.profileId === profile.id && typeof prefs.contextWindowTokens === "number") {
+        setReportedWindow(prefs.contextWindowTokens);
+      } else {
+        setReportedWindow(null);
+      }
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [game.repo, profile?.id]);
   const tokens = Number(custom);
   const customValid = /^\d+$/.test(custom) && Number.isSafeInteger(tokens) && tokens > 0;
   const setTarget = async (value: number) => {
@@ -296,13 +315,21 @@ function MemoryPage({ defaults, onChange }: { defaults: PlayDefaults; onChange: 
       setSaving(false);
     }
   };
+  const windowSource = profile ? (reportedWindow ? { ...profile, contextWindowTokens: modelWindowTokensOf(profile) ?? reportedWindow } : profile) : null;
+  const autoTokens = autoContextTokensForWindow(modelWindowTokensOf(windowSource));
+  const selectedBudget = profile?.contextTokens && profile.contextTokens > 0 ? profile.contextTokens : 0;
+  const activeTokens = selectedBudget > 0 ? effectiveContextTokens(windowSource) : autoTokens;
+  const turnsPlain = estimatedRecentTurnsForBudget(activeTokens, false);
+  const turnsWithBook = estimatedRecentTurnsForBudget(activeTokens, true);
   return (
     <>
-      {profile && <><Choice label="每回合给 AI 看多少前文" note={`随 AI 服务“${profile.name}”保存。输入目标越高，可选前文越多，费用也可能增加。本次行动、所选改稿和玩家用法会完整保留。`}
-        value={profile.contextTokens ?? 12000} options={[[8000, "省一些"], [12000, "标准"], [16000, "记得更多"]]}
+      {profile && <><Choice label="每回合给 AI 看多少前文"
+        note={`随 AI 服务“${profile.name}”保存。当前档位大约能记住最近 ${turnsPlain} 段完整原文（绑有参考书时约 ${turnsWithBook} 段）；服务支持前缀缓存时，加大记忆的实际花费远低于字面比例。`}
+        value={selectedBudget}
+        options={[[0, "自动（随模型）"], [8000, "省一些"], [12000, "标准"], [24000, "记得更多"]]}
         onChange={setTarget} />
         <details><summary>自定义输入目标</summary><div className="stack">
-          <label>目标 tokens<input inputMode="numeric" value={custom} onChange={event => setCustom(event.target.value)} placeholder={String(profile.contextTokens ?? 12000)} /></label>
+          <label>目标 tokens<input inputMode="numeric" value={custom} onChange={event => setCustom(event.target.value)} placeholder={String(activeTokens)} /></label>
           <small className="muted">此目标用于挑选前文和参考资料。可接收的总量由当前 AI 服务和模型决定。</small>
           <button disabled={!customValid || saving} onClick={() => void setTarget(tokens)}>保存输入目标</button>
         </div></details></>}
@@ -326,6 +353,7 @@ function AutoPlotChoice() {
 }
 
 function PlayPage({ defaults, onChange }: { defaults: PlayDefaults; onChange: (d: PlayDefaults) => void }) {
+  const { reading, setReading } = useApp();
   const levels: [Intensity, string][] = [["含蓄", "含蓄"], ["写实", "写实"], ["浓烈", "浓烈"]];
   const intensity = (key: keyof PlayDefaults["intensity"], label: string) => (
     <Choice label={label} value={defaults.intensity[key]} options={levels} onChange={(v) => onChange({ ...defaults, intensity: { ...defaults.intensity, [key]: v } })} />
@@ -340,6 +368,7 @@ function PlayPage({ defaults, onChange }: { defaults: PlayDefaults; onChange: (d
         note={defaults.difficulty === "宽松" ? "运气偏好；受了重伤也只是昏过去，不会死。" : defaults.difficulty === "残酷" ? "运气偏差；重伤可能直接丧命。" : "运气平常；伤重时先“垂危”，剧情真写到才会死。"}
         options={[["宽松", "宽松"], ["标准", "标准"], ["残酷", "残酷"]]} onChange={(v) => onChange({ ...defaults, difficulty: v })} />
       <h3 className="settings-sub">玩法</h3>
+      <Choice label="点建议选项时" note="“先放进输入框”适合经常想改几个字再发、避免误触直接扣费" value={reading.choiceTap} options={[["send", "直接发送"], ["fill", "先放进输入框"]]} onChange={(choiceTap) => setReading({ ...reading, choiceTap })} />
       <Choice label="运势" note={FORTUNE_MODE_NOTE[defaults.fortune]} value={defaults.fortune} options={FORTUNE_MODES} onChange={(v) => onChange({ ...defaults, fortune: v })} />
       <Choice label="用词提醒" note={defaults.tabooHints ? "AI 用了这个朝代不该有的说法，下一段提醒它改。" : "不提醒，AI 偶尔会用到后世的说法。"} value={defaults.tabooHints}
         options={[[true, "开"], [false, "关"]]} onChange={(v) => onChange({ ...defaults, tabooHints: v })} />
@@ -349,7 +378,10 @@ function PlayPage({ defaults, onChange }: { defaults: PlayDefaults; onChange: (d
       {intensity("romance", "感情与亲密")}
       {intensity("darkness", "黑暗与压抑")}
       <Note>“浓烈”仍受所用 AI 服务自己的规则限制。这些是新开一局的默认，已经开始的故事在“本局设置”里改。</Note>
-      <button className="ghost reset" onClick={() => onChange({ ...defaults, depth: BUILTIN_DEFAULTS.depth, difficulty: BUILTIN_DEFAULTS.difficulty, fortune: BUILTIN_DEFAULTS.fortune, tabooHints: BUILTIN_DEFAULTS.tabooHints, intensity: BUILTIN_DEFAULTS.intensity })}>恢复默认</button>
+      <button className="ghost reset" onClick={() => {
+        setReading({ ...reading, choiceTap: DEFAULT_READING.choiceTap });
+        onChange({ ...defaults, depth: BUILTIN_DEFAULTS.depth, difficulty: BUILTIN_DEFAULTS.difficulty, fortune: BUILTIN_DEFAULTS.fortune, tabooHints: BUILTIN_DEFAULTS.tabooHints, intensity: BUILTIN_DEFAULTS.intensity });
+      }}>恢复默认</button>
     </>
   );
 }
@@ -596,6 +628,18 @@ function ReadingPage() {
 
       <h3 className="settings-sub">沉浸与更多</h3>
       <Switch
+        label="章末显示回末小结"
+        note="每整理完一章，在正文章末附一张本回要事与得失小卡"
+        checked={reading.chapterEndCard}
+        onChange={(chapterEndCard) => set({ chapterEndCard })}
+      />
+      <Switch
+        label="正文名词点一下查"
+        note="在写完的段落里给人物名和设定词加淡虚线，点一下就能看身份与备注"
+        checked={reading.inlineLookup}
+        onChange={(inlineLookup) => set({ inlineLookup })}
+      />
+      <Switch
         label="常驻页脚状态栏"
         note="左右翻页时在底部显示章节、全书进度、时间与电量"
         checked={reading.readerFooter}
@@ -610,7 +654,7 @@ function ReadingPage() {
       <Choice label="生成时自动滚动" note="打开后，跟着新写出的内容往下读" value={reading.autoScroll} options={[[true, "开"], [false, "关"]]} onChange={(v) => set({ autoScroll: v })} />
       <Choice label="显示每段用量" note="最新一段下面一行小字：请求几次、多少 tokens、大约多少钱、多少秒" value={reading.usageLine} options={[[true, "开"], [false, "关"]]} onChange={(v) => set({ usageLine: v })} />
       <Choice label="动画" note="华丽：页面、回合和印章都有动效；简洁：只留轻微的淡入淡出。系统设置了减少动态效果时一律关闭" value={reading.motion} options={[["rich", "华丽"], ["simple", "简洁"], ["off", "关"]]} onChange={(v) => set({ motion: v })} />
-      <Choice label="触感" note="长按、发送和写完一段时轻轻振一下" value={reading.haptics} options={[[true, "开"], [false, "关"]]} onChange={(v) => set({ haptics: v })} />
+      <Choice label="触感" note="点选项、发送、盖印和翻页到头时轻轻振一下（仅手机端生效）" value={reading.haptics} options={[[true, "开"], [false, "关"]]} onChange={(v) => set({ haptics: v })} />
       <Choice label="阅读时不锁屏" note="只在读故事时生效" value={reading.keepAwake} options={[[true, "开"], [false, "关"]]} onChange={(v) => set({ keepAwake: v })} />
     </>
   );
@@ -921,9 +965,11 @@ function AboutPage() {
   const [autoCheck, setAutoCheck] = useState(true);
   const [autoUpdate, setAutoUpdate] = useState(false);
   const [whatsNew, setWhatsNew] = useState(false);
+  const autoCheckReq = useRef(0);
+  const autoUpdateReq = useRef(0);
   useEffect(() => {
-    void game.repo.getSetting("autoUpdateCheck", true).then(setAutoCheck);
-    void game.repo.getSetting<boolean>("autoUpdate", false).then((v) => setAutoUpdate(v === true));
+    void game.repo.getSetting("autoUpdateCheck", true).then(setAutoCheck).catch(() => {});
+    void game.repo.getSetting<boolean>("autoUpdate", false).then((v) => setAutoUpdate(v === true)).catch(() => {});
   }, []);
   const check = () => updates.check(true);
   const canInAppUpdate = game.platform.name === "android" && !!game.platform.update;
@@ -967,10 +1013,31 @@ function AboutPage() {
         <small>更新时下载新的安装包直接覆盖安装，不要先卸载（卸载会删掉所有世界）。</small>
       </div>
       <Choice label="打开时自动检查更新" note="每天最多查一次，离线失败不会计入冷却时间" value={autoCheck} options={[[true, "开"], [false, "关"]]}
-        onChange={(v) => { setAutoCheck(v); void game.repo.setSetting("autoUpdateCheck", v); }} />
+        onChange={(v) => {
+          const prev = autoCheck;
+          const seq = ++autoCheckReq.current;
+          setAutoCheck(v);
+          void game.repo.setSetting("autoUpdateCheck", v).catch(() => {
+            if (seq === autoCheckReq.current) setAutoCheck(prev);
+            toast("没能保存自动检查更新设置，请稍后再试");
+          });
+        }} />
       {canInAppUpdate && (
         <Choice label="Wi-Fi 下自动准备更新" note="默认关闭。打开后，连上不计流量的 Wi-Fi 且空间充足时，会在后台静默下载并校验新版安装包，准备好后提醒你手动安装" value={autoUpdate} options={[[false, "关"], [true, "开"]]}
-          onChange={(v) => { setAutoUpdate(v); void game.repo.setSetting("autoUpdate", v).then(() => { if (v) void updates.autoPrepare(); }); }} />
+          onChange={(v) => {
+            const prev = autoUpdate;
+            const seq = ++autoUpdateReq.current;
+            setAutoUpdate(v);
+            void game.repo.setSetting("autoUpdate", v).then(
+              () => {
+                if (seq === autoUpdateReq.current && v) void updates.autoPrepare().catch(() => {});
+              },
+              () => {
+                if (seq === autoUpdateReq.current) setAutoUpdate(prev);
+                toast("没能保存自动更新设置，请稍后再试");
+              },
+            );
+          }} />
       )}
       <button onClick={() => setWhatsNew(true)}>这一版新增</button>
       {whatsNew && <WhatsNewSheet onClose={() => setWhatsNew(false)} />}

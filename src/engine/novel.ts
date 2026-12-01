@@ -11,7 +11,7 @@ import { eraContext, worldClock } from "./era";
 import { dateText, lifeSeal, lifeSummary, type LifeSeal } from "./life";
 import type { TurnRecord } from "./state/apply";
 import { parseNovelProseBlocks } from "./text/proseClean";
-import type { Chapter, Person, StoryNode, World, WorldState } from "./types";
+import type { Chapter, Line, Person, StoryNode, World, WorldEpilogue, WorldState } from "./types";
 
 export interface NovelOptions {
   /** Include player `do` / `say` / `skip` prompts as `kind: "action"` blocks. Default: `false`. */
@@ -34,7 +34,7 @@ export interface NovelParagraph {
   nodeId?: string | null;
 }
 
-export type NovelSectionKind = "preface" | "prologue" | "chapter" | "appendix";
+export type NovelSectionKind = "preface" | "prologue" | "chapter" | "epilogue" | "appendix";
 
 export interface NovelSection {
   index: number;
@@ -79,8 +79,8 @@ const ensureSentence = (text: string) => {
   return /[。！？…」』”]$/.test(t) ? t : `${t}。`;
 };
 
-function firstSentence(text: string, max = 96): string {
-  const clean = text.replace(/\s+/g, " ").trim();
+function firstSentence(text: string | null | undefined, max = 96): string {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
   if (!clean) return "";
   if (clean.length <= max) return ensureSentence(clean);
   const head = clean.slice(0, max);
@@ -385,7 +385,7 @@ function buildPrefaceSection(
     const cast = ranked.slice(0, 8);
     paragraphs.push({ kind: "divider", text: "登场人物", nodeId: null });
     for (const p of cast) {
-      const detailParts = [p.role.trim(), p.origin?.trim(), firstSentence(p.notes, 48).replace(/。$/, "")].filter(Boolean);
+      const detailParts = [(p.role ?? "").trim(), p.origin?.trim(), firstSentence(p.notes, 48).replace(/。$/, "")].filter(Boolean);
       const desc = detailParts.length ? detailParts.join("，") : "本局结识人物";
       const statusSuffix = `（与主角${p.attitude}${p.alive === false ? "，已故" : ""}）`;
       paragraphs.push({
@@ -413,7 +413,7 @@ function buildAppendixSection(
   state: WorldState,
   eraTitle: string,
   headClock: GameClock,
-  savedChapters: Chapter[],
+  savedChapterBySectionIndex: ReadonlyMap<number, Chapter>,
   chapterSections: NovelSection[],
   metaByNode: Map<string, NodeTimelineMeta>,
   statusLine: NovelStatusLine,
@@ -429,19 +429,18 @@ function buildAppendixSection(
     nodeId: null,
   });
 
-  if (savedChapters.length > 0) {
-    for (let i = 0; i < savedChapters.length; i++) {
-      const c = savedChapters[i];
-      const when = metaByNode.get(c.firstNodeId)?.dateLabel;
-      const gist = firstSentence(c.gist || c.summary, 88);
-      const heading = formatChapterHeading(i + 1, c.title);
+  for (const sec of chapterSections) {
+    const savedChap = savedChapterBySectionIndex.get(sec.index);
+    if (savedChap) {
+      const when =
+        (sec.firstNodeId ? metaByNode.get(sec.firstNodeId)?.dateLabel : undefined) ??
+        metaByNode.get(savedChap.firstNodeId)?.dateLabel;
+      const gist = firstSentence(savedChap.gist || savedChap.summary, 88);
       const text = gist
-        ? `${heading}${when ? `（${when}）` : ""}：${gist}`
-        : `${heading}${when ? `（${when}）` : ""}。`;
+        ? `${sec.title}${when ? `（${when}）` : ""}：${gist}`
+        : `${sec.title}${when ? `（${when}）` : ""}。`;
       paragraphs.push({ kind: "prose", text: ensureSentence(text), nodeId: null });
-    }
-  } else if (chapterSections.length > 0) {
-    for (const sec of chapterSections) {
+    } else {
       const when = sec.firstNodeId ? metaByNode.get(sec.firstNodeId)?.dateLabel : undefined;
       const where = sec.firstNodeId ? metaByNode.get(sec.firstNodeId)?.place : undefined;
       const detail = [when, where].filter(Boolean).join(" · ");
@@ -527,13 +526,50 @@ function buildAppendixSection(
   };
 }
 
-export function determineNovelStatusLine(world: Pick<World, "settings">, state: WorldState): {
+export function epilogueMatchesPath(
+  epilogue: WorldEpilogue | null | undefined,
+  line: Pick<Line, "id">,
+  path: Pick<StoryNode, "id" | "kind" | "meta">[],
+): boolean {
+  if (!epilogue || !epilogue.text?.trim()) return false;
+  if (epilogue.lineId && epilogue.lineId !== line.id) return false;
+  if (epilogue.headId) {
+    const idx = path.findIndex((n) => n.id === epilogue.headId);
+    if (idx < 0) return false;
+    for (const n of path.slice(idx + 1)) {
+      if (n.kind !== "edit" || !Boolean((n.meta as Record<string, unknown> | null)?.upkeep)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function determineNovelStatusLine(
+  world: Pick<World, "settings">,
+  state: WorldState,
+  lineId?: string,
+  path?: Pick<StoryNode, "id" | "kind" | "meta">[],
+): {
   dead: boolean;
   statusLine: NovelStatusLine;
 } {
   const dead = state.protagonist.stats.health <= 0 && world.settings.difficulty !== "宽松";
   if (dead) {
     return { dead: true, statusLine: "—— 全书完 · 这一世终 ——" };
+  }
+  const epilogue = world.settings.epilogue;
+  const hasMatchingEpilogue = path
+    ? epilogueMatchesPath(
+        epilogue,
+        { id: lineId ?? epilogue?.lineId ?? "" },
+        path,
+      )
+    : Boolean(
+        epilogue?.text?.trim() && (!epilogue.lineId || !lineId || epilogue.lineId === lineId),
+      );
+  if (hasMatchingEpilogue) {
+    return { dead: false, statusLine: "—— 本卷完 ——" };
   }
   const scriptCompleted = Boolean(
     state.script &&
@@ -582,7 +618,8 @@ export async function buildNovelBook(
   const chapterEvery = Math.max(6, Math.floor(opts.chapterEvery ?? 10));
 
   const era = eraContext(world.eraId, state);
-  const { dead, statusLine } = determineNovelStatusLine(world, state);
+  const hasMatchingEpilogue = epilogueMatchesPath(world.settings.epilogue, line, path);
+  const { dead, statusLine } = determineNovelStatusLine(world, state, line.id, path);
   const seal = lifeSeal(state, dead);
   const metaByNode = computeNodeMeta(world, path, state, openingState, clocks);
 
@@ -686,6 +723,8 @@ export async function buildNovelBook(
     }
   };
 
+  const savedChapterBySectionIndex = new Map<number, Chapter>();
+
   for (const span of resolvedSpans) {
     if (cursor < span.startIdx) {
       pushAutoChapters(cursor, span.startIdx);
@@ -696,8 +735,10 @@ export async function buildNovelBook(
       chapterCounter++;
       const m = metaByNode.get(slice[0].id);
       const subtitle = [m?.dateLabel, m?.place].filter(Boolean).join(" · ") || undefined;
+      const secIndex = sections.length;
+      savedChapterBySectionIndex.set(secIndex, span.chapter);
       sections.push({
-        index: sections.length,
+        index: secIndex,
         kind: "chapter",
         title: formatChapterHeading(chapterCounter, span.chapter.title),
         ...(subtitle ? { subtitle } : {}),
@@ -717,7 +758,28 @@ export async function buildNovelBook(
   }
 
   const chapterSections = sections.filter((s) => s.kind === "chapter");
-  const validSavedChapters = resolvedSpans.map((s) => s.chapter);
+
+  const epilogue = world.settings.epilogue;
+  if (hasMatchingEpilogue && epilogue) {
+    const epilogueParas = splitProseLines(epilogue.text, null);
+    if (epilogueParas.length > 0) {
+      const endLabel = dateText(era.clock, state.time.elapsedMinutes);
+      const sealLabel = epilogue.seal?.trim() ? `完结印：${epilogue.seal.trim()}` : undefined;
+      const subtitle = [endLabel, sealLabel].filter(Boolean).join(" · ") || undefined;
+      sections.push({
+        index: sections.length,
+        kind: "epilogue",
+        title: "终章 · 结语",
+        ...(subtitle ? { subtitle } : {}),
+        chapterNumber: null,
+        autoGenerated: false,
+        firstNodeId: null,
+        lastNodeId: null,
+        paragraphs: epilogueParas,
+        chars: epilogueParas.reduce((sum, p) => sum + p.text.length, 0),
+      });
+    }
+  }
 
   if (includeChronicle) {
     sections.push(
@@ -726,7 +788,7 @@ export async function buildNovelBook(
         state,
         era.title,
         era.clock,
-        validSavedChapters,
+        savedChapterBySectionIndex,
         chapterSections,
         metaByNode,
         statusLine,
@@ -810,12 +872,27 @@ export function formatNovelMarkdown(book: NovelBook): string {
   return out.join("\n");
 }
 
-/** Produces a filesystem-safe download filename for a novel export. */
+const NOVEL_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])$/i;
+
+/** Produces a filesystem-safe download filename for a novel export (Windows reserved stems & surrogate-safe, R43 C14). */
 export function novelFileName(title: string, ext: "epub" | "txt" | "md"): string {
-  const safe = title
-    .replace(/[\\/:*?"<>|\x00-\x1f]/g, "")
+  const cleaned = String(title ?? "")
+    .replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, "")
     .replace(/\s+/g, " ")
-    .replace(/[. ]+$/g, "")
-    .trim() || "故事";
+    .replace(/^[.\s]+|[.\s]+$/g, "");
+  let safe = "";
+  let count = 0;
+  for (const ch of cleaned) {
+    const cp = ch.codePointAt(0)!;
+    if (cp >= 0xd800 && cp <= 0xdfff) continue;
+    if (count >= 120) break;
+    safe += ch;
+    count++;
+  }
+  safe = safe.replace(/^[.\s]+|[.\s]+$/g, "") || "故事";
+  const firstStem = safe.split(".")[0]?.trim() ?? "";
+  if (NOVEL_RESERVED_DEVICE_RE.test(firstStem)) {
+    safe = `_${safe}`;
+  }
   return `${safe}.${ext}`;
 }

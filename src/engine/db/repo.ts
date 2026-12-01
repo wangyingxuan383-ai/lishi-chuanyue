@@ -162,13 +162,17 @@ export class Repo {
     era: WorldState["era"];
     turns: number;
     last: string;
+    epilogueActive: boolean;
   }[]> {
     const rows = await this.q(
       `WITH heads AS (
          SELECT w.*, l.node_id AS head_node_id,
                 json_extract(s.state_json, '$.protagonist.name') AS protagonist_name,
                 json_extract(s.state_json, '$.time') AS time_json,
-                json_extract(s.state_json, '$.era') AS era_json
+                json_extract(s.state_json, '$.era') AS era_json,
+                TRIM(COALESCE(json_extract(w.settings_json, '$.epilogue.text'), '')) AS ep_text,
+                COALESCE(json_extract(w.settings_json, '$.epilogue.lineId'), '') AS ep_line_id,
+                COALESCE(json_extract(w.settings_json, '$.epilogue.headId'), '') AS ep_head_id
          FROM worlds w
          JOIN lines l ON l.id = w.current_line_id AND l.world_id = w.id
          JOIN states s ON s.node_id = l.node_id
@@ -180,6 +184,12 @@ export class Repo {
          SELECT up.world_id, n.parent_id, up.depth + 1
          FROM nodes n JOIN up ON n.id = up.id
          WHERE n.parent_id IS NOT NULL
+       ),
+       ep_anchor AS (
+         SELECT up.world_id, MIN(up.depth) AS ep_depth
+         FROM up JOIN heads h ON h.id = up.world_id
+         WHERE h.ep_head_id <> '' AND up.id = h.ep_head_id
+         GROUP BY up.world_id
        ),
        stats AS (
          SELECT up.world_id,
@@ -195,10 +205,23 @@ export class Repo {
            WHERE n.kind <> 'edit'
          ) WHERE rn = 1
        )
-       SELECT h.*, COALESCE(st.turns, 0) AS turns, COALESCE(lp.narrative, '') AS last_narrative
+       SELECT h.*, COALESCE(st.turns, 0) AS turns, COALESCE(lp.narrative, '') AS last_narrative,
+              CASE
+                WHEN h.ep_text = '' THEN 0
+                WHEN h.ep_line_id <> '' AND h.ep_line_id <> h.current_line_id THEN 0
+                WHEN h.ep_head_id = '' THEN 1
+                WHEN ea.ep_depth IS NULL THEN 0
+                WHEN EXISTS (
+                  SELECT 1 FROM up u JOIN nodes n ON n.id = u.id
+                  WHERE u.world_id = h.id AND u.depth < ea.ep_depth
+                    AND NOT (n.kind = 'edit' AND COALESCE(json_extract(n.meta_json, '$.upkeep'), 0) = 1)
+                ) THEN 0
+                ELSE 1
+              END AS epilogue_active
        FROM heads h
        LEFT JOIN stats st ON st.world_id = h.id
        LEFT JOIN latest_prose lp ON lp.world_id = h.id
+       LEFT JOIN ep_anchor ea ON ea.world_id = h.id
        ORDER BY h.played_at DESC`,
     );
     return rows.map((r) => ({
@@ -208,6 +231,7 @@ export class Repo {
       era: parse<WorldState["era"]>(r.era_json ?? null, { packId: null }),
       turns: Number(r.turns ?? 0),
       last: typeof r.last_narrative === "string" ? r.last_narrative : "",
+      epilogueActive: Number(r.epilogue_active ?? 0) === 1,
     }));
   }
 
@@ -307,7 +331,7 @@ export class Repo {
     return old.length;
   }
 
-  async updateSettings(worldId: string, settings: WorldSettings): Promise<void> {
+  async updateSettings(worldId: string, settings: Partial<WorldSettings>): Promise<void> {
     const entries = Object.entries(settings).filter(([k, v]) => v !== undefined && /^[A-Za-z0-9_]+$/.test(k));
     if (!entries.length) {
       await this.q("UPDATE worlds SET updated_at = ? WHERE id = ?", [now(), worldId]);
@@ -1047,12 +1071,18 @@ export class Repo {
   // ---------- usage ----------
   usageStatement(u: {
     worldId: string | null; nodeId: string | null; purpose: string; model: string; promptTokens: number | null;
-    completionTokens: number | null; estimated: boolean; firstTokenMs: number | null; totalMs: number | null; outcome: string;
+    completionTokens: number | null; cachedTokens?: number | null; estimated: boolean; firstTokenMs: number | null; totalMs: number | null; outcome: string;
   }): SqlStatement {
+    const clampedCached =
+      u.cachedTokens == null
+        ? null
+        : u.promptTokens != null
+          ? Math.min(Math.max(0, Math.round(u.promptTokens)), Math.max(0, Math.round(u.cachedTokens)))
+          : Math.max(0, Math.round(u.cachedTokens));
     return {
-      sql: `INSERT INTO usage (id, world_id, node_id, purpose, model, prompt_tokens, completion_tokens, estimated, first_token_ms, total_ms, outcome, at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      params: [newId(), u.worldId, u.nodeId, u.purpose, u.model, u.promptTokens, u.completionTokens, u.estimated ? 1 : 0,
+      sql: `INSERT INTO usage (id, world_id, node_id, purpose, model, prompt_tokens, completion_tokens, cached_tokens, estimated, first_token_ms, total_ms, outcome, at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [newId(), u.worldId, u.nodeId, u.purpose, u.model, u.promptTokens, u.completionTokens, clampedCached, u.estimated ? 1 : 0,
         u.firstTokenMs === null ? null : Math.round(u.firstTokenMs), u.totalMs === null ? null : Math.round(u.totalMs), u.outcome, now()],
     };
   }

@@ -92,8 +92,12 @@ internal object RomCompat {
         ""
     }
 
-    /** Detects the 7 OEM ROM families: xiaomi | vivo | oppo | honor | huawei | samsung | generic. */
-    fun detectOem(): String {
+    /** Detects the 7 OEM ROM families once per process: xiaomi | vivo | oppo | honor | huawei | samsung | generic. */
+    private val cachedOem: String by lazy { computeOem() }
+
+    fun detectOem(): String = cachedOem
+
+    private fun computeOem(): String {
         val brand = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
         if (
             prop("ro.mi.os.version.name").isNotEmpty() ||
@@ -179,6 +183,8 @@ internal object RomCompat {
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications")])
 class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
     private var tts: TextToSpeech? = null
+    private var ttsPendingCandidate: TextToSpeech? = null
+    private var ttsFallbackCandidate: TextToSpeech? = null
     private var ttsReady: Boolean = false
     private var ttsChineseSupported: Boolean = false
     private var ttsInitializing: Boolean = false
@@ -194,17 +200,34 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
         MainActivity.activeInstance?.get()?.emitWebEvent("lishi:tts-event", detailJson)
     }
 
-    private fun resetDeadTts(engine: TextToSpeech) {
+    private fun safeShutdownTts(engine: TextToSpeech?) {
+        if (engine == null) return
         if (tts === engine) {
             tts = null
             ttsReady = false
             ttsChineseSupported = false
-            ttsInitializing = false
+        }
+        if (ttsPendingCandidate === engine) {
+            ttsPendingCandidate = null
+        }
+        if (ttsFallbackCandidate === engine) {
+            ttsFallbackCandidate = null
+        }
+        try {
+            engine.stop()
+        } catch (_: Throwable) {
         }
         try {
             engine.shutdown()
         } catch (_: Throwable) {
         }
+    }
+
+    private fun resetDeadTts(engine: TextToSpeech) {
+        if (tts === engine) {
+            ttsInitializing = false
+        }
+        safeShutdownTts(engine)
     }
 
     private fun performSpeak(
@@ -280,6 +303,14 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun finishTtsInitSuccess(engine: TextToSpeech) {
+        val staleActive = tts
+        val stalePending = ttsPendingCandidate
+        val staleFallback = ttsFallbackCandidate
+        ttsPendingCandidate = null
+        ttsFallbackCandidate = null
+        if (staleActive != null && staleActive !== engine) safeShutdownTts(staleActive)
+        if (stalePending != null && stalePending !== engine) safeShutdownTts(stalePending)
+        if (staleFallback != null && staleFallback !== engine) safeShutdownTts(staleFallback)
         ttsInitializing = false
         tts = engine
         ttsChineseSupported = true
@@ -322,6 +353,10 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun startTtsInit() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            Handler(Looper.getMainLooper()).post { startTtsInit() }
+            return
+        }
         if (ttsInitializing) return
         ttsInitializing = true
         val gen = ++ttsInitGeneration
@@ -335,17 +370,29 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
         gen: Int,
         fallbackBoundEngine: TextToSpeech?
     ) {
-        if (gen != ttsInitGeneration) {
-            if (fallbackBoundEngine != null) {
-                try { fallbackBoundEngine.shutdown() } catch (_: Throwable) {}
+        val mainHandler = Handler(Looper.getMainLooper())
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post {
+                if (gen != ttsInitGeneration) {
+                    safeShutdownTts(fallbackBoundEngine)
+                    return@post
+                }
+                initNextTtsCandidate(candidates, index, gen, fallbackBoundEngine)
             }
             return
         }
+        if (gen != ttsInitGeneration) {
+            safeShutdownTts(fallbackBoundEngine)
+            return
+        }
+        ttsFallbackCandidate = fallbackBoundEngine
         if (index >= candidates.size) {
             if (fallbackBoundEngine != null) {
                 finishTtsInitSuccess(fallbackBoundEngine)
                 return
             }
+            ttsPendingCandidate = null
+            ttsFallbackCandidate = null
             ttsInitializing = false
             ttsReady = false
             ttsChineseSupported = false
@@ -357,22 +404,30 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
         }
         val candidatePkg = candidates[index]
         val appContext = activity.applicationContext
-        val mainHandler = Handler(Looper.getMainLooper())
         val box = arrayOfNulls<TextToSpeech>(1)
         var candidateSettled = false
         val advance = { nextFallback: TextToSpeech? ->
             if (!candidateSettled) {
                 candidateSettled = true
+                if (ttsPendingCandidate === box[0] && box[0] !== nextFallback) {
+                    ttsPendingCandidate = null
+                }
                 initNextTtsCandidate(candidates, index + 1, gen, nextFallback)
             }
         }
         val watchdog = Runnable {
-            if (candidateSettled || gen != ttsInitGeneration) return@Runnable
-            candidateSettled = true
             val hung = box[0]
-            if (hung != null) {
-                try { hung.shutdown() } catch (_: Throwable) {}
+            if (candidateSettled || gen != ttsInitGeneration) {
+                if (hung != null && hung !== tts && (gen != ttsInitGeneration || hung !== fallbackBoundEngine)) {
+                    safeShutdownTts(hung)
+                }
+                if (gen != ttsInitGeneration && fallbackBoundEngine != null && fallbackBoundEngine !== tts) {
+                    safeShutdownTts(fallbackBoundEngine)
+                }
+                return@Runnable
             }
+            candidateSettled = true
+            safeShutdownTts(hung)
             initNextTtsCandidate(candidates, index + 1, gen, fallbackBoundEngine)
         }
         mainHandler.postDelayed(watchdog, 3500L)
@@ -381,11 +436,11 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
                 mainHandler.removeCallbacks(watchdog)
                 val engine = box[0]
                 if (candidateSettled || gen != ttsInitGeneration) {
-                    if (engine != null && engine !== fallbackBoundEngine && engine !== tts) {
-                        try { engine.shutdown() } catch (_: Throwable) {}
+                    if (engine != null && engine !== tts && (gen != ttsInitGeneration || engine !== fallbackBoundEngine)) {
+                        safeShutdownTts(engine)
                     }
-                    if (gen != ttsInitGeneration && fallbackBoundEngine != null && fallbackBoundEngine !== engine) {
-                        try { fallbackBoundEngine.shutdown() } catch (_: Throwable) {}
+                    if (gen != ttsInitGeneration && fallbackBoundEngine != null && fallbackBoundEngine !== engine && fallbackBoundEngine !== tts) {
+                        safeShutdownTts(fallbackBoundEngine)
                     }
                     return@post
                 }
@@ -394,7 +449,7 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
                         ChineseSupport.SUPPORTED -> {
                             candidateSettled = true
                             if (fallbackBoundEngine != null && fallbackBoundEngine !== engine) {
-                                try { fallbackBoundEngine.shutdown() } catch (_: Throwable) {}
+                                safeShutdownTts(fallbackBoundEngine)
                             }
                             finishTtsInitSuccess(engine)
                             return@post
@@ -403,19 +458,17 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
                             if (fallbackBoundEngine == null) {
                                 advance(engine)
                             } else {
-                                try { engine.shutdown() } catch (_: Throwable) {}
+                                safeShutdownTts(engine)
                                 advance(fallbackBoundEngine)
                             }
                         }
                         ChineseSupport.MISSING_OR_FOREIGN_ONLY -> {
-                            try { engine.shutdown() } catch (_: Throwable) {}
+                            safeShutdownTts(engine)
                             advance(fallbackBoundEngine)
                         }
                     }
                 } else {
-                    if (engine != null) {
-                        try { engine.shutdown() } catch (_: Throwable) {}
-                    }
+                    safeShutdownTts(engine)
                     advance(fallbackBoundEngine)
                 }
             }
@@ -427,7 +480,12 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
                 TextToSpeech(appContext, listener)
             }
             box[0] = created
-            tts = created
+            ttsPendingCandidate = created
+            if (gen != ttsInitGeneration) {
+                mainHandler.removeCallbacks(watchdog)
+                safeShutdownTts(created)
+                safeShutdownTts(fallbackBoundEngine)
+            }
         } catch (_: Throwable) {
             mainHandler.removeCallbacks(watchdog)
             advance(fallbackBoundEngine)
@@ -748,18 +806,16 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun notification_status(invoke: Invoke) {
         val granted = Build.VERSION.SDK_INT < 33 || getPermissionState("notifications") == PermissionState.GRANTED
-        val appEnabled = enabled()
+        val snap = GenerationService.statusSnapshot(activity)
         val oem = RomCompat.detectOem()
-        val (importance, rawFloat) = GenerationService.channelStatus(activity)
-        val (_, audible) = GenerationService.reminderAudible(activity)
         invoke.resolve(
             JSObject()
                 .put("granted", granted)
-                .put("enabled", granted && appEnabled)
+                .put("enabled", granted && snap.appEnabled)
                 .put("oem", oem)
-                .put("channelImportance", importance)
-                .put("canFloat", granted && appEnabled && rawFloat)
-                .put("reminderAudible", granted && appEnabled && audible)
+                .put("channelImportance", snap.channelImportance)
+                .put("canFloat", granted && snap.canFloat)
+                .put("reminderAudible", granted && snap.audible)
         )
     }
 
@@ -816,18 +872,19 @@ class NotificationsPlugin(private val activity: Activity) : Plugin(activity) {
         val queued = pendingSpeak
         pendingSpeak = null
         queued?.second?.resolve(JSObject().put("ok", false))
-        val engine = tts
+        val activeEngine = tts
+        val pendingCandidate = ttsPendingCandidate
+        val fallbackCandidate = ttsFallbackCandidate
         tts = null
+        ttsPendingCandidate = null
+        ttsFallbackCandidate = null
         ttsReady = false
         ttsChineseSupported = false
         ttsInitializing = false
-        if (engine != null) {
-            try {
-                engine.stop()
-            } catch (_: Throwable) {}
-            try {
-                engine.shutdown()
-            } catch (_: Throwable) {}
+        safeShutdownTts(activeEngine)
+        if (pendingCandidate !== activeEngine) safeShutdownTts(pendingCandidate)
+        if (fallbackCandidate !== activeEngine && fallbackCandidate !== pendingCandidate) {
+            safeShutdownTts(fallbackCandidate)
         }
     }
 

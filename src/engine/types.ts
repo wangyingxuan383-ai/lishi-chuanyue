@@ -103,6 +103,8 @@ export interface Card {
   content: string;
   /** 卡组: copied from a built-in pack; AI: drafted by the model; 玩家: written by the player. */
   source?: "卡组" | "AI" | "玩家";
+  /** 常驻 (R44 G5): player-pinned world rule cards stay in the stable system prefix even when not named in recent prose. */
+  pinned?: boolean;
 }
 
 /** One great event of the world's timeline (R05-T004). */
@@ -239,6 +241,16 @@ export interface Challenge {
 
 export type Perspective = "你" | "我" | "他";
 
+export interface WorldEpilogue {
+  text: string;
+  seal: string;
+  headId: string;
+  lineId: string;
+  createdAt: string;
+  model?: string | null;
+  promptVersion: string;
+}
+
 export interface WorldSettings {
   /** Existing saves remain historical; new free worlds use their own premise. */
   mode?: "history" | "free";
@@ -272,6 +284,8 @@ export interface WorldSettings {
   pilot?: Pilot;
   /** Generation tier (R29, D161); absent plays at 标准. */
   depth?: "fast" | "standard" | "deep";
+  /** 写完这一局 (R44 D4): player-triggered 列传 epilogue & 完 seal; cleared automatically if play continues on that route. */
+  epilogue?: WorldEpilogue | null;
 }
 
 export const DEFAULT_SETTINGS: WorldSettings = {

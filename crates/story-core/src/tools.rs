@@ -35,7 +35,7 @@ fn integer(description: &str, min: u64, max: u64) -> Value {
 
 pub fn catalog() -> Vec<ToolDefinition> {
     vec![
-        ToolDefinition { name: "read_world", description: "读取本次运行绑定路线的当前世界、玩家要求、人物处境、参考配置和玩法；不读取别的世界。", parameters: object(json!({}), &[]), read_only: true },
+        ToolDefinition { name: "read_world", description: "读取本次运行绑定路线的当前世界、玩家要求、人物处境、参考配置和玩法；不读取别的世界。", parameters: object(json!({"query":optional_text("要查的设定词条或地点关键词（可选；不填则列出世界设定与地点）",500)}), &[]), read_only: true },
         ToolDefinition { name: "read_history", description: "查阅当前路线已经发生的正文和章节摘要，可用关键词寻找旧事；其他路线不混入。", parameters: object(json!({"query":text("要寻找的旧事或关键词",4000),"limit":integer("最多返回几回合",1,40)}), &[]), read_only: true },
         ToolDefinition { name: "read_characters", description: "读取本局人物、已知身份、别名、关系及其出处；不把原著将来的身份直接透露给人物。", parameters: object(json!({"query":text("人物名、别名或关系线索",2000),"offset":integer("起始条目",0,9007199254740991),"limit":integer("返回人数",1,20)}), &[]), read_only: true },
         ToolDefinition { name: "list_sections", description: "列出或按关键词/章号搜索原著允许范围内的章节目录（返回从 0 开始的书内顺序节号 section、原著章标题、字数），方便先看目录再读指定节。", parameters: object(json!({"query":optional_text("章名或章号关键词，可留空列出目录",200),"offset":integer("起始偏移",0,9_007_199_254_740_991),"limit":integer("最多返回几节",1,80)}), &[]), read_only: true },

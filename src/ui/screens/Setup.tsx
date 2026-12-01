@@ -9,13 +9,15 @@ import {
   PRESETS, chatCompletionsUrl, chatModels, cleanBaseUrl, defaultProfileName, explainFailure, fetchModels, listProfiles,
   looksLikeUrl, presetForUrl, recommendAuxModel, recommendModel, sameServiceBase, saveProfile, serviceBase, type Profile,
 } from "../../engine/llm/providers";
-import { newId, type Repo } from "../../engine/db/repo";
+import { newId } from "../../engine/db/repo";
 import { PlatformError, type Platform } from "../../platform";
 import { useApp } from "../app/context";
 import { applyFallback } from "../app/llmConfig";
+import { DRAFT_SLOT_SETTING, dropDraft, sweepDraftKey } from "../app/setupDraft";
 import { openLink } from "../app/update";
 import { Sheet } from "../components/Sheet";
 import { Icon } from "../components/Icon";
+import "../styles/r44-screens.css";
 
 type Result = { ok: boolean; text: string; allowSkipTest?: boolean } | null;
 
@@ -155,6 +157,8 @@ export default function Setup({ first, profileId }: { first?: boolean; profileId
           setModelsNote("API Key 格式不对（不能包含空格或换行），请重新粘贴。");
         } else if (code === "secret_base_url") {
           setModelsNote("服务地址格式不对：请填写以 https:// 开头的接口地址，不要带 ? 参数或 # 号。");
+        } else {
+          setModelsNote(e instanceof Error && /[\u4e00-\u9fff]/.test(e.message) ? e.message : "暂时没能保存密钥，请稍后再试。");
         }
         return;
       }
@@ -352,6 +356,10 @@ export default function Setup({ first, profileId }: { first?: boolean; profileId
         });
         return;
       }
+      if (!(e instanceof ChatError) && e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)) {
+        setResult({ ok: false, text: e.message, allowSkipTest: false });
+        return;
+      }
       const err = e instanceof ChatError ? e : new ChatError("network");
       const kind = err.kind === "http" ? (err.status === 401 || err.status === 403 ? "auth" : err.status === 429 || err.status === 402 ? "quota" : "http") : err.kind;
       const localInvalid = err.kind === "no_secret" || err.kind === "url_not_bound";
@@ -412,12 +420,6 @@ export default function Setup({ first, profileId }: { first?: boolean; profileId
             <input value={baseUrl} onChange={(e) => onUrlChange(e.target.value)} onBlur={() => setBaseUrl(cleanUrl)} inputMode="url" autoCapitalize="off" className="mt-2" aria-label="服务地址" />
           </details>
         )}
-        {isHttp && (
-          <label className="row warn-text">
-            <input type="checkbox" checked={allowHttp} onChange={(e) => setAllowHttp(e.target.checked)} className="check-20" />
-            这是 HTTP 地址，Key 和剧情会以明文经过网络。我了解，仍要使用。
-          </label>
-        )}
 
         <label className="field">
           API Key
@@ -450,6 +452,13 @@ export default function Setup({ first, profileId }: { first?: boolean; profileId
             : baseChanged && !key.trim() && <small className="field-hint warn">换了地址，要重新填一次 Key。</small>}
         </label>
 
+        {isHttp && (
+          <label className="row warn-text setup-http-warn">
+            <input type="checkbox" checked={allowHttp} onChange={(e) => setAllowHttp(e.target.checked)} className="check-20" />
+            这是 HTTP 地址，Key 和剧情会以明文经过网络。我了解，仍要使用。
+          </label>
+        )}
+
         <div className="stack gap-2">
           <div className="row between">
             <span className="field-label">模型</span>
@@ -466,7 +475,7 @@ export default function Setup({ first, profileId }: { first?: boolean; profileId
             </>
           ) : (
             <>
-              <p className="muted m-0">{busy === "models" ? "正在从服务拿模型列表…" : modelsNote ?? (keyReady ? "" : "填好 Key，模型列表会自己出来。")}</p>
+              <p className="muted m-0">{busy === "models" ? "正在从服务拿模型列表…" : modelsNote ?? (keyReady ? (isHttp && !allowHttp ? "勾选上方 HTTP 确认后，模型列表会自动出来。" : "") : "填好 Key，模型列表会自己出来。")}</p>
               {(modelsNote || !!model || (keyReady && busy !== "models")) && (
                 <label className="field">模型名（手动填写）
                   <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="例如 deepseek-flash" autoCapitalize="off" spellCheck={false} />
@@ -539,18 +548,4 @@ export function ModelPicker({ models, current, recommended, title, note, onPick,
   );
 }
 
-const DRAFT_SLOT_SETTING = "setupDraftSlot";
-
-/** Removes a draft key slot after any write still in flight. */
-async function dropDraft(platform: Platform, pending: Promise<unknown>, slot: string) {
-  await pending;
-  await platform.secrets.remove(slot).catch(() => {});
-}
-
-/** At start: a draft key left by a setup page that never closed (the app was killed) is removed. */
-export async function sweepDraftKey(platform: Platform, repo: Repo) {
-  const slot = await repo.getSetting<string | null>(DRAFT_SLOT_SETTING, null);
-  if (!slot) return;
-  await platform.secrets.remove(slot).catch(() => {});
-  await repo.setSetting(DRAFT_SLOT_SETTING, null);
-}
+export { sweepDraftKey };

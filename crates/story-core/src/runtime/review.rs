@@ -39,7 +39,6 @@ impl Engine {
     /// applied locally only where its quote occurs exactly once. Anything that
     /// goes wrong keeps the passage as written: the check never stops a turn.
     pub(super) async fn review_reference_lite(self:&Arc<Self>, shared:&Shared, plan:&RunPlan, narrative:&str, record:&Value)->Result<(String,Value,Value)>{
-        self.emit_run_event(plan,json!({"type":"organizing","phase":"reference-review"}))?;
         let cap=plan.meta["budgetChars"].as_u64().unwrap_or(12000) as usize;
         let extra_passages = shared.lock().map_err(|_| Error::Cancelled)?.draft["originalPassages"].as_array().cloned().unwrap_or_default();
         let passages = lite_review_passages(plan, &extra_passages, cap);
@@ -48,6 +47,14 @@ impl Engine {
                 "version":"reference-review-lite-6","status":"skipped","reason":"no_passages","issues":[],"skipped":0,"unresolved":[]
             })));
         }
+        // R44 G8: skip the post-prose LLM check on non-canon fanfic/reference turns when
+        // neither keyword retrieval nor tool lookups matched any original passage (`nearby` fallback only).
+        if lite_review_is_nearby_only(plan, &extra_passages, &passages) {
+            return Ok((narrative.to_owned(), record.clone(), json!({
+                "version":"reference-review-lite-6","status":"skipped","reason":"nearby_only","issues":[],"skipped":0,"unresolved":[]
+            })));
+        }
+        self.emit_run_event(plan,json!({"type":"organizing","phase":"reference-review"}))?;
         let mut messages=lite_review_messages_with(plan, &passages, narrative);
         if let Some(message)=messages.last_mut() {
             message["content"]=format!("{}\n【本回合记录】\n{}",message["content"].as_str().unwrap_or(""),record).into();
@@ -520,6 +527,13 @@ fn lite_review_messages_with(plan:&RunPlan, passages:&[&Value], narrative:&str)-
     ]
 }
 
+fn lite_review_is_nearby_only(plan: &RunPlan, extra: &[Value], passages: &[&Value]) -> bool {
+    plan.reading_source()["plot"] != "canon"
+        && extra.is_empty()
+        && !passages.is_empty()
+        && passages.iter().all(|p| p["match"] == "nearby")
+}
+
 fn lite_review_passages<'a>(plan: &'a RunPlan, extra: &'a [Value], cap: usize) -> Vec<&'a Value> {
     let source = plan.reading_source();
     let position = source["position"].as_u64().unwrap_or(0);
@@ -734,5 +748,29 @@ mod lite_review_tests {
         assert_eq!(unchanged,record);
         assert!(applied2.is_empty());
         assert_eq!(skipped2,2);
+    }
+    #[test]
+    fn lite_review_skips_nearby_only_on_branch_fanfic_but_keeps_canon_or_keyword_hits() {
+        let mut branch_plan: RunPlan = serde_json::from_value(json!({"id":"r","worldId":"w","lineId":"l","headId":"h","baseId":"h","kind":"turn","model":{"slot":"t","url":"https://unused.invalid","model":"t","includeUsage":false},"messages":[],"extractMessages":[],"state":{"source":{"bookId":"b","fanfic":true,"plot":"fanfic","position":3,"instructions":"允许改写"}},"settings":{},"options":{},"action":{"text":"在客栈休息"},"meta":{}})).unwrap();
+        branch_plan.reference = Some(json!({"passages":[
+            {"kind":"original","section":3,"chunk":10,"title":"第四章","text":"邻近兜底段落","match":"nearby"}
+        ]}));
+        let branch_passages = lite_review_passages(&branch_plan, &[], 12000);
+        assert!(lite_review_is_nearby_only(&branch_plan, &[], &branch_passages));
+
+        // Keyword hit (`match` absent) runs lite review:
+        branch_plan.reference = Some(json!({"passages":[
+            {"kind":"original","section":3,"chunk":10,"title":"第四章","text":"关键词命中段落"}
+        ]}));
+        let kw_passages = lite_review_passages(&branch_plan, &[], 12000);
+        assert!(!lite_review_is_nearby_only(&branch_plan, &[], &kw_passages));
+
+        // Strict canon plot (`plot == "canon"`) still checks nearby anchor passages:
+        branch_plan.state["source"]["plot"] = json!("canon");
+        branch_plan.reference = Some(json!({"passages":[
+            {"kind":"original","section":3,"chunk":10,"title":"第四章","text":"邻近兜底段落","match":"nearby"}
+        ]}));
+        let canon_passages = lite_review_passages(&branch_plan, &[], 12000);
+        assert!(!lite_review_is_nearby_only(&branch_plan, &[], &canon_passages));
     }
 }

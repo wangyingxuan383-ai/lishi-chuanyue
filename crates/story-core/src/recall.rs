@@ -85,22 +85,64 @@ pub(crate) fn meaningless(pair: &str) -> bool {
     pair.chars().any(|c| "什么谁哪何吗呢".contains(c)) || pair.chars().all(|c| FUNCTION.contains(c))
 }
 
-/// Find one older chapter gist linked to the current scene without reading its full prose.
+/// Find one older chapter linked to the current scene without reading its full prose.
+/// Matches against both `gist` and `summary`; when `summary` matches strongly, returns
+/// the 1–3 relevant sentences from `summary` within `cap` instead of only the 1-line `gist` (R44 G6).
 pub(crate) fn related_chapter(chapters: &[Value], query: &str, cap: usize) -> Option<String> {
     let terms: HashSet<_> = pairs_of(query).into_iter().filter(|pair| !meaningless(pair)).collect();
     if terms.len() < 3 {
         return None;
     }
-    let (_, best) = chapters
+    let (_, best_chapter, gist_line) = chapters
         .iter()
         .map(|chapter| {
             let gist = format!("{}：{}", text(&chapter["title"]), text(&chapter["gist"]));
-            let hits = pairs_of(&gist).iter().filter(|pair| terms.contains(*pair)).count();
-            (hits, gist)
+            let combined = format!("{gist}\n{}", text(&chapter["summary"]));
+            let hits = pairs_of(&combined).iter().filter(|pair| terms.contains(*pair)).count();
+            (hits, chapter, gist)
         })
-        .filter(|(hits, _)| *hits >= 3)
-        .max_by_key(|(hits, _)| *hits)?;
-    Some(excerpt(&best, query, cap))
+        .filter(|(hits, _, _)| *hits >= 3)
+        .max_by_key(|(hits, _, _)| *hits)?;
+    let summary = text(&best_chapter["summary"]).trim();
+    if !summary.is_empty() {
+        let sents = sentences(summary);
+        let mut scored: Vec<(usize, usize, &String)> = sents
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                let h = pairs_of(s).iter().filter(|pair| terms.contains(*pair)).count();
+                (h, idx, s)
+            })
+            .filter(|(h, _, _)| *h >= 1)
+            .collect();
+        let summary_hits = pairs_of(summary).iter().filter(|pair| terms.contains(*pair)).count();
+        let gist_hits = pairs_of(&gist_line).iter().filter(|pair| terms.contains(*pair)).count();
+        if !scored.is_empty() && (summary_hits >= 2 || gist_hits < 3) {
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut picked: Vec<(usize, &str)> = scored
+                .into_iter()
+                .take(3)
+                .map(|(_, idx, s)| (idx, s.as_str()))
+                .collect();
+            picked.sort_by_key(|(idx, _)| *idx);
+            let title_prefix = format!("{}：", text(&best_chapter["title"]));
+            let avail = cap.saturating_sub(len16(&title_prefix));
+            if avail > 16 {
+                let mut body = String::new();
+                for (_, sent) in picked {
+                    if body.is_empty() {
+                        body = excerpt(sent, query, avail);
+                    } else if len16(&body) + len16(sent) <= avail {
+                        body.push_str(sent);
+                    }
+                }
+                if !body.is_empty() {
+                    return Some(format!("{title_prefix}{body}"));
+                }
+            }
+        }
+    }
+    Some(excerpt(&gist_line, query, cap))
 }
 
 /// How rare each meaningful pair of the query is among `docs`, and which pairs each doc holds.
@@ -170,7 +212,7 @@ fn best_matches(query: &str, passages: &[Passage], weights: &HashMap<String, f64
 }
 
 /// At most `max` units of a sentence, around the part that matched the query.
-fn excerpt(sentence: &str, query: &str, max: usize) -> String {
+pub(crate) fn excerpt(sentence: &str, query: &str, max: usize) -> String {
     let units: Vec<u16> = sentence.encode_utf16().collect();
     if units.len() <= max {
         return sentence.to_owned();
@@ -193,7 +235,7 @@ fn excerpt(sentence: &str, query: &str, max: usize) -> String {
     )
 }
 
-fn sentences(text: &str) -> Vec<String> {
+pub(crate) fn sentences(text: &str) -> Vec<String> {
     static SENTENCE: OnceLock<Regex> = OnceLock::new();
     let sentence = SENTENCE.get_or_init(|| Regex::new(r"[^。！？\n]*[。！？]?[”」』]?").unwrap());
     let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();

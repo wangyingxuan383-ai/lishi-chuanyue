@@ -9,6 +9,17 @@ import { RecentUsageLine } from "../../components/TurnUsage";
 import { AUTO_SCOPE, type SourceScope } from "../../../engine/sources/scope";
 import type { SourceBinding } from "../../../engine/sources/types";
 
+const NON_ANSWERS = new Set(["没有查到。", "已停止。", "这次没查到，稍后再试。"]);
+
+/** Filters AskSheet Q&A items down to completed, verified answers safe for follow-up context and Companion handoff (D21). */
+export function verifiedAskTurns(
+  items: ReadonlyArray<{ q: string; a: string; pending: boolean; incomplete?: boolean }>,
+): { q: string; a: string }[] {
+  return items
+    .filter((x) => !x.pending && !x.incomplete && Boolean(x.a.trim()) && !NON_ANSWERS.has(x.a.trim()))
+    .map(({ q, a }) => ({ q, a: a.trim() }));
+}
+
 /** 查一查 (R07-T001 / R31-P4): multi-turn questions about this world or the era; the story does not move. */
 export function AskSheet({ worldId, bookId, source, initialQuestion, autoAsk = false, captureReading, onClose }: { worldId: string; bookId?: string; source?: SourceBinding | null; initialQuestion?: string; autoAsk?: boolean; captureReading?: () => void; onClose: () => void }) {
   const { game, toast, push } = useApp();
@@ -30,9 +41,7 @@ export function AskSheet({ worldId, bookId, source, initialQuestion, autoAsk = f
   const ask = async (overrideQuestion?: string) => {
     const q = (overrideQuestion ?? question).trim();
     if (!q || pending) return;
-    const history = asked
-      .filter((x) => !x.pending && !x.incomplete && x.a && x.a !== "已停止。" && x.a !== "这次没查到，稍后再试。")
-      .map(({ q: pq, a: pa }) => ({ q: pq, a: pa }));
+    const history = verifiedAskTurns(asked);
     setQuestion("");
     setSince((prev) => prev ?? new Date().toISOString());
     setAsked((list) => [...list, { q, a: "", pending: true }]);
@@ -41,7 +50,8 @@ export function AskSheet({ worldId, bookId, source, initialQuestion, autoAsk = f
     let latest = "";
     try {
       const answer = await game.ask(worldId, q, (full) => { latest = full; update({ a: full, pending: true }); }, control.signal, scope, history);
-      update({ a: answer || "没有查到。", pending: false });
+      const trimmed = answer.trim();
+      update({ a: trimmed || "没有查到。", pending: false, ...(trimmed ? { incomplete: false } : { incomplete: true }) });
     } catch (error) {
       const reason = error instanceof Error && error.message && /[\u4e00-\u9fff]/.test(error.message) ? error.message : "";
       if (latest.trim()) {
@@ -85,9 +95,7 @@ export function AskSheet({ worldId, bookId, source, initialQuestion, autoAsk = f
             className="ghost"
             onClick={() => {
               running.current?.abort();
-              const turns = asked
-                .filter((x) => !x.pending && x.a && x.a !== "已停止。")
-                .map(({ q: tq, a: ta }) => ({ q: tq, a: ta }));
+              const turns = verifiedAskTurns(asked);
               const draftQuestion = question.trim();
               captureReading?.();
               onClose();

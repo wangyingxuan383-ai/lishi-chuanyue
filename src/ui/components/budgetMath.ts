@@ -1,13 +1,19 @@
 import type { Platform } from "../../platform";
 import type { Repo } from "../../engine/db/repo";
 
-export interface BudgetConfig { limit: number | null; input: number | null; output: number | null }
+export interface BudgetConfig { limit: number | null; input: number | null; output: number | null; cachedInput?: number | null }
 export const EMPTY_BUDGET: BudgetConfig = { limit: null, input: null, output: null };
 export function budgetNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 export function normalizeBudget(value: Partial<BudgetConfig> | null): BudgetConfig {
-  return { limit: budgetNumber(value?.limit), input: budgetNumber(value?.input), output: budgetNumber(value?.output) };
+  const cachedInput = budgetNumber(value?.cachedInput);
+  return {
+    limit: budgetNumber(value?.limit),
+    input: budgetNumber(value?.input),
+    output: budgetNumber(value?.output),
+    ...(cachedInput !== null ? { cachedInput } : {}),
+  };
 }
 /**
  * The saved budget and prices — one set of prices for the budget and the usage
@@ -34,12 +40,24 @@ export async function monthSpend(platform: Platform, config: BudgetConfig, now =
   const [row] = await platform.sql.query(`SELECT COUNT(*) AS calls,
     COALESCE(SUM(CASE WHEN prompt_tokens IS NULL OR completion_tokens IS NULL OR prompt_tokens < 0 OR completion_tokens < 0 THEN 1 ELSE 0 END), 0) AS unknown,
     COALESCE(SUM(CASE WHEN prompt_tokens >= 0 AND completion_tokens >= 0 THEN prompt_tokens ELSE 0 END), 0) AS input,
+    COALESCE(SUM(CASE WHEN prompt_tokens >= 0 AND completion_tokens >= 0 AND cached_tokens >= 0 THEN MIN(prompt_tokens, cached_tokens) ELSE 0 END), 0) AS cached,
     COALESCE(SUM(CASE WHEN prompt_tokens >= 0 AND completion_tokens >= 0 THEN completion_tokens ELSE 0 END), 0) AS output
-    FROM usage WHERE julianday(at) >= julianday(?) AND julianday(at) < julianday(?)`, [from, to]);
+    FROM usage WHERE julianday(at) >= julianday(?) AND julianday(at) < julianday(?)`, [from, to]).catch(() =>
+    platform.sql.query(`SELECT COUNT(*) AS calls,
+      COALESCE(SUM(CASE WHEN prompt_tokens IS NULL OR completion_tokens IS NULL OR prompt_tokens < 0 OR completion_tokens < 0 THEN 1 ELSE 0 END), 0) AS unknown,
+      COALESCE(SUM(CASE WHEN prompt_tokens >= 0 AND completion_tokens >= 0 THEN prompt_tokens ELSE 0 END), 0) AS input,
+      0 AS cached,
+      COALESCE(SUM(CASE WHEN prompt_tokens >= 0 AND completion_tokens >= 0 THEN completion_tokens ELSE 0 END), 0) AS output
+      FROM usage WHERE julianday(at) >= julianday(?) AND julianday(at) < julianday(?)`, [from, to])
+  );
   const prices = normalizeBudget(config);
+  const input = Number(row.input);
+  const cached = Math.min(input, Math.max(0, Number(row.cached ?? 0)));
+  const output = Number(row.output);
+  const cachedRate = prices.cachedInput !== null && prices.cachedInput !== undefined ? prices.cachedInput : (prices.input ?? 0) * 0.25;
   return { month, calls: Number(row.calls), unknown: Number(row.unknown),
     knownCost: prices.input === null || prices.output === null || (Number(row.calls) > 0 && Number(row.unknown) === Number(row.calls))
-      ? null : (Number(row.input) * prices.input + Number(row.output) * prices.output) / 1_000_000 };
+      ? null : (Math.max(0, input - cached) * prices.input + cached * cachedRate + output * prices.output) / 1_000_000 };
 }
 export function overBudget(config: BudgetConfig, spend: MonthSpend): boolean {
   return config.limit !== null && config.limit > 0 && spend.knownCost !== null && spend.knownCost >= config.limit;

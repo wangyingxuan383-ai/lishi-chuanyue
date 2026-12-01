@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { LazyBoundary, lazyWithRetry } from "./app/lazyWithRetry";
 import { loadNotifyPrefs } from "./app/notifyPrefs";
 import { flushSync } from "react-dom";
 import { installRipples, markNavigation, nameForTransition, withViewTransition } from "./app/motion";
@@ -12,16 +13,56 @@ import { archiveProblems, importWorld } from "../engine/archive";
 import { useMouse } from "./components/useMedia";
 import { useShortcuts } from "./components/useShortcuts";
 import Home from "./screens/Home";
-import Setup, { sweepDraftKey } from "./screens/Setup";
-import NewGame from "./screens/NewGame";
-import Play from "./screens/Play";
-import AgentConversation from "./screens/AgentConversation";
-import CompanionScreen from "./screens/CompanionScreen";
-import ReaderScreen from "./screens/ReaderScreen";
-import Settings from "./screens/Settings";
-import Guide from "./screens/Guide";
+import Play, { invalidatePlayViewCache } from "./screens/Play";
+import { sweepDraftKey } from "./app/setupDraft";
 import { applyFallback, llmFor } from "./app/llmConfig";
 import { updateStore } from "./app/updateStore";
+
+const loadSetupScreen = () => import("./screens/Setup");
+const loadNewGameScreen = () => import("./screens/NewGame");
+const loadAgentConversationScreen = () => import("./screens/AgentConversation");
+const loadCompanionScreen = () => import("./screens/CompanionScreen");
+const loadReaderScreen = () => import("./screens/ReaderScreen");
+const loadSettingsScreen = () => import("./screens/Settings");
+const loadGuideScreen = () => import("./screens/Guide");
+
+export const LAZY_SCREEN_LOADERS: ReadonlyArray<() => Promise<unknown>> = [
+  loadNewGameScreen,
+  loadReaderScreen,
+  loadCompanionScreen,
+  loadSettingsScreen,
+  loadSetupScreen,
+  loadGuideScreen,
+  loadAgentConversationScreen,
+];
+
+const Setup = lazyWithRetry(loadSetupScreen);
+const NewGame = lazyWithRetry(loadNewGameScreen);
+const AgentConversation = lazyWithRetry(loadAgentConversationScreen);
+const CompanionScreen = lazyWithRetry(loadCompanionScreen);
+const ReaderScreen = lazyWithRetry(loadReaderScreen);
+const Settings = lazyWithRetry(loadSettingsScreen);
+const Guide = lazyWithRetry(loadGuideScreen);
+
+type IdleSchedulerHost = {
+  requestIdleCallback?: (callback: () => void, options?: { timeout?: number }) => number;
+  cancelIdleCallback?: (handle: number) => void;
+  setTimeout: typeof setTimeout;
+  clearTimeout: typeof clearTimeout;
+};
+
+/** Schedules one background prefetch pass using requestIdleCallback with a 600ms setTimeout fallback (C1). */
+export function scheduleIdleScreenPrefetch(
+  onPrefetch: () => void,
+  host: IdleSchedulerHost = typeof window !== "undefined" ? (window as unknown as IdleSchedulerHost) : globalThis,
+): () => void {
+  if (typeof host.requestIdleCallback === "function") {
+    const id = host.requestIdleCallback(() => onPrefetch(), { timeout: 2000 });
+    return () => host.cancelIdleCallback?.(id);
+  }
+  const timer = host.setTimeout(() => onPrefetch(), 600);
+  return () => host.clearTimeout(timer);
+}
 
 const BootSplash: (props: { ready?: boolean }) => ReturnType<typeof RawBootSplash> = RawBootSplash;
 
@@ -113,6 +154,7 @@ function useDropImport(value: AppValue | null, imported: () => void) {
       }
       try {
         await importWorld(app.game.repo, data, mode);
+        invalidatePlayViewCache(world.id);
       } catch {
         app.toast("没有导入，请再试一次");
         return;
@@ -348,14 +390,36 @@ export default function App() {
 
   const readingSaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pendingReadingSave = useRef<Reading | null>(null);
-  useEffect(() => () => {
-    clearTimeout(readingSaveTimer.current);
+  const flushReadingSave = useCallback(() => {
+    if (readingSaveTimer.current !== undefined) {
+      clearTimeout(readingSaveTimer.current);
+      readingSaveTimer.current = undefined;
+    }
     if (pendingReadingSave.current && boot) {
       const latest = pendingReadingSave.current;
       pendingReadingSave.current = null;
-      void boot.game.repo.setSetting("reading", latest);
+      void boot.game.repo.setSetting("reading", latest).catch(() => {});
     }
   }, [boot]);
+
+  useEffect(() => {
+    if (!boot) return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushReadingSave();
+      }
+    };
+    const onPageHide = () => {
+      flushReadingSave();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", onPageHide);
+      flushReadingSave();
+    };
+  }, [boot, flushReadingSave]);
 
   // Screen-level back, registered once so overlays opened later run first:
   // pop the stack; on the home screen, press twice to exit.
@@ -394,10 +458,7 @@ export default function App() {
       pendingReadingSave.current = r;
       clearTimeout(readingSaveTimer.current);
       readingSaveTimer.current = setTimeout(() => {
-        readingSaveTimer.current = undefined;
-        const latest = pendingReadingSave.current;
-        pendingReadingSave.current = null;
-        if (latest) void boot.game.repo.setSetting("reading", latest);
+        flushReadingSave();
       }, 200);
     },
     devMode,
@@ -415,6 +476,16 @@ export default function App() {
   // Outside the play screen (which has its own, longer list): settings and the guide from anywhere.
   const mouse = useMouse();
   const here = value?.route.name;
+  const prefetchedScreens = useRef(false);
+  useEffect(() => {
+    if (!boot || here !== "home" || prefetchedScreens.current) return;
+    return scheduleIdleScreenPrefetch(() => {
+      prefetchedScreens.current = true;
+      for (const load of LAZY_SCREEN_LOADERS) {
+        void load().catch(() => {});
+      }
+    });
+  }, [boot, here]);
   useShortcuts({
     "Ctrl+,": { inInputs: true, run: () => { if (!value || here === "settings") return false; value.push({ name: "settings" }); } },
     "F1": { inInputs: true, run: () => { if (!value || here === "guide") return false; value.push({ name: "guide" }); } },
@@ -449,18 +520,44 @@ export default function App() {
       {value && route && (
         <AppProvider value={value}>
           {route.name === "home" && <Home key={homeKey} />}
-          {route.name === "setup" && <Setup first={route.first} profileId={route.profileId} />}
-          {route.name === "newgame" && <NewGame resumeRunId={route.resumeRunId} resumeSeq={newGameResumeSeq} />}
           {storyId && <div className="preserved-play" data-inactive={route.name !== "play" || undefined} inert={route.name !== "play" || undefined} aria-hidden={route.name !== "play" || undefined}><Play key={storyId} worldId={storyId} active={route.name === "play"} resumeRunId={route.name === "play" ? route.resumeRunId : undefined} /></div>}
-          {route.name === "agent" && <AgentConversation key={`${route.worldId}:${route.lineId}`} route={route} />}
-          {route.name === "companion" && <CompanionScreen {...route} />}
-          {route.name === "reader" && <ReaderScreen key={`${route.bookId ?? ""}:${route.worldId ?? ""}:${route.lineId ?? ""}`} {...route} />}
-          {route.name === "settings" && <Settings />}
-          {route.name === "guide" && <Guide />}
+          {(route.name === "setup" ||
+            route.name === "newgame" ||
+            route.name === "agent" ||
+            route.name === "companion" ||
+            route.name === "reader" ||
+            route.name === "settings" ||
+            route.name === "guide") && (
+            <LazyBoundary
+              resetKey={route.name}
+              onDismiss={stack.length > 1 ? value.pop : undefined}
+              fallback={
+                <main
+                  className="page app-lazy-fallback"
+                  aria-busy="true"
+                  style={{ background: "var(--paper, var(--bg))", minHeight: "100dvh" }}
+                />
+              }
+            >
+              {route.name === "setup" && <Setup first={route.first} profileId={route.profileId} />}
+              {route.name === "newgame" && <NewGame resumeRunId={route.resumeRunId} resumeSeq={newGameResumeSeq} />}
+              {route.name === "agent" && <AgentConversation key={`${route.worldId}:${route.lineId}`} route={route} />}
+              {route.name === "companion" && <CompanionScreen {...route} />}
+              {route.name === "reader" && <ReaderScreen key={`${route.bookId ?? ""}:${route.worldId ?? ""}:${route.lineId ?? ""}`} {...route} />}
+              {route.name === "settings" && <Settings />}
+              {route.name === "guide" && <Guide />}
+            </LazyBoundary>
+          )}
           {toastState && (
-            <div className={`toast${toastState.leaving ? " leaving" : ""}`} role="status">
-              <span>{toastState.text}</span>
-              {toastState.action && <button className="toast-action" onClick={() => { const run = toastState.action!.run; clearToast(); run(); }}>{toastState.action.label}</button>}
+            <div className="toast-layer" data-toast-route={route.name} style={{ pointerEvents: "none" }}>
+              <div
+                className={`toast${toastState.leaving ? " leaving" : ""}`}
+                role="status"
+                style={toastState.leaving ? { pointerEvents: "none" } : undefined}
+              >
+                <span>{toastState.text}</span>
+                {toastState.action && <button className="toast-action" onClick={() => { const run = toastState.action!.run; clearToast(); run(); }}>{toastState.action.label}</button>}
+              </div>
             </div>
           )}
           {dialog && <Dialog key={dialog.id} request={dialog} onDone={() => setDialog(null)} />}

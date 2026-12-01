@@ -11,6 +11,7 @@ import {
   getBooksCharMetrics,
   hasBookExternalReferences,
   indexChunksTermsAsync,
+  invalidateBookPostingsCache,
   saveBook,
   sectionStatements,
   slimBookJson,
@@ -81,7 +82,9 @@ export function localDateKey(d = new Date()): string {
   return `${y}-${m}-${day}`;
 }
 
-export async function getAllBookShelfPrefs(repo: Repo): Promise<Record<string, BookShelfPref>> {
+const bookPrefsFlushByPlatform = new WeakMap<object, Promise<void>>();
+
+async function readAllBookShelfPrefsDirect(repo: Repo): Promise<Record<string, BookShelfPref>> {
   const raw = await repo.getSetting<unknown>(BOOK_PREFS_KEY, {});
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const out: Record<string, BookShelfPref> = {};
@@ -109,43 +112,62 @@ export async function getAllBookShelfPrefs(repo: Repo): Promise<Record<string, B
   return out;
 }
 
-export async function updateBookShelfPref(
+export async function getAllBookShelfPrefs(repo: Repo): Promise<Record<string, BookShelfPref>> {
+  const pending = bookPrefsFlushByPlatform.get(repo.platform);
+  if (pending) await pending;
+  return readAllBookShelfPrefsDirect(repo);
+}
+
+export function updateBookShelfPref(
   repo: Repo,
   bookId: string,
   patch: Partial<BookShelfPref>,
 ): Promise<BookShelfPref> {
-  const all = await getAllBookShelfPrefs(repo);
-  const prev = all[bookId] ?? {};
-  const nextOrigin =
-    patch.origin !== undefined ? patch.origin.trim().slice(0, 40) : (prev.origin ?? "");
-  const nextSourceWorldId =
-    patch.sourceWorldId !== undefined
-      ? patch.sourceWorldId.trim().slice(0, 80)
-      : (prev.sourceWorldId ?? "");
-  const nextSourceLineId =
-    patch.sourceLineId !== undefined
-      ? patch.sourceLineId.trim().slice(0, 80)
-      : (prev.sourceLineId ?? "");
-  const next: BookShelfPref = {
-    pinned: patch.pinned !== undefined ? !!patch.pinned : !!prev.pinned,
-    coverTone:
-      patch.coverTone !== undefined
-        ? patch.coverTone === null
-          ? null
-          : ((Math.trunc(patch.coverTone) % 8) + 8) % 8
-        : (prev.coverTone ?? null),
-    finished: patch.finished !== undefined ? !!patch.finished : !!prev.finished,
-    author:
-      patch.author !== undefined
-        ? patch.author.trim().slice(0, 40)
-        : (prev.author ?? ""),
-    ...(nextOrigin ? { origin: nextOrigin } : {}),
-    ...(nextSourceWorldId ? { sourceWorldId: nextSourceWorldId } : {}),
-    ...(nextSourceLineId ? { sourceLineId: nextSourceLineId } : {}),
-  };
-  all[bookId] = next;
-  await repo.setSetting(BOOK_PREFS_KEY, all);
-  return next;
+  const prevFlush = bookPrefsFlushByPlatform.get(repo.platform) ?? Promise.resolve();
+  const run = prevFlush
+    .catch(() => {})
+    .then(async () => {
+      const all = await readAllBookShelfPrefsDirect(repo);
+      const prev = all[bookId] ?? {};
+      const nextOrigin =
+        patch.origin !== undefined ? patch.origin.trim().slice(0, 40) : (prev.origin ?? "");
+      const nextSourceWorldId =
+        patch.sourceWorldId !== undefined
+          ? patch.sourceWorldId.trim().slice(0, 80)
+          : (prev.sourceWorldId ?? "");
+      const nextSourceLineId =
+        patch.sourceLineId !== undefined
+          ? patch.sourceLineId.trim().slice(0, 80)
+          : (prev.sourceLineId ?? "");
+      const next: BookShelfPref = {
+        pinned: patch.pinned !== undefined ? !!patch.pinned : !!prev.pinned,
+        coverTone:
+          patch.coverTone !== undefined
+            ? patch.coverTone === null
+              ? null
+              : ((Math.trunc(patch.coverTone) % 8) + 8) % 8
+            : (prev.coverTone ?? null),
+        finished: patch.finished !== undefined ? !!patch.finished : !!prev.finished,
+        author:
+          patch.author !== undefined
+            ? patch.author.trim().slice(0, 40)
+            : (prev.author ?? ""),
+        ...(nextOrigin ? { origin: nextOrigin } : {}),
+        ...(nextSourceWorldId ? { sourceWorldId: nextSourceWorldId } : {}),
+        ...(nextSourceLineId ? { sourceLineId: nextSourceLineId } : {}),
+      };
+      all[bookId] = next;
+      await repo.setSetting(BOOK_PREFS_KEY, all);
+      return next;
+    });
+  bookPrefsFlushByPlatform.set(
+    repo.platform,
+    run.then(
+      () => {},
+      () => {},
+    ),
+  );
+  return run;
 }
 
 export const upsertReaderShelfMeta = updateBookShelfPref;
@@ -567,6 +589,7 @@ export async function saveWorldNovelToLibrary(
       ...termStatements(bookId, index),
       ...reanchorStmts,
     ]);
+    invalidateBookPostingsCache(bookId);
   } else {
     await saveBook(repo, sourceBook);
 
@@ -713,19 +736,31 @@ export async function saveWorldNovelToLibrary(
     }
   }
 
-  if (!reusedBookId && priorSameRouteBookId && priorPref?.pinned) {
+  const freshPrefs = await getAllBookShelfPrefs(repo);
+  const liveExistingPref = reusedBookId ? (freshPrefs[reusedBookId] ?? existingPref) : undefined;
+  const livePriorPref = !reusedBookId && priorSameRouteBookId
+    ? (freshPrefs[priorSameRouteBookId] ?? priorPref)
+    : undefined;
+
+  if (!reusedBookId && priorSameRouteBookId && livePriorPref?.pinned) {
     await updateBookShelfPref(repo, priorSameRouteBookId, { pinned: false });
   }
 
   const routeSuffix = cleanLineName && cleanLineName !== "主线" ? ` · ${cleanLineName}` : "";
   const defaultAuthor = built.author ? `${built.author}${routeSuffix} · 穿越成书` : `穿越成书${routeSuffix}`;
-  const inheritedAuthor = existingPref?.author || priorPref?.author || defaultAuthor;
+  // Respect an explicitly cleared author (`""`) on an existing or forked compiled novel (R43 G18).
+  const inheritedAuthor =
+    liveExistingPref !== undefined
+      ? (liveExistingPref.author ?? "")
+      : livePriorPref !== undefined
+        ? (livePriorPref.author ?? "")
+        : defaultAuthor;
   await updateBookShelfPref(repo, bookId, {
     author: opts?.author ?? inheritedAuthor,
-    ...(priorPref
+    ...(livePriorPref
       ? {
-          coverTone: priorPref.coverTone ?? null,
-          pinned: !!priorPref.pinned,
+          coverTone: livePriorPref.coverTone ?? null,
+          pinned: !!livePriorPref.pinned,
         }
       : {}),
     origin: "world-novel",

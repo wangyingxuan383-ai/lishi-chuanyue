@@ -1,23 +1,27 @@
 // Pieces of the story stream (R28 第二批, D160): the choices under the latest
 // passage, its tool row, the passage being written and the notice card.
-import { useMemo, useState } from "react";
+// R44 C2: `NextChoices` and `HeadTools` are memoized; R44 E2 adds `toolsVariant` preview support.
+import { memo, useEffect, useMemo, useState } from "react";
 import type { StoryNode } from "../../../engine/types";
 import { useApp } from "../../app/context";
+import { triggerUiHaptic } from "../../app/motion";
 import { FailureSheet } from "../../components/FailureSheet";
 import type { Variants } from "../../../engine/tree";
 import { Icon, type IconName } from "../../components/Icon";
 import { CinnabarSeal } from "../../components/ChineseArt";
+import { MenuSheet } from "../../components/Sheet";
 import { StoryText } from "../../components/StoryText";
 import { RunUsageLine } from "../../components/TurnUsage";
 import { DiffView } from "../../components/WritingAssist";
 import { diffStats, diffText } from "../../components/textDiff";
 import { useLongPress } from "../../components/useLongPress";
 import { ChoiceButton } from "./ChoiceButton";
+import type { ToolsPreviewVariant } from "./r44LayoutPreview";
 import type { Gen } from "./types";
 import type { Notice, NoticeAction } from "./useGeneration";
 
 /** 接下来: the suggested next moves, in the story right after the latest passage. */
-export function NextChoices({ choices, watch, mouse, onPick, onFill }: {
+export const NextChoices = memo(function NextChoices({ choices, watch, mouse, onPick, onFill }: {
   choices: string[]; watch?: boolean; mouse: boolean; onPick: (text: string) => void; onFill: (text: string) => void;
 }) {
   return (
@@ -30,11 +34,11 @@ export function NextChoices({ choices, watch, mouse, onPick, onFill }: {
       </div>
     </section>
   );
-}
+});
 
-function ToolButton({ icon, label, title, onTap, onLong, disabled }: { icon: IconName; label: string; title?: string; onTap: () => void; onLong?: () => void; disabled?: boolean }) {
+function ToolButton({ icon, label, title, iconSize = 18, onTap, onLong, disabled }: { icon: IconName; label: string; title?: string; iconSize?: number; onTap: () => void; onLong?: () => void; disabled?: boolean }) {
   const press = useLongPress(onLong ?? onTap, onTap);
-  return <button className="tool-btn" title={title} disabled={disabled} {...(onLong ? press : { onClick: onTap })}><Icon name={icon} size={18} /><span>{label}</span></button>;
+  return <button className="tool-btn" title={title} disabled={disabled} {...(onLong ? press : { onClick: onTap })}><Icon name={icon} size={iconSize} /><span>{label}</span></button>;
 }
 
 function variantOrigin(node: StoryNode, index: number): string {
@@ -49,25 +53,29 @@ function variantOrigin(node: StoryNode, index: number): string {
   if (rev?.kind === "factSync" || node.meta.factSync) return "改后同步";
   if (rev?.kind === "canonCorrection" || node.meta.canonCorrection) return "原著纠错";
   if (rev?.kind === "playerRevision" || node.meta.playerRevision) {
-    const h = typeof rev?.hint === "string" ? rev.hint.trim() : "";
+    const h = typeof rev?.hint === "string" ? rev?.hint.trim() : "";
     return h ? (h.length > 10 ? `${h.slice(0, 10)}…` : h) : "按要求改";
   }
   return "重说";
 }
 
 /** The latest passage's tools: versions, 重说 (long press: with a wish), 换个写法, 撤销, more. */
-export function HeadTools({ node, variants, mouse, onSwitch, onRegen, onHints, onUndo, onMenu }: {
-  node: StoryNode; variants: Variants | null; mouse: boolean;
+export const HeadTools = memo(function HeadTools({ node, variants, mouse, toolsVariant = null, onSwitch, onRegen, onHints, onUndo, onMenu }: {
+  node: StoryNode; variants: Variants | null; mouse: boolean; toolsVariant?: ToolsPreviewVariant;
   onSwitch: (delta: number) => void; onRegen: () => void; onHints: () => void; onUndo: () => void; onMenu: () => void;
 }) {
   const [compare, setCompare] = useState(false);
+  const [cornerOpen, setCornerOpen] = useState(false);
   const multi = !!(variants && variants.count > 1);
   const baseIndex = multi ? (variants!.index === 0 ? 1 : 0) : -1;
   const baseNode = multi && baseIndex >= 0 ? variants!.siblings[baseIndex] : null;
   const stats = useMemo(() => (compare && baseNode ? diffStats(diffText(baseNode.narrative, node.narrative)) : null), [compare, baseNode, node.narrative]);
+  const iconSize = toolsVariant === "a" ? 15 : 18;
+  const cls = toolsVariant === "a" ? "turn-tools turn-tools-a" : toolsVariant === "b" ? "turn-tools turn-tools-b" : "turn-tools";
+
   return (
     <>
-      <div className="turn-tools">
+      <div className={cls}>
         {multi && variants && (
           <span className="variant-nav">
             <button className="icon-btn" aria-label="上一版" title="上一版" disabled={variants.index === 0} onClick={() => onSwitch(-1)}><Icon name="back" size={18} /></button>
@@ -77,11 +85,38 @@ export function HeadTools({ node, variants, mouse, onSwitch, onRegen, onHints, o
             <button type="button" className="ghost small variant-diff-btn" aria-pressed={compare} onClick={() => setCompare((v) => !v)}>{compare ? "收起对比" : "对比"}</button>
           </span>
         )}
-        <ToolButton icon="refresh" label="重说" title={mouse ? "重说（Ctrl+R），右键选重说的要求" : undefined} onTap={onRegen} onLong={onHints} />
-        <ToolButton icon="pen" label="换个写法" title="重说时提个要求" onTap={onHints} />
-        {node.parentId && <ToolButton icon="undo" label="撤销" title={mouse ? "撤销这一段（Ctrl+Z）" : "撤销这一段"} onTap={onUndo} />}
-        <button className="icon-btn tool-more" aria-label="这一段还能做什么" title={mouse ? "这一段还能做什么（也可以右键点这一段）" : undefined} onClick={onMenu}><Icon name="more" size={20} /></button>
+        {toolsVariant === "b" ? (
+          <button
+            type="button"
+            className="turn-tools-corner"
+            aria-label="调整这一段"
+            title="重说、换个写法、撤销或更多操作"
+            onClick={() => setCornerOpen(true)}
+          >
+            <Icon name="more" size={16} />
+            <span>调整</span>
+          </button>
+        ) : (
+          <>
+            <ToolButton icon="refresh" iconSize={iconSize} label="重说" title={mouse ? "重说（Ctrl+R），右键选重说的要求" : undefined} onTap={onRegen} onLong={onHints} />
+            <ToolButton icon="pen" iconSize={iconSize} label="换个写法" title="重说时提个要求" onTap={onHints} />
+            {node.parentId && <ToolButton icon="undo" iconSize={iconSize} label="撤销" title={mouse ? "撤销这一段（Ctrl+Z）" : "撤销这一段"} onTap={onUndo} />}
+            <button className="icon-btn tool-more" aria-label="这一段还能做什么" title={mouse ? "这一段还能做什么（也可以右键点这一段）" : undefined} onClick={onMenu}><Icon name="more" size={toolsVariant === "a" ? 17 : 20} /></button>
+          </>
+        )}
       </div>
+      {cornerOpen && (
+        <MenuSheet
+          title="调整这一段"
+          onClose={() => setCornerOpen(false)}
+          items={[
+            { icon: "refresh", label: "重说", onSelect: onRegen },
+            { icon: "pen", label: "换个写法", onSelect: onHints },
+            { icon: "undo", label: "撤销", hidden: !node.parentId, onSelect: onUndo },
+            { icon: "more", label: "更多操作…", onSelect: onMenu },
+          ]}
+        />
+      )}
       {compare && baseNode && (
         <div className="variant-diff">
           <div className="row between">
@@ -93,7 +128,7 @@ export function HeadTools({ node, variants, mouse, onSwitch, onRegen, onHints, o
       )}
     </>
   );
-}
+});
 
 /** The passage being written: the action, then an ink-brush wait until the first words, then the words. */
 export function WritingTurn({ gen, statusText, waitLine, waited, slow }: { gen: Gen; statusText: string; waitLine: string; waited: number; slow: boolean }) {
@@ -135,7 +170,6 @@ export function NoticeCard({ notice, onAction, onOpenUsage }: { notice: Notice; 
   const tone = notice.reason ? (PAUSED.has(notice.reason) ? "pause" : "bad")
     : /拒绝|失败|不对|没有权限|连不上|出了问题/.test(notice.text) ? "bad" : /停下|保存|中断|没有写完/.test(notice.text) ? "pause" : "info";
   const icon: IconName = tone === "bad" ? "alert" : tone === "pause" ? "hourglass" : "info";
-  // A stopped or failed run keeps its cause and usage behind 查看明细 / 查看原因 (R31-P4).
   const explained = !!(notice.reason && (notice.failure || notice.detail || notice.runId));
   const promptBrief = (() => {
     const r = notice.restore;
@@ -189,6 +223,9 @@ export function milestoneOf(texts: string[]): { label: string; sub: string } | n
 
 /** A cinnabar seal stamped down over the story, with ink splashing out. */
 export function StampBurst({ label, sub }: { label: string; sub: string }) {
+  useEffect(() => {
+    triggerUiHaptic("seal");
+  }, []);
   const splashes = Array.from({ length: 12 }, (_, i) => ({ a: `${i * 30 + (i % 3) * 7}deg`, d: `${90 + ((i * 37) % 70)}px`, s: 6 + ((i * 5) % 8) }));
   return (
     <div className="stamp-layer" aria-hidden="true">

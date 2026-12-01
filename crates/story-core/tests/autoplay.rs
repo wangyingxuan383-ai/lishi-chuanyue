@@ -429,3 +429,88 @@ async fn ai_piloted_world_with_temporary_ai_flag_keeps_spectator_choices_on_fina
     assert!(!req2.contains("建议行动"), "AI-piloted world must not switch final step to player protagonist choices: {req2}");
     assert!(req2.contains("剧情走向") || req2.contains("choices"), "{req2}");
 }
+
+#[tokio::test]
+async fn a13_queued_director_note_on_parent_run_survives_stop_and_restarted_autoplay() {
+    let f = Fixture::new(false);
+    let mut plan = f.plan(3);
+    plan.meta["autoplayPauseMs"] = 60.into();
+    f.engine.start(plan).unwrap();
+
+    // Queue a director note under the parent autoplay run ID while step 1 is running/pausing, then stop autoplay.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if f.scalar("SELECT COUNT(*) FROM execution_runs WHERE id='auto:step:1'") >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.engine
+        .store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO settings(key, value) VALUES('autoplayNote:auto', '\"下一段写寒江孤舟来客\"') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [],
+        )
+        .unwrap();
+    f.engine.stop("auto").unwrap();
+    let stopped = f.settled().await;
+    assert_eq!(stopped.status, "cancelled");
+    assert_eq!(stopped.draft["unusedDirectorNote"], "下一段写寒江孤舟来客");
+    let rescued: String = f
+        .engine
+        .store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT value FROM settings WHERE key='autoplayUnusedNote:w'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("reconcile_children must rescue parent autoplayNote into autoplayUnusedNote");
+    assert!(rescued.contains("下一段写寒江孤舟来客"), "{rescued}");
+
+    // Restarting a fresh autoplay on the same world picks up the rescued note and delivers it to the next passage!
+    let head_now: String = f
+        .engine
+        .store
+        .lock()
+        .unwrap()
+        .query_row("SELECT node_id FROM lines WHERE id='l'", [], |r| r.get(0))
+        .unwrap();
+    let state_now: String = f
+        .engine
+        .store
+        .lock()
+        .unwrap()
+        .query_row("SELECT state_json FROM states WHERE node_id=?", [&head_now], |r| r.get(0))
+        .unwrap();
+    f.model.requests.lock().unwrap().clear();
+    let mut restarted = f.plan(1);
+    restarted.id = "auto-restarted".into();
+    restarted.head_id = head_now.clone();
+    restarted.base_id = Some(head_now);
+    restarted.state = serde_json::from_str(&state_now).unwrap();
+    f.engine.start(restarted).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let s = f.engine.snapshot("auto-restarted", 0).unwrap();
+            if s.status != "running" && f.leases.load(Ordering::SeqCst) == 0 {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.status, "committed", "{:?}", done.error);
+    let reqs = f.model.requests.lock().unwrap().clone();
+    assert!(
+        reqs.iter().any(|r| r.to_string().contains("下一段写寒江孤舟来客")),
+        "restarted autoplay must deliver rescued director note: {reqs:?}"
+    );
+}

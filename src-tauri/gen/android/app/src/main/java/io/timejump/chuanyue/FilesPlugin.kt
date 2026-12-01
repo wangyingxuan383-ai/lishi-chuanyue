@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.util.Base64
 import android.util.Base64InputStream
 import androidx.activity.result.ActivityResult
@@ -93,6 +94,20 @@ class FilesPlugin(private val ownerActivity: Activity) : Plugin(ownerActivity) {
             }
         } catch (_: Throwable) {
             // Best-effort cleanup; Rust RAII guard also deletes its temporary file.
+        }
+    }
+
+    private fun deleteOrphanDocumentBestEffort(uri: Uri?) {
+        if (uri == null || uri.scheme != "content" || uri.authority.isNullOrEmpty()) return
+        val resolver = ownerActivity.applicationContext.contentResolver
+        try {
+            DocumentsContract.deleteDocument(resolver, uri)
+        } catch (_: Throwable) {
+            try {
+                resolver.delete(uri, null, null)
+            } catch (_: Throwable) {
+                // Best-effort cleanup; some SAF providers disallow document deletion.
+            }
         }
     }
 
@@ -204,6 +219,13 @@ class FilesPlugin(private val ownerActivity: Activity) : Plugin(ownerActivity) {
             mainHandler.removeCallbacks(current.timeout)
             mainHandler.removeCallbacks(current.quarantineWatch)
             if (current.timedOut || current.gate.isResolved()) {
+                // Clean up the 0-byte SAF document created by ACTION_CREATE_DOCUMENT after timeout (R43 H17).
+                val lateUri = if (result.resultCode == Activity.RESULT_OK) result.data?.data else null
+                if (lateUri != null && !ioExecutor.isShutdown) {
+                    try {
+                        ioExecutor.execute { deleteOrphanDocumentBestEffort(lateUri) }
+                    } catch (_: Throwable) {}
+                }
                 cleanupSource(current.sourcePath)
                 finish(current, documentPickerFailure("file_unconfirmed"))
                 return@post
@@ -221,11 +243,14 @@ class FilesPlugin(private val ownerActivity: Activity) : Plugin(ownerActivity) {
             }
             val uriText = decoded.optString("uri")
             ioExecutor.execute {
+                var targetUri: Uri? = null
+                var wroteCleanly = false
                 val reply = try {
                     val uri = Uri.parse(uriText)
                     if (uri.scheme != "content" || uri.authority.isNullOrEmpty()) {
                         throw SecurityException("invalid saf uri")
                     }
+                    targetUri = uri
                     val out = (try {
                         ownerActivity.contentResolver.openOutputStream(uri, "wt")
                     } catch (_: Throwable) {
@@ -259,8 +284,12 @@ class FilesPlugin(private val ownerActivity: Activity) : Plugin(ownerActivity) {
                         }
                         stream.flush()
                     }
+                    wroteCleanly = true
                     JSObject().put("status", "saved")
                 } catch (_: Throwable) {
+                    if (!wroteCleanly) {
+                        deleteOrphanDocumentBestEffort(targetUri)
+                    }
                     documentPickerFailure("file_write_failed")
                 } finally {
                     cleanupSource(current.sourcePath)

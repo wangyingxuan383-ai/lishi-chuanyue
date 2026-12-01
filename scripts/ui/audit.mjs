@@ -123,15 +123,15 @@ async function run(look) {
     await page.getByRole("button", { name: "更多", exact: true }).click();
     await page.waitForTimeout(400);
     await shot("more-menu");
-    const items = await sheet().locator(".sheet-menu > button").evaluateAll((els) => els.map((el) => el.textContent.trim()).filter(Boolean));
+    const items = await sheet().locator(".sheet-menu > button, .more-sheet-compact button").evaluateAll((els) => els.map((el) => el.textContent.trim()).filter(Boolean));
     await closeSheets();
     for (const [i, label] of items.entries()) {
       // Things that change the story or leave it are not part of a look-around.
-      if (/返回书架|导出|删除|撤销|重做/.test(label)) continue;
+      if (/返回书架|导出|删除|撤销|重做|重开|再开一局/.test(label)) continue;
       try {
         await story();
         await page.getByRole("button", { name: "更多", exact: true }).click();
-        await sheet().locator(".sheet-menu > button").filter({ hasText: label }).first().click();
+        await sheet().locator(".sheet-menu > button, .more-sheet-compact button").filter({ hasText: label }).first().click();
         // Some items open a page with a transition; let it finish before the picture.
         await page.waitForTimeout(1300);
         await shot(`more-${i}-${label.slice(0, 6)}`);
@@ -164,7 +164,7 @@ async function run(look) {
     await page.waitForTimeout(700);
     await paragraph.dispatchEvent("pointerup", { ...pointer, buttons: 0, pressure: 0 });
     await shot("long-press");
-    await sheet().locator(".sheet-menu > button", { hasText: "AI 改写" }).click();
+    await sheet().locator(".sheet-menu > button").filter({ hasText: /^(?:让 AI 改|AI 改写)$/ }).first().click();
     await page.waitForTimeout(500);
     await shot("rewrite-revise");
     await sheet().getByRole("button", { name: "只润色文字" }).click(); await shot("rewrite-polish");
